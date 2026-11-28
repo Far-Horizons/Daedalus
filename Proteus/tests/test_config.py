@@ -1,4 +1,5 @@
 import json
+import pathlib
 import pytest
 import ProteusConfig as config_module
 from ProteusConfig import ProteusConfig
@@ -42,6 +43,64 @@ def test_max_of_zero_caps_common_words_at_zero():
     # 0 is a real limit, not "no limit"; a truthiness check (if max_permutation_words:) would get this wrong
     config = ProteusConfig(known_path="unused", max_permutation_words=0)
     assert config.max_common_words == 0
+
+
+# --- gen_domains_path check (also part of enforce_consistency) ---
+
+def test_default_gen_domains_path_is_accepted():
+    # catches a check that always raises, like is_dir without the brackets
+    config = ProteusConfig(known_path="unused")
+    assert config.gen_domains_path is not None
+
+
+def test_gen_domains_path_none_is_accepted():
+    # None means "don't write the generated domains to a file"
+    config = ProteusConfig(known_path="unused", gen_domains_path=None)
+    assert config.gen_domains_path is None
+
+
+@pytest.mark.parametrize("path", ["", ".", "./", "./.", pathlib.Path(""), pathlib.Path(".")])
+def test_gen_domains_path_current_folder_raises(path):
+    # every one of these is a spelling of the current folder
+    with pytest.raises(ValueError):
+        ProteusConfig(known_path="unused", gen_domains_path=path)
+
+
+def test_gen_domains_path_existing_folder_raises(tmp_path):
+    with pytest.raises(ValueError):
+        ProteusConfig(known_path="unused", gen_domains_path=tmp_path)
+
+
+def test_gen_domains_path_existing_folder_as_string_raises(tmp_path):
+    with pytest.raises(ValueError):
+        ProteusConfig(known_path="unused", gen_domains_path=str(tmp_path))
+
+
+def test_gen_domains_path_new_file_is_accepted(tmp_path):
+    path = tmp_path / "gen_domains.txt"
+    config = ProteusConfig(known_path="unused", gen_domains_path=path)
+    assert config.gen_domains_path == path
+
+
+def test_gen_domains_path_existing_file_is_accepted(tmp_path):
+    # an existing file gets overwritten, it is not an error
+    path = tmp_path / "gen_domains.txt"
+    path.write_text("old.example.com\n")
+    config = ProteusConfig(known_path="unused", gen_domains_path=path)
+    assert config.gen_domains_path == path
+
+
+def test_gen_domains_path_in_missing_folder_is_accepted(tmp_path):
+    # the folder is created when the file is written, so it doesn't have to exist yet
+    path = tmp_path / "outputs" / "gen_domains.txt"
+    config = ProteusConfig(known_path="unused", gen_domains_path=path)
+    assert config.gen_domains_path == path
+
+
+def test_gen_domains_path_is_not_changed_by_the_check():
+    # the check converts to a Path to test it, but must leave the setting itself as it was given
+    config = ProteusConfig(known_path="unused", gen_domains_path="gen_domains.txt")
+    assert config.gen_domains_path == "gen_domains.txt"
 
 
 # --- configure_depth (deep_all and the deep_* overrides) ---
@@ -102,6 +161,20 @@ def test_json_inconsistent_values_raise(tmp_path):
         ProteusConfig.from_json("known.txt", path)
 
 
+def test_json_null_gen_domains_path_means_no_output(tmp_path):
+    # null in JSON is how a user turns the output file off
+    path = write_json(tmp_path, {"gen_domains_path": None})
+    config = ProteusConfig.from_json("known.txt", path)
+    assert config.gen_domains_path is None
+
+
+def test_json_empty_gen_domains_path_raises(tmp_path):
+    # an empty string is not the same as null: it would point at the current folder
+    path = write_json(tmp_path, {"gen_domains_path": ""})
+    with pytest.raises(ValueError):
+        ProteusConfig.from_json("known.txt", path)
+
+
 def test_json_unknown_setting_raises(tmp_path):
     # a typo in the JSON (like the old "min_word_occurence") must fail loudly, not be silently ignored
     path = write_json(tmp_path, {"min_word_occurence": 2})
@@ -118,6 +191,105 @@ def test_json_sets_known_path(tmp_path):
 def test_missing_explicit_json_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         ProteusConfig.from_json("known.txt", tmp_path / "does_not_exist.json")
+
+
+# --- from_json with override ---
+# Priority, lowest to highest: dataclass defaults, the JSON, the override.
+
+def test_override_beats_json(tmp_path):
+    path = write_json(tmp_path, {"max_permutation_words": 100})
+    config = ProteusConfig.from_json("known.txt", path, {"max_permutation_words": 50})
+    assert config.max_permutation_words == 50
+
+
+def test_override_beats_default(tmp_path):
+    path = write_json(tmp_path, {})
+    config = ProteusConfig.from_json("known.txt", path, {"common_word_priority": False})
+    assert config.common_word_priority is False
+
+
+def test_override_leaves_other_json_settings_alone(tmp_path):
+    path = write_json(tmp_path, {"max_permutation_words": 100, "common_word_priority": False})
+    config = ProteusConfig.from_json("known.txt", path, {"max_permutation_words": 50})
+    assert config.common_word_priority is False
+
+
+def test_override_leaves_unlisted_settings_at_default(tmp_path):
+    path = write_json(tmp_path, {})
+    config = ProteusConfig.from_json("known.txt", path, {"max_permutation_words": 50})
+    assert config.enable_prepend is True
+    assert config.numbers_ceiling == 9
+
+
+def test_no_override_and_empty_override_change_nothing(tmp_path):
+    path = write_json(tmp_path, {"max_permutation_words": 100})
+    plain = ProteusConfig.from_json("known.txt", path)
+    assert ProteusConfig.from_json("known.txt", path, None) == plain
+    assert ProteusConfig.from_json("known.txt", path, {}) == plain
+
+
+def test_override_is_applied_before_the_consistency_check(tmp_path):
+    # the cap on max_common_words must use the overridden max, not the JSON one.
+    # Building the config from JSON first and changing it afterwards would leave this at 100.
+    path = write_json(tmp_path, {"max_permutation_words": 100})
+    config = ProteusConfig.from_json("known.txt", path, {"max_permutation_words": 50})
+    assert config.max_common_words == 50
+
+
+def test_override_is_applied_before_depth_is_resolved(tmp_path):
+    # the deep_* settings must follow the overridden deep_all, not the one from JSON
+    path = write_json(tmp_path, {"deep_all": True})
+    config = ProteusConfig.from_json("known.txt", path, {"deep_all": False})
+    assert (config.deep_hyphenate, config.deep_concat, config.deep_add_numbers) == (False, False, False)
+
+
+def test_override_that_conflicts_with_json_raises(tmp_path):
+    # each source is fine on its own, the combination is not
+    path = write_json(tmp_path, {"max_common_words": 100})
+    with pytest.raises(ValueError):
+        ProteusConfig.from_json("known.txt", path, {"max_permutation_words": 50})
+
+
+def test_override_can_repair_an_inconsistent_json(tmp_path):
+    # only the combined result is checked, so the JSON is never judged on its own
+    path = write_json(tmp_path, {"max_common_words": 600, "max_permutation_words": 500})
+    config = ProteusConfig.from_json("known.txt", path, {"max_common_words": 100})
+    assert config.max_common_words == 100
+
+
+def test_override_with_none_sets_the_setting_to_none(tmp_path):
+    # from_json applies whatever it is handed; leaving out "not given" values is the caller's job
+    path = write_json(tmp_path, {"gen_domains_path": "out.txt"})
+    config = ProteusConfig.from_json("known.txt", path, {"gen_domains_path": None})
+    assert config.gen_domains_path is None
+
+
+def test_override_unknown_setting_raises(tmp_path):
+    path = write_json(tmp_path, {})
+    with pytest.raises(TypeError):
+        ProteusConfig.from_json("known.txt", path, {"max_permutation_wordz": 50})
+
+
+def test_override_is_not_changed_by_from_json(tmp_path):
+    # the caller's dictionary must come back as it went in
+    path = write_json(tmp_path, {"max_permutation_words": 100, "common_word_priority": False})
+    override = {"max_permutation_words": 50}
+    ProteusConfig.from_json("known.txt", path, override)
+    assert override == {"max_permutation_words": 50}
+
+
+def test_override_applies_on_top_of_the_default_json(tmp_path, monkeypatch):
+    path = write_json(tmp_path, {"max_permutation_words": 100, "common_word_priority": False})
+    monkeypatch.setattr(config_module, "PROTEUS_CONFIG", path)
+    config = ProteusConfig.from_json("known.txt", override={"max_permutation_words": 50})
+    assert config.max_permutation_words == 50
+    assert config.common_word_priority is False
+
+
+def test_override_applies_when_default_json_is_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(config_module, "PROTEUS_CONFIG", tmp_path / "does_not_exist.json")
+    config = ProteusConfig.from_json("known.txt", override={"max_permutation_words": 50})
+    assert config.max_permutation_words == 50
 
 
 def test_missing_default_json_falls_back_to_defaults(tmp_path, monkeypatch):

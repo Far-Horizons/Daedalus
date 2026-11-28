@@ -1,6 +1,9 @@
 from ProteusConfig import ProteusConfig
 from ProteusConstants import LABEL_RE
+from collections.abc import Iterable
 import re
+import pathlib
+
 
 class ProteusIO:
     def __init__(self, config: ProteusConfig):
@@ -28,3 +31,17 @@ class ProteusIO:
 
     def load_common(self) -> list[str]:
         return self._load_lines(self.config.common_path, LABEL_RE, line_limit=self.config.max_common_words)
+
+    @staticmethod
+    def _write_lines(path: str | pathlib.Path, lines: Iterable[str]) -> None:
+        path = pathlib.Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as f:
+            for line in lines:
+                f.write(line + "\n")
+                
+
+    def write_generated_domains(self, gen_domains: Iterable[str]) -> None:
+        if self.config.gen_domains_path is None:
+            return
+        self._write_lines(self.config.gen_domains_path, gen_domains)

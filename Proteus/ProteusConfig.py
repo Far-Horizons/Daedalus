@@ -10,6 +10,7 @@ class ProteusConfig:
     known_path: str | pathlib.Path
     common_path: str | pathlib.Path = pathlib.Path(__file__).parent / "common_words/most_common.txt"
     max_common_words: int | None  = None  # Maximum amount of common words used in the word list for the permutator. None means limit is set equal to max permutation words.
+    gen_domains_path: str | pathlib.Path | None = pathlib.Path(__file__).parent / "outputs/gen_domains.txt" # default file name for generated domains. None means generated domains are not outputted to a file
 
     # Harvester settings
     harvest_split_hyphens: bool = True
@@ -48,8 +49,8 @@ class ProteusConfig:
         # ensure depth is set correctly
         self.configure_depth()
 
-    @classmethod # any setting in the JSON will override the default
-    def from_json(cls, known_path: str| pathlib.Path, cfg_path: str | pathlib.Path | None = None) -> "ProteusConfig":
+    @classmethod # any setting in the JSON will override the default. arguments can override the JSON settings and defaults
+    def from_json(cls, known_path: str| pathlib.Path, cfg_path: str | pathlib.Path | None = None, override: dict[str, str | int | bool] | None = None) -> "ProteusConfig":
         use_default = cfg_path is None
         if use_default:
             cfg_path = PROTEUS_CONFIG
@@ -61,6 +62,9 @@ class ProteusConfig:
             if not use_default:
                 raise
             cfg = {}
+
+        if override is not None:
+            cfg.update(override)
 
         return cls(known_path=known_path, **cfg)
 
@@ -80,3 +84,8 @@ class ProteusConfig:
         # if a max permutation words is set, but no max common words, cap max common words at max permutation words
         if self.max_common_words is None and self.max_permutation_words is not None:
             self.max_common_words = self.max_permutation_words
+
+        if self.gen_domains_path is not None:
+            test_path = pathlib.Path(self.gen_domains_path)
+            if test_path.is_dir():
+                raise ValueError(f"gen_domains_path ({self.gen_domains_path!r}) is a directory, this output should be a file")
