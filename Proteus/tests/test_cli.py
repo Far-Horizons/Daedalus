@@ -68,9 +68,22 @@ def test_known_path_is_read():
 
 
 def test_known_path_is_required():
-    # argparse prints a usage message and exits, which shows up in a test as SystemExit
-    with pytest.raises(SystemExit):
+    # argparse prints a usage message and exits, which shows up in a test as SystemExit.
+    # Exit code 2 is the convention for "the command was used wrongly".
+    with pytest.raises(SystemExit) as exit_info:
         parse_args([])
+    assert exit_info.value.code == 2
+
+
+def test_help_exits_without_an_error(capsys):
+    # capsys is a pytest fixture that catches what was printed
+    with pytest.raises(SystemExit) as exit_info:
+        parse_args(["--help"])
+    assert exit_info.value.code == 0
+    printed = capsys.readouterr().out
+    assert "known_path" in printed
+    assert "--max-permutation-words" in printed
+    assert "--no-deep-all" in printed
 
 
 def test_config_path_is_none_when_not_given():
@@ -104,6 +117,20 @@ def test_every_config_setting_has_an_argument():
     config_settings = {field.name for field in dataclasses.fields(ProteusConfig)}
     cli_arguments = set(vars(parse_args(["known.txt"])))
     assert cli_arguments - {"cfg_path"} == config_settings
+
+
+def test_flag_lists_in_this_file_cover_every_setting():
+    # BOOL_FLAGS, INT_FLAGS and PATH_FLAGS drive most tests here, so a new setting has to be added to one of them
+    listed = [setting for flag, setting in BOOL_FLAGS + INT_FLAGS + PATH_FLAGS]
+    config_settings = {field.name for field in dataclasses.fields(ProteusConfig)}
+    assert len(listed) == len(set(listed))
+    assert set(listed) == config_settings - {"known_path"}
+
+
+@pytest.mark.parametrize("flag, setting", BOOL_FLAGS + INT_FLAGS + PATH_FLAGS)
+def test_flag_is_spelled_like_its_setting(flag, setting):
+    # --max-common-words belongs to max_common_words: same words, dashes for underscores
+    assert flag == "--" + setting.replace("_", "-")
 
 
 def test_every_setting_is_none_when_not_given():
@@ -225,15 +252,27 @@ def test_on_flag_beats_json_that_turns_it_off(tmp_path):
     assert config_from(["known.txt", "--config", str(path), "--enable-prepend"]).enable_prepend is True
 
 
+def test_last_flag_wins_when_a_setting_is_given_twice():
+    assert config_from(["known.txt", "--enable-prepend", "--no-enable-prepend"]).enable_prepend is False
+    assert config_from(["known.txt", "--max-permutation-words", "5", "--max-permutation-words", "7"]).max_permutation_words == 7
+
+
 def test_zero_is_not_mistaken_for_not_given():
     # 0 is a real value too, for the same reason as False above
     config = config_from(["known.txt", "--max-permutation-words", "0"])
     assert config.max_permutation_words == 0
 
 
-def test_negative_number_is_read_as_a_value():
-    # "-3" starts with a dash like a flag does, but must be taken as the number for --numbers-floor
-    assert config_from(["known.txt", "--numbers-floor", "-3"]).numbers_floor == -3
+def test_negative_number_is_read_as_a_value_by_the_parser():
+    # "-3" starts with a dash like a flag does, but must be taken as the number for --numbers-floor.
+    # Checked on parse_args alone: the parser only reads the value, judging it is the config's job.
+    assert parse_args(["known.txt", "--numbers-floor", "-3"]).numbers_floor == -3
+
+
+def test_negative_floor_is_rejected_by_the_config():
+    # the value gets through the parser (see the test above) and is then refused by enforce_consistency
+    with pytest.raises(ValueError, match="numbers_floor"):
+        config_from(["known.txt", "--numbers-floor", "-3"])
 
 
 @pytest.mark.parametrize("flag, setting", BOOL_FLAGS)
@@ -276,6 +315,35 @@ def test_no_deep_all_flag_beats_json_deep_all(tmp_path):
     path = write_json(tmp_path, {"deep_all": True})
     config = config_from(["known.txt", "--config", str(path), "--no-deep-all"])
     assert (config.deep_hyphenate, config.deep_concat, config.deep_add_numbers) == (False, False, False)
+
+
+def test_floor_flag_above_ceiling_flag_raises():
+    with pytest.raises(ValueError, match="numbers_ceiling"):
+        config_from(["known.txt", "--numbers-floor", "5", "--numbers-ceiling", "2"])
+
+
+def test_floor_flag_above_json_ceiling_raises(tmp_path):
+    path = write_json(tmp_path, {"numbers_ceiling": 3})
+    with pytest.raises(ValueError, match="numbers_ceiling"):
+        config_from(["known.txt", "--config", str(path), "--numbers-floor", "5"])
+
+
+def test_ceiling_flag_can_make_room_for_a_json_floor(tmp_path):
+    # floor 20 from JSON is above the default ceiling of 9, and fine once the flag raises the ceiling
+    path = write_json(tmp_path, {"numbers_floor": 20})
+    config = config_from(["known.txt", "--config", str(path), "--numbers-ceiling", "30"])
+    assert (config.numbers_floor, config.numbers_ceiling) == (20, 30)
+
+
+@pytest.mark.parametrize("depth", ["0", "-1"])
+def test_padding_depth_flag_below_one_raises(depth):
+    with pytest.raises(ValueError, match="numbers_zero_padding_depth"):
+        config_from(["known.txt", "--numbers-zero-padding-depth", depth])
+
+
+def test_padding_depth_flag_below_one_raises_even_with_padding_off():
+    with pytest.raises(ValueError, match="numbers_zero_padding_depth"):
+        config_from(["known.txt", "--numbers-zero-padding-depth", "0", "--no-numbers-zero-padding"])
 
 
 def test_flags_that_contradict_each_other_raise():

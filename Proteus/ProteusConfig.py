@@ -85,7 +85,20 @@ class ProteusConfig:
         if self.max_common_words is None and self.max_permutation_words is not None:
             self.max_common_words = self.max_permutation_words
 
+        # ensure gen_domains_path is not a directory
         if self.gen_domains_path is not None:
             test_path = pathlib.Path(self.gen_domains_path)
             if test_path.is_dir():
                 raise ValueError(f"gen_domains_path ({self.gen_domains_path!r}) is a directory, this output should be a file")
+
+        # ensure numbers_floor is not above numbers_ceiling
+        if self.numbers_floor > self.numbers_ceiling:
+            raise ValueError(f"numbers_floor ({self.numbers_floor}) can't be larger than numbers_ceiling ({self.numbers_ceiling})")
+
+        # ensure numbers_floor is not negative, as this leads to cases like `api--1`
+        if self.numbers_floor < 0:
+            raise ValueError(f"numbers_floor ({self.numbers_floor}) can't be smaller than 0")
+
+        # ensure numbers_zero_padding_depth is never smaller than 1, as this is not a meaningful value
+        if self.numbers_zero_padding_depth <= 0:
+            raise ValueError(f"numbers_zero_padding_depth ({self.numbers_zero_padding_depth}) can't be smaller than 1. To turn padding off, set numbers_zero_padding to False")

@@ -1,4 +1,5 @@
 import pytest
+from collections import Counter
 from ProteusConfig import ProteusConfig
 from ProteusHarvester import ProteusHarvester
 
@@ -59,6 +60,43 @@ def test_accepts_any_iterable():
         assert h.harvested_words == {"api": 1, "example": 1}
 
 
+def test_word_counts_add_up_across_calls():
+    # harvest can be called more than once; the results of every call are kept
+    h = make_harvester()
+    h.harvest(["api.example.com"])
+    h.harvest(["api.other.com"])
+    assert h.harvested_words["api"] == 2
+    assert h.harvested_domains == {"example.com", "api.example.com", "other.com", "api.other.com"}
+
+
+def test_domains_with_different_apexes_stay_separate():
+    # the same label under two apexes gives two domains, and neither apex borrows the other's subdomain
+    h = make_harvester()
+    h.harvest(["api.example.com", "dev.example.co.uk"])
+    assert h.harvested_domains == {"example.com", "api.example.com", "example.co.uk", "dev.example.co.uk"}
+
+
+def test_harvested_words_is_a_counter():
+    # the permutator calls most_common() on it, which a plain dict does not have
+    h = make_harvester()
+    h.harvest(["api.example.com", "api.other.com", "dev.example.com"])
+    assert isinstance(h.harvested_words, Counter)
+    assert h.harvested_words.most_common(1)[0][0] in ("api", "example")
+
+
+def test_nothing_harvested_yet():
+    h = make_harvester()
+    assert h.harvested_words == {}
+    assert h.harvested_domains == set()
+
+
+def test_no_input_harvests_nothing():
+    h = make_harvester()
+    h.harvest([])
+    assert h.harvested_words == {}
+    assert h.harvested_domains == set()
+
+
 # --- Normalisation ---
 
 @pytest.mark.parametrize("raw", [
@@ -92,6 +130,28 @@ def test_rejects_bad_input(bad):
     h.harvest([bad])
     assert h.harvested_words == {}
     assert h.harvested_domains == set()
+
+
+def test_rejects_label_over_the_length_limit():
+    h = make_harvester()
+    h.harvest(["a" * 64 + ".example.com"])
+    assert h.harvested_domains == set()
+
+
+def test_rejects_domain_over_the_length_limit():
+    # four labels of 62 characters plus example.com: every label is fine, the total of 263 is not
+    too_long = ".".join(["a" * 62] * 4 + ["example", "com"])
+    assert len(too_long) > 253
+    h = make_harvester()
+    h.harvest([too_long])
+    assert h.harvested_domains == set()
+
+
+def test_rejected_domain_is_not_counted_as_a_word_source():
+    # nothing of a rejected line may leak into the word counts, not even its valid-looking labels
+    h = make_harvester()
+    h.harvest(["api.under_score.example.com"])
+    assert h.harvested_words == {}
 
 
 def test_bad_input_does_not_stop_the_rest():
@@ -130,6 +190,13 @@ def test_parent_domain_in_input_is_still_counted():
 
 
 # --- Hyphen splitting ---
+
+def test_splits_hyphens_by_default():
+    # no harvest_split_hyphens passed at all, so this is the config's own default
+    h = ProteusHarvester(ProteusConfig(known_path="unused"))
+    h.harvest(["dev-api.example.com"])
+    assert h.harvested_words == {"dev-api": 1, "dev": 1, "api": 1, "example": 1}
+
 
 def test_splits_hyphens_and_keeps_full_word():
     h = make_harvester(split_hyphens=True)
@@ -173,6 +240,19 @@ def test_hyphen_split_does_not_invent_domains():
     h = make_harvester(split_hyphens=True)
     h.harvest(["dev-api.example.com"])
     assert h.harvested_domains == {"example.com", "dev-api.example.com"}
+
+
+def test_split_word_adds_to_the_count_of_the_same_word_elsewhere():
+    # "api" is a label of its own once, and part of dev-api once
+    h = make_harvester(split_hyphens=True)
+    h.harvest(["api.example.com", "dev-api.example.com"])
+    assert h.harvested_words["api"] == 2
+
+
+def test_hyphenated_label_deeper_in_the_domain_is_split_too():
+    h = make_harvester(split_hyphens=True)
+    h.harvest(["www.dev-api.example.com"])
+    assert h.harvested_words == {"www": 1, "dev-api": 1, "dev": 1, "api": 1, "example": 1}
 
 
 def test_registered_domain_word_not_split():

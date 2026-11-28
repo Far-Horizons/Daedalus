@@ -1,8 +1,74 @@
+import dataclasses
 import json
 import pathlib
 import pytest
 import ProteusConfig as config_module
 from ProteusConfig import ProteusConfig
+
+
+# --- defaults ---
+
+# What every setting is when nothing is passed, as documented in ProteusConfig.
+# If you change a default on purpose, change it here too.
+# max_common_words and the three deep_* settings are None in the class itself;
+# the values here are what __post_init__ turns them into.
+EXPECTED_DEFAULTS = {
+    "max_common_words": 500,
+    "harvest_split_hyphens": True,
+    "max_permutation_words": 500,
+    "common_word_priority": True,
+    "min_word_occurrence": None,
+    "enable_prepend": True,
+    "enable_insert": True,
+    "enable_hyphenate": True,
+    "enable_concat": True,
+    "enable_replace": True,
+    "enable_add_numbers": True,
+    "enable_replace_numbers": True,
+    "deep_all": True,
+    "deep_hyphenate": True,
+    "deep_concat": True,
+    "deep_add_numbers": True,
+    "numbers_floor": 0,
+    "numbers_ceiling": 9,
+    "numbers_zero_padding": True,
+    "numbers_zero_padding_depth": 2,
+}
+
+# the three path settings are checked separately below
+PATH_SETTINGS = {"known_path", "common_path", "gen_domains_path"}
+
+
+@pytest.mark.parametrize("setting, expected", EXPECTED_DEFAULTS.items())
+def test_default_value(setting, expected):
+    config = ProteusConfig(known_path="unused")
+    assert getattr(config, setting) == expected
+
+
+def test_every_setting_has_an_expected_default():
+    # fails when a setting is added to ProteusConfig without adding its default to the table above
+    all_settings = {field.name for field in dataclasses.fields(ProteusConfig)}
+    assert set(EXPECTED_DEFAULTS) | PATH_SETTINGS == all_settings
+
+
+def test_known_path_is_required():
+    with pytest.raises(TypeError):
+        ProteusConfig()
+
+
+def test_default_common_path_is_the_shipped_word_list():
+    config = ProteusConfig(known_path="unused")
+    assert pathlib.Path(config.common_path).is_file()
+
+
+def test_default_paths_do_not_depend_on_the_current_folder(tmp_path, monkeypatch):
+    # both defaults are anchored to the Proteus folder, so running from somewhere else must not move them
+    before = ProteusConfig(known_path="unused")
+    monkeypatch.chdir(tmp_path)
+    after = ProteusConfig(known_path="unused")
+    assert after.common_path == before.common_path
+    assert after.gen_domains_path == before.gen_domains_path
+    assert pathlib.Path(after.gen_domains_path).is_absolute()
 
 
 # --- enforce_consistency (runs automatically through __post_init__) ---
@@ -103,6 +169,99 @@ def test_gen_domains_path_is_not_changed_by_the_check():
     assert config.gen_domains_path == "gen_domains.txt"
 
 
+# --- number settings checks (also part of enforce_consistency) ---
+# match= checks that the error message names the setting, so a test can't pass because a different check fired
+
+def test_floor_above_ceiling_raises():
+    with pytest.raises(ValueError, match="numbers_ceiling"):
+        ProteusConfig(known_path="unused", numbers_floor=5, numbers_ceiling=2)
+
+
+def test_floor_one_above_ceiling_raises():
+    # the closest wrong value to the allowed "equal" case below
+    with pytest.raises(ValueError, match="numbers_ceiling"):
+        ProteusConfig(known_path="unused", numbers_floor=3, numbers_ceiling=2)
+
+
+def test_floor_equal_to_ceiling_is_accepted():
+    # a range of exactly one number is a real choice
+    config = ProteusConfig(known_path="unused", numbers_floor=5, numbers_ceiling=5)
+    assert (config.numbers_floor, config.numbers_ceiling) == (5, 5)
+
+
+def test_floor_below_ceiling_is_accepted():
+    config = ProteusConfig(known_path="unused", numbers_floor=2, numbers_ceiling=50)
+    assert (config.numbers_floor, config.numbers_ceiling) == (2, 50)
+
+
+def test_floor_above_default_ceiling_raises():
+    # only the floor is passed, so it is compared with the default ceiling of 9
+    with pytest.raises(ValueError, match="numbers_ceiling"):
+        ProteusConfig(known_path="unused", numbers_floor=10)
+
+
+def test_negative_floor_raises():
+    with pytest.raises(ValueError, match="numbers_floor"):
+        ProteusConfig(known_path="unused", numbers_floor=-1)
+
+
+def test_negative_floor_raises_even_below_a_negative_ceiling():
+    # -5 to -1 is a valid range as far as "floor not above ceiling" goes, so only the negative check can stop it
+    with pytest.raises(ValueError, match="numbers_floor"):
+        ProteusConfig(known_path="unused", numbers_floor=-5, numbers_ceiling=-1)
+
+
+def test_floor_of_zero_is_accepted():
+    # 0 is the lowest allowed floor (and the default); "< 0" must not become "<= 0"
+    config = ProteusConfig(known_path="unused", numbers_floor=0, numbers_ceiling=3)
+    assert config.numbers_floor == 0
+
+
+def test_negative_ceiling_raises():
+    # there is no separate check for the ceiling: it can't be below a floor that is at least 0
+    with pytest.raises(ValueError):
+        ProteusConfig(known_path="unused", numbers_ceiling=-1)
+
+
+def test_floor_and_ceiling_both_zero_is_accepted():
+    config = ProteusConfig(known_path="unused", numbers_floor=0, numbers_ceiling=0)
+    assert (config.numbers_floor, config.numbers_ceiling) == (0, 0)
+
+
+@pytest.mark.parametrize("depth", [0, -1, -10])
+def test_padding_depth_below_one_raises(depth):
+    with pytest.raises(ValueError, match="numbers_zero_padding_depth"):
+        ProteusConfig(known_path="unused", numbers_zero_padding_depth=depth)
+
+
+def test_padding_depth_of_one_is_accepted():
+    # 1 is the lowest depth that means something: one digit, so no extra zeros
+    config = ProteusConfig(known_path="unused", numbers_zero_padding_depth=1)
+    assert config.numbers_zero_padding_depth == 1
+
+
+def test_large_padding_depth_is_accepted():
+    config = ProteusConfig(known_path="unused", numbers_zero_padding_depth=6)
+    assert config.numbers_zero_padding_depth == 6
+
+
+@pytest.mark.parametrize("other_setting", [
+    {"numbers_zero_padding": False},   # padding is off, so the depth would not even be used
+    {"enable_add_numbers": False},     # the only strategy that reads the depth is off
+    {"numbers_zero_padding": False, "enable_add_numbers": False},
+])
+def test_padding_depth_below_one_raises_whatever_the_other_settings_are(other_setting):
+    # the depth is judged on its own, so a config can't turn invalid later by flipping an unrelated toggle
+    with pytest.raises(ValueError, match="numbers_zero_padding_depth"):
+        ProteusConfig(known_path="unused", numbers_zero_padding_depth=0, **other_setting)
+
+
+def test_padding_depth_error_says_how_to_turn_padding_off():
+    # someone who tries depth 0 probably wants no padding, so the message should point at the setting for that
+    with pytest.raises(ValueError, match="numbers_zero_padding to False"):
+        ProteusConfig(known_path="unused", numbers_zero_padding_depth=0)
+
+
 # --- configure_depth (deep_all and the deep_* overrides) ---
 
 def test_deep_all_on_by_default():
@@ -161,6 +320,18 @@ def test_json_inconsistent_values_raise(tmp_path):
         ProteusConfig.from_json("known.txt", path)
 
 
+@pytest.mark.parametrize("bad_numbers", [
+    {"numbers_floor": 5, "numbers_ceiling": 2},
+    {"numbers_floor": -1},
+    {"numbers_zero_padding_depth": 0},
+])
+def test_json_bad_number_settings_raise(tmp_path, bad_numbers):
+    # the number checks apply to values from a JSON file just like values passed directly
+    path = write_json(tmp_path, bad_numbers)
+    with pytest.raises(ValueError):
+        ProteusConfig.from_json("known.txt", path)
+
+
 def test_json_null_gen_domains_path_means_no_output(tmp_path):
     # null in JSON is how a user turns the output file off
     path = write_json(tmp_path, {"gen_domains_path": None})
@@ -186,6 +357,30 @@ def test_json_sets_known_path(tmp_path):
     path = write_json(tmp_path, {})
     config = ProteusConfig.from_json("known.txt", path)
     assert config.known_path == "known.txt"
+
+
+def test_malformed_json_raises(tmp_path):
+    # a broken config file must stop the run, not quietly fall back to the defaults
+    path = tmp_path / "config.json"
+    path.write_text('{"max_permutation_words": 10,')
+    with pytest.raises(json.JSONDecodeError):
+        ProteusConfig.from_json("known.txt", path)
+
+
+def test_malformed_default_json_raises(tmp_path, monkeypatch):
+    # only a MISSING default file is forgiven; a broken one is still an error
+    path = tmp_path / "config.json"
+    path.write_text("not json at all")
+    monkeypatch.setattr(config_module, "PROTEUS_CONFIG", path)
+    with pytest.raises(json.JSONDecodeError):
+        ProteusConfig.from_json("known.txt")
+
+
+def test_shipped_default_json_gives_a_valid_config():
+    # the only test that reads the real proteus_config.json, on purpose:
+    # a typo or an inconsistent value in that file would break every normal run
+    assert config_module.PROTEUS_CONFIG.is_file()
+    ProteusConfig.from_json("known.txt")
 
 
 def test_missing_explicit_json_raises(tmp_path):
@@ -248,6 +443,19 @@ def test_override_that_conflicts_with_json_raises(tmp_path):
     path = write_json(tmp_path, {"max_common_words": 100})
     with pytest.raises(ValueError):
         ProteusConfig.from_json("known.txt", path, {"max_permutation_words": 50})
+
+
+def test_override_floor_above_json_ceiling_raises(tmp_path):
+    # each source is fine on its own (the default ceiling is 9), the combination is not
+    path = write_json(tmp_path, {"numbers_ceiling": 3})
+    with pytest.raises(ValueError, match="numbers_ceiling"):
+        ProteusConfig.from_json("known.txt", path, {"numbers_floor": 5})
+
+
+def test_override_can_repair_a_bad_padding_depth_in_json(tmp_path):
+    path = write_json(tmp_path, {"numbers_zero_padding_depth": 0})
+    config = ProteusConfig.from_json("known.txt", path, {"numbers_zero_padding_depth": 2})
+    assert config.numbers_zero_padding_depth == 2
 
 
 def test_override_can_repair_an_inconsistent_json(tmp_path):

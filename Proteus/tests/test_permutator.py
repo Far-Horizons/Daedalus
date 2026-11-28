@@ -1,12 +1,14 @@
+import dataclasses
 import pytest
 from collections import Counter
 from ProteusConfig import ProteusConfig
+from ProteusHarvester import ProteusHarvester
+from ProteusHelpers import is_valid_domain, parse_domain
 from ProteusPermutator import ProteusPermutator
 
 
-# every strategy toggle in the config, including the ones generate() doesn't call yet
+# every strategy generate() can run; each one has an enable_<name> toggle in the config
 ALL_STRATEGIES = ("prepend", "insert", "hyphenate", "concat", "replace", "add_numbers", "replace_numbers")
-IMPLEMENTED_STRATEGIES = ("prepend", "insert", "hyphenate", "concat", "replace", "add_numbers", "replace_numbers")
 
 
 def make_permutator(common_words=None, harvested_words=None, max_words=None, priority=True, min_occurrence=None,
@@ -39,6 +41,40 @@ def make_permutator(common_words=None, harvested_words=None, max_words=None, pri
         common_words=common_words,
         harvested_words=Counter(harvested_words) if harvested_words is not None else None,
     )
+
+
+def test_strategy_list_matches_the_config_toggles():
+    # fails when a strategy toggle is added to ProteusConfig without adding the strategy to ALL_STRATEGIES above,
+    # which would leave it switched on in every test that uses make_permutator
+    config_toggles = {field.name for field in dataclasses.fields(ProteusConfig) if field.name.startswith("enable_")}
+    assert config_toggles == {f"enable_{name}" for name in ALL_STRATEGIES}
+
+
+@pytest.mark.parametrize("strategy", ALL_STRATEGIES)
+def test_every_strategy_has_a_method(strategy):
+    assert callable(getattr(ProteusPermutator, strategy))
+
+
+# --- Setting up ---
+
+def test_starts_with_nothing_built_or_generated():
+    p = make_permutator(common_words=["www"], harvested_domains={"api.example.com"})
+    assert p.wordlist == set()
+    assert p.generated_domains == set()
+
+
+def test_unparseable_harvested_domains_are_ignored():
+    # localhost has no suffix, so it can't be split into labels and an apex; it must be dropped, not crash
+    p = make_permutator(harvested_domains={"localhost", "api.example.com"})
+    p.wordlist = {"dev"}
+    p.prepend()
+    assert p.generated_domains == {"dev.api.example.com"}
+
+
+def test_works_without_any_harvested_domains():
+    p = make_permutator(common_words=["dev"], harvested_domains=set(), strategies=ALL_STRATEGIES)
+    p.generate()
+    assert p.generated_domains == set()
 
 
 # --- Basic behaviour ---
@@ -115,7 +151,28 @@ def test_cap_of_zero_gives_empty_wordlist():
     assert p.wordlist == set()
 
 
+def test_cap_larger_than_the_word_supply_uses_everything():
+    p = make_permutator(common_words=["www"], harvested_words={"api": 1}, max_words=10)
+    p.build_wordlist()
+    assert p.wordlist == {"www", "api"}
+
+
+def test_building_twice_does_not_go_over_the_cap():
+    p = make_permutator(common_words=["www", "api", "mail"], max_words=2)
+    p.build_wordlist()
+    p.build_wordlist()
+    assert p.wordlist == {"www", "api"}
+
+
 # --- Common word priority ---
+
+def test_common_words_have_priority_by_default():
+    # no common_word_priority passed at all, so this is the config's own default
+    config = ProteusConfig(known_path="unused", max_permutation_words=1)
+    p = ProteusPermutator(config, harvested_domains=set(), common_words=["www"], harvested_words=Counter({"staging": 5}))
+    p.build_wordlist()
+    assert p.wordlist == {"www"}
+
 
 def test_priority_on_fills_common_words_first():
     p = make_permutator(common_words=["www", "api"], harvested_words={"staging": 5, "dev": 4}, max_words=3, priority=True)
@@ -209,6 +266,30 @@ def test_prepend_skips_invalid_domains():
     assert p.generated_domains == {"api.example.com"}
 
 
+def test_prepend_skips_words_that_make_an_invalid_domain():
+    # the wordlist is not checked when it is built, so every candidate is checked when it is made
+    p = make_permutator(harvested_domains={"example.com"})
+    p.wordlist = {"dev", "under_score", "-leading", "trailing-", "a" * 64, ""}
+    p.prepend()
+    assert p.generated_domains == {"dev.example.com"}
+
+
+def test_prepend_keeps_multi_part_suffix_whole():
+    p = make_permutator(harvested_domains={"example.co.uk"})
+    p.wordlist = {"dev"}
+    p.prepend()
+    assert p.generated_domains == {"dev.example.co.uk"}
+
+
+def test_prepend_twice_gives_the_same_result():
+    # generated_domains is a set, so running a strategy again must not change it
+    p = make_permutator(harvested_domains={"example.com"})
+    p.wordlist = {"dev"}
+    p.prepend()
+    p.prepend()
+    assert p.generated_domains == {"dev.example.com"}
+
+
 def test_prepend_with_empty_wordlist_generates_nothing():
     p = make_permutator(harvested_domains={"example.com"})
     p.prepend()
@@ -296,6 +377,25 @@ def test_hyphenate_skips_known_domains():
     assert p.generated_domains == {"api-dev.example.com", "dev-dev-api.example.com", "dev-api-dev.example.com"}
 
 
+def test_hyphenate_uses_its_own_depth_setting():
+    # the mirror image of test_concat_uses_its_own_depth_setting
+    p = make_permutator(harvested_domains={"api.main.example.com"}, deep_hyphenate=False, deep_concat=True,
+                        deep_add_numbers=True)
+    p.wordlist = {"dev"}
+    p.hyphenate()
+    assert p.generated_domains == {"dev-api.main.example.com", "api-dev.main.example.com"}
+
+
+def test_hyphenate_uses_every_word():
+    p = make_permutator(harvested_domains={"api.example.com"}, deep_hyphenate=False)
+    p.wordlist = {"dev", "qa"}
+    p.hyphenate()
+    assert p.generated_domains == {
+        "dev-api.example.com", "api-dev.example.com",
+        "qa-api.example.com", "api-qa.example.com",
+    }
+
+
 def test_hyphenate_follows_deep_all_when_not_set():
     # deep_hyphenate left unset, so deep_all=False should make hyphenate shallow
     config = ProteusConfig(known_path="unused", deep_all=False)
@@ -366,6 +466,23 @@ def test_concat_follows_deep_all_when_not_set():
     assert p.generated_domains == {"devapi.main.example.com", "apidev.main.example.com"}
 
 
+def test_concat_skips_known_domains():
+    # dev + api gives devapi.example.com, which was already harvested
+    p = make_permutator(harvested_domains={"devapi.example.com", "api.example.com"}, deep_concat=False)
+    p.wordlist = {"dev"}
+    p.concat()
+    assert p.generated_domains == {"apidev.example.com", "devdevapi.example.com", "devapidev.example.com"}
+
+
+def test_concat_skips_labels_that_get_too_long():
+    # 61 + len("dev") = 64, one over the 63 character label limit
+    long_label = "a" * 61
+    p = make_permutator(harvested_domains={f"{long_label}.example.com", "api.example.com"}, deep_concat=False)
+    p.wordlist = {"dev"}
+    p.concat()
+    assert p.generated_domains == {"devapi.example.com", "apidev.example.com"}
+
+
 def test_concat_never_touches_the_apex():
     p = make_permutator(harvested_domains={"api.example.co.uk"}, deep_concat=True)
     p.wordlist = {"dev"}
@@ -408,6 +525,21 @@ def test_replace_never_touches_the_apex():
 def test_replace_single_label_and_apex_domains_generate_nothing():
     p = make_permutator(harvested_domains={"api.example.com", "example.com"})
     p.wordlist = {"dev"}
+    p.replace()
+    assert p.generated_domains == set()
+
+
+def test_replace_uses_every_word():
+    p = make_permutator(harvested_domains={"api.main.example.com"})
+    p.wordlist = {"dev", "qa"}
+    p.replace()
+    assert p.generated_domains == {"api.dev.example.com", "api.qa.example.com"}
+
+
+def test_replace_skips_known_domains():
+    # swapping main for dev gives api.dev.example.com, which was already harvested
+    p = make_permutator(harvested_domains={"api.main.example.com", "api.dev.example.com"})
+    p.wordlist = {"dev", "main"}
     p.replace()
     assert p.generated_domains == set()
 
@@ -477,6 +609,36 @@ def test_add_numbers_deep_changes_every_label():
         "api1.main.example.com", "api-1.main.example.com",
         "api.main1.example.com", "api.main-1.example.com",
     }
+
+
+def test_add_numbers_uses_its_own_depth_setting():
+    # add_numbers must read deep_add_numbers, not one of the other two depth settings
+    p = make_permutator(harvested_domains={"api.main.example.com"}, deep_add_numbers=False, deep_hyphenate=True,
+                        deep_concat=True, numbers_floor=1, numbers_ceiling=1, zero_padding=False)
+    p.add_numbers()
+    assert p.generated_domains == {"api1.main.example.com", "api-1.main.example.com"}
+
+
+def test_add_numbers_floor_is_inclusive():
+    p = make_permutator(harvested_domains={"api.example.com"}, numbers_floor=8, numbers_ceiling=9, zero_padding=False)
+    p.add_numbers()
+    assert "api8.example.com" in p.generated_domains
+    assert "api7.example.com" not in p.generated_domains
+
+
+def test_add_numbers_single_number_range():
+    # floor and ceiling the same: exactly that one number
+    p = make_permutator(harvested_domains={"api.example.com"}, numbers_floor=5, numbers_ceiling=5, zero_padding=False)
+    p.add_numbers()
+    assert p.generated_domains == {"api5.example.com", "api-5.example.com"}
+
+
+def test_add_numbers_does_not_need_a_wordlist():
+    # the number strategies never look at the words
+    p = make_permutator(harvested_domains={"api.example.com"}, numbers_floor=1, numbers_ceiling=1, zero_padding=False)
+    assert p.wordlist == set()
+    p.add_numbers()
+    assert p.generated_domains == {"api1.example.com", "api-1.example.com"}
 
 
 def test_add_numbers_follows_deep_all_when_not_set():
@@ -577,6 +739,26 @@ def test_replace_numbers_never_touches_the_apex():
     assert p.generated_domains == {"api0.example2.com"}
 
 
+def test_replace_numbers_treats_a_run_of_digits_as_one_number():
+    # 12 is one number, not a 1 and a 2 to replace separately
+    p = make_permutator(harvested_domains={"web12.example.com"}, numbers_floor=0, numbers_ceiling=1)
+    p.replace_numbers()
+    assert p.generated_domains == {"web00.example.com", "web01.example.com"}
+
+
+def test_replace_numbers_label_that_is_only_a_number():
+    p = make_permutator(harvested_domains={"1.example.com"}, numbers_floor=1, numbers_ceiling=3)
+    p.replace_numbers()
+    assert p.generated_domains == {"2.example.com", "3.example.com"}
+
+
+def test_replace_numbers_floor_is_inclusive():
+    p = make_permutator(harvested_domains={"web5.example.com"}, numbers_floor=8, numbers_ceiling=9)
+    p.replace_numbers()
+    assert "web7.example.com" not in p.generated_domains
+    assert "web8.example.com" in p.generated_domains
+
+
 def test_replace_numbers_without_digits_generates_nothing():
     p = make_permutator(harvested_domains={"example.com", "api.example.com"})
     p.replace_numbers()
@@ -613,7 +795,7 @@ DESIGN_TABLE = {
 }
 
 
-@pytest.mark.parametrize("strategy", IMPLEMENTED_STRATEGIES)
+@pytest.mark.parametrize("strategy", ALL_STRATEGIES)
 def test_generate_runs_only_the_enabled_strategy(strategy):
     p = make_permutator(harvested_domains={"api1.main.example.com"}, strategies=(strategy,),
                         deep_hyphenate=True, deep_concat=True, deep_add_numbers=True)
@@ -661,10 +843,62 @@ def test_generate_keeps_existing_wordlist():
     assert p.generated_domains == {"api.example.com"}
 
 
+def test_generate_twice_gives_the_same_result():
+    p = make_permutator(harvested_domains={"api1.main.example.com"}, strategies=ALL_STRATEGIES)
+    p.wordlist = {"dev"}
+    p.generate()
+    first = set(p.generated_domains)
+    p.generate()
+    assert p.generated_domains == first
+
+
+# --- generate: rules that must hold for everything it produces ---
+
+def harvested_permutator():
+    # the real route: known domains go through the harvester, and its results feed a permutator with default settings
+    config = ProteusConfig(known_path="unused")
+    harvester = ProteusHarvester(config)
+    harvester.harvest([
+        "api1.main.example.com",
+        "dev-api.example.com",
+        "web02.staging.example.co.uk",
+        "xn--mnchen-3ya.example.com",
+        "a" * 60 + ".example.com",
+    ])
+    p = ProteusPermutator(config, harvester.harvested_domains, common_words=["www", "dev", "mail"],
+                          harvested_words=harvester.harvested_words)
+    p.generate()
+    return harvester, p
+
+
+def test_generate_never_returns_a_harvested_domain():
+    harvester, p = harvested_permutator()
+    assert len(p.generated_domains) > 0
+    assert p.generated_domains.isdisjoint(harvester.harvested_domains)
+
+
+def test_generate_only_returns_valid_domains():
+    harvester, p = harvested_permutator()
+    assert all(is_valid_domain(domain) for domain in p.generated_domains)
+
+
+def test_generate_never_leaves_the_harvested_apexes():
+    # whatever the strategies do to the labels, the registered domain and suffix must come out untouched
+    harvester, p = harvested_permutator()
+    apexes = {parse_domain(domain).apex for domain in p.generated_domains}
+    assert apexes == {"example.com", "example.co.uk"}
+
+
+def test_generate_only_returns_real_subdomains():
+    # the apex itself is always a harvested domain, so every result has at least one label in front of it
+    harvester, p = harvested_permutator()
+    assert all(parse_domain(domain).labels for domain in p.generated_domains)
+
+
 def test_generate_with_no_words_only_runs_number_strategies():
     # every strategy on, so the word strategies really are empty because of the missing words.
     # the number strategies don't use words, so their output is all that's left
-    p = make_permutator(harvested_domains={"api1.main.example.com"}, strategies=IMPLEMENTED_STRATEGIES,
+    p = make_permutator(harvested_domains={"api1.main.example.com"}, strategies=ALL_STRATEGIES,
                         deep_add_numbers=True)
     p.generate()
     assert p.generated_domains == DESIGN_TABLE["add_numbers"] | DESIGN_TABLE["replace_numbers"]

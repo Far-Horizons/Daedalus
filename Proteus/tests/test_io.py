@@ -3,7 +3,7 @@ from ProteusConfig import ProteusConfig
 from ProteusIO import ProteusIO
 
 
-def make_io(tmp_path, known_lines=None, common_lines=None, common_max_count=None, max_permutation_words=500):
+def make_io(tmp_path, known_lines=None, common_lines=None, max_common_words=None, max_permutation_words=500):
     # tmp_path is a fresh, empty folder that pytest creates for each test
     known_file = tmp_path / "known.txt"
     common_file = tmp_path / "common.txt"
@@ -13,8 +13,8 @@ def make_io(tmp_path, known_lines=None, common_lines=None, common_max_count=None
     config = ProteusConfig(
         known_path=known_file,
         common_path=common_file,
-        max_common_words=common_max_count,
-        # passed explicitly: with a max set, enforce_consistency turns an unset common_max_count into that max
+        max_common_words=max_common_words,
+        # passed explicitly: with a max set, enforce_consistency turns an unset max_common_words into that max
         max_permutation_words=max_permutation_words,
     )
     return ProteusIO(config)
@@ -56,6 +56,17 @@ def test_common_filters_by_pattern(tmp_path):
     assert io.load_common() == ["api", "dev-test"]
 
 
+def test_common_strips_and_lowercases_before_filtering(tmp_path):
+    # "WWW" only matches the label pattern after lowercasing, so the clean-up has to come first
+    io = make_io(tmp_path, common_lines=["  WWW  ", "Api"])
+    assert io.load_common() == ["www", "api"]
+
+
+def test_common_removes_duplicates(tmp_path):
+    io = make_io(tmp_path, common_lines=["www", "WWW", "api"])
+    assert io.load_common() == ["www", "api"]
+
+
 def test_common_skips_blank_lines(tmp_path):
     io = make_io(tmp_path, common_lines=["api", "", "   ", "dev"])
     assert io.load_common() == ["api", "dev"]
@@ -63,25 +74,25 @@ def test_common_skips_blank_lines(tmp_path):
 
 def test_common_no_limit_loads_everything(tmp_path):
     # both limits off, otherwise max_common_words silently becomes max_permutation_words
-    io = make_io(tmp_path, common_lines=["a", "b", "c", "d"], common_max_count=None, max_permutation_words=None)
+    io = make_io(tmp_path, common_lines=["a", "b", "c", "d"], max_common_words=None, max_permutation_words=None)
     assert io.config.max_common_words is None
     assert io.load_common() == ["a", "b", "c", "d"]
 
 
 def test_common_limit_of_zero_loads_nothing(tmp_path):
     # 0 is a real limit, not "no limit"; a truthiness check (if line_limit:) would load everything
-    io = make_io(tmp_path, common_lines=["a", "b"], common_max_count=0, max_permutation_words=0)
+    io = make_io(tmp_path, common_lines=["a", "b"], max_common_words=0, max_permutation_words=0)
     assert io.load_common() == []
 
 
 def test_common_limit(tmp_path):
-    io = make_io(tmp_path, common_lines=["a", "b", "c", "d"], common_max_count=2)
+    io = make_io(tmp_path, common_lines=["a", "b", "c", "d"], max_common_words=2)
     assert io.load_common() == ["a", "b"]
 
 
 def test_common_limit_ignores_skipped_lines(tmp_path):
     # blank, invalid and duplicate lines must not use up the limit
-    io = make_io(tmp_path, common_lines=["a", "", "foo_bar", "a", "b", "c"], common_max_count=2)
+    io = make_io(tmp_path, common_lines=["a", "", "foo_bar", "a", "b", "c"], max_common_words=2)
     assert io.load_common() == ["a", "b"]
 
 
@@ -98,8 +109,38 @@ def test_common_duplicate_keeps_first_position(tmp_path):
 
 def test_common_limit_keeps_top_of_file(tmp_path):
     # not alphabetical on purpose: the limit must keep the first lines, not the "smallest"
-    io = make_io(tmp_path, common_lines=["www", "mail", "api", "dev"], common_max_count=2)
+    io = make_io(tmp_path, common_lines=["www", "mail", "api", "dev"], max_common_words=2)
     assert io.load_common() == ["www", "mail"]
+
+
+def test_shipped_common_word_list_loads_completely():
+    # the real common_words/most_common.txt: every line must be a usable word.
+    # A line that is not a valid label, or a repeated word, would be dropped without any warning.
+    config = ProteusConfig(known_path="unused", max_permutation_words=None)
+    words = ProteusIO(config).load_common()
+    with open(config.common_path) as f:
+        lines_in_file = [line for line in f if line.strip()]
+    assert len(words) > 0
+    assert len(words) == len(lines_in_file)
+
+
+def test_empty_files_load_as_empty_lists(tmp_path):
+    io = make_io(tmp_path, known_lines=[], common_lines=[])
+    assert io.load_known() == []
+    assert io.load_common() == []
+
+
+def test_file_without_final_newline_keeps_its_last_line(tmp_path):
+    io = make_io(tmp_path)
+    (tmp_path / "known.txt").write_text("api.example.com\ndev.example.com")
+    assert io.load_known() == ["api.example.com", "dev.example.com"]
+
+
+def test_windows_line_endings_are_stripped(tmp_path):
+    # written as bytes so the \r\n really ends up in the file
+    io = make_io(tmp_path)
+    (tmp_path / "known.txt").write_bytes(b"api.example.com\r\ndev.example.com\r\n")
+    assert io.load_known() == ["api.example.com", "dev.example.com"]
 
 
 # --- errors ---
@@ -223,6 +264,13 @@ def test_generated_domains_empty_set_makes_an_empty_file(tmp_path):
     path = tmp_path / "gen_domains.txt"
     make_write_io(path).write_generated_domains(set())
     assert path.read_text() == ""
+
+
+def test_generated_domains_accepts_a_list(tmp_path):
+    # the hint is Iterable, so a sorted list of domains must work as well as a set
+    path = tmp_path / "gen_domains.txt"
+    make_write_io(path).write_generated_domains(["b.example.com", "a.example.com"])
+    assert path.read_text() == "b.example.com\na.example.com\n"
 
 
 def test_generated_domains_second_run_replaces_the_first(tmp_path):

@@ -47,6 +47,16 @@ def test_rejects_malformed_domains(bad):
     assert not is_valid_domain(bad)
 
 
+def test_single_label_is_valid_syntax():
+    # is_valid_domain only checks how the text is built, not whether a real suffix is in it.
+    # Throwing out names like this is parse_domain's job (see test_parse_returns_none_without_domain_or_suffix).
+    assert is_valid_domain("localhost")
+
+
+def test_hyphens_inside_a_label_are_valid():
+    assert is_valid_domain("a-b--c.example.com")
+
+
 # --- Label length limit (63) ---
 
 def test_label_at_limit_is_valid():
@@ -55,6 +65,10 @@ def test_label_at_limit_is_valid():
 
 def test_label_over_limit_is_rejected():
     assert not is_valid_domain("a" * 64 + ".example.com")
+
+
+def test_last_label_over_limit_is_rejected():
+    assert not is_valid_domain("example." + "a" * 64)
 
 
 def test_long_label_in_the_middle_is_rejected():
@@ -92,6 +106,29 @@ def test_fqdn_with_multi_part_suffix():
 def test_apex_ignores_labels():
     d = Domain(labels=("api", "main"), domain="example", suffix="co.uk")
     assert d.apex == "example.co.uk"
+
+
+def test_equal_domains_are_the_same_in_a_set():
+    # the permutator keeps Domains in a set and checks "domain not in harvested_domains",
+    # which only works when two Domains with the same parts count as one
+    a = Domain(labels=("api",), domain="example", suffix="com")
+    b = Domain(labels=("api",), domain="example", suffix="com")
+    assert a == b
+    assert len({a, b}) == 1
+    assert b in {a}
+
+
+def test_domains_with_different_labels_are_different():
+    a = Domain(labels=("api",), domain="example", suffix="com")
+    b = Domain(labels=("dev",), domain="example", suffix="com")
+    assert a != b
+    assert len({a, b}) == 2
+
+
+def test_label_order_matters():
+    a = Domain(labels=("api", "dev"), domain="example", suffix="com")
+    b = Domain(labels=("dev", "api"), domain="example", suffix="com")
+    assert a != b
 
 
 def test_domain_is_frozen():
@@ -135,6 +172,10 @@ def test_parse_returns_none_without_domain_or_suffix(bad):
     assert parse_domain(bad) is None
 
 
+def test_parse_keeps_hyphens_and_digits_in_labels():
+    assert parse_domain("dev-api1.example.com") == Domain(labels=("dev-api1",), domain="example", suffix="com")
+
+
 def test_parse_does_not_repair_malformed_input():
     # validation is the caller's job (is_valid_domain); parse_domain must not hide broken input
     assert parse_domain("a..b.example.com").labels == ("a", "", "b")
@@ -154,6 +195,13 @@ def test_parse_set_drops_unparseable_domains():
     assert parse_domain_set({"api.example.com", "localhost", "foo.invalidtld", ""}) == {
         Domain(labels=("api",), domain="example", suffix="com"),
     }
+
+
+def test_parse_set_merges_duplicates():
+    # the input is a set, so real duplicates can't come in, but the result must be a set as well
+    result = parse_domain_set({"api.example.com"})
+    assert isinstance(result, set)
+    assert len(result) == 1
 
 
 def test_parse_set_of_nothing_is_empty():
