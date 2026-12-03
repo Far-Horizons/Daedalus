@@ -1,14 +1,15 @@
 from dataclasses import dataclass
 from ProteusConfig import ProteusConfig
-from enum import Enum
 from collections.abc import Iterable
 import asyncio
 import dns.asyncresolver, dns.rdatatype, dns.resolver, dns.exception, dns.message
 
 # TODO: make these constants config options
-WORKERS = 20
-TIMEOUT = 2
-LIFETIME= 5
+WORKERS         = 20
+TIMEOUT         = 2
+LIFETIME        = 5
+MAX_ATTEMPTS    = 3
+DEFAULT_RTYPES  = [dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA]
 
 @dataclass(frozen=True)
 class DNSRecord:
@@ -27,16 +28,11 @@ class ResolvedDomain:
     name: str
     records: list[DNSRecord]
 
-class LookupStatus(Enum):
-    HIT = "hit"
-    NO_IP = "no_ip"
-    NXDOMAIN = "nxdomain"
-    FAILED = "failed"
-
 @dataclass
 class LookupResult:
-    status: LookupStatus
+    nxdomain: bool
     records: list[DNSRecord]
+    answered_types: list[dns.rdatatype.RdataType]
     failed_types: list[dns.rdatatype.RdataType]
 
 @dataclass
@@ -52,6 +48,15 @@ class ResolverResult:
     wildcards: list[WildcardParent]
     failed: list[FailedQuery]
 
+@dataclass
+class PendingName:
+    name: str
+    remaining_types: dict[dns.rdatatype.RdataType, int] # dict key is record type, value is how many times it has failed
+    records: list[DNSRecord]
+    given_up: dict[dns.rdatatype.RdataType, int]
+    answered: bool = False
+    last_round: bool = False # if the first type repeatedly fails (NoNameservers, Timeout) the other types all get 1 try if they have not been tried yet
+
 class ProteusResolver:
     def __init__(self, config: ProteusConfig | None): # TODO: Remove None, this is only here for testing purposes
         self.config = config
@@ -66,7 +71,7 @@ class ProteusResolver:
         results = ResolverResult(resolved=[], exist_without_ip=[], wildcards=[], failed=[])
         queue = asyncio.Queue()
         for name in names:
-            queue.put_nowait(name)
+            queue.put_nowait(PendingName(name=name, remaining_types=dict.fromkeys(DEFAULT_RTYPES, 0), records=[], given_up={}))
         tasks = []
         for _ in range(WORKERS):
             tasks.append(asyncio.create_task(self._worker(queue=queue, results=results)))
@@ -77,21 +82,38 @@ class ProteusResolver:
 
     async def _worker(self, queue: asyncio.Queue, results: ResolverResult) -> None:
         while True:
-            name = await queue.get()
+            item = await queue.get()
             try:
-                lookup = await self._lookup(name)
-                if lookup.status == LookupStatus.HIT:
-                    results.resolved.append(ResolvedDomain(name=name, records=lookup.records))
-                elif lookup.status == LookupStatus.NO_IP:
-                    results.exist_without_ip.append(ResolvedDomain(name=name, records=lookup.records))
-
-                for failure in lookup.failed_types:
-                    results.failed.append(FailedQuery(name=name, rtype=failure, fails=1))
+                rtypes = list(item.remaining_types)
+                result = await self._lookup(name=item.name, rtypes=rtypes)
+                if result.nxdomain:
+                    if not item.answered:
+                        continue
+                    self._finalize(item=item, results=results)
+                    continue
+                for record in result.records:
+                    if record not in item.records:
+                        item.records.append(record)
+                if result.answered_types:
+                    item.answered = True
+                for rtype in result.answered_types:
+                    del item.remaining_types[rtype]
+                for rtype in result.failed_types:
+                    item.remaining_types[rtype] += 1
+                    if item.remaining_types[rtype] >= MAX_ATTEMPTS or item.last_round:
+                        item.given_up[rtype] = item.remaining_types[rtype]
+                        del item.remaining_types[rtype]
+                if rtypes[0] in item.given_up:
+                    item.last_round = True
+                if item.remaining_types:
+                    queue.put_nowait(item=item)
+                else:
+                    self._finalize(item=item, results=results)
             except Exception as e:
-                print(f"worker failed on {name}: {e!r}")
+                print(f"worker failed on {item.name}: {e!r}")
             finally:
                 queue.task_done()
-
+            
     def _add_records(self, response:dns.message.Message, records: list[DNSRecord]) -> None:
         for rrset in response.answer:
             record_type = rrset.rdtype
@@ -100,34 +122,33 @@ class ProteusResolver:
                 if record not in records:
                     records.append(record)
 
-    async def _lookup(self, name: str) -> LookupResult:
+    async def _lookup(self, name: str, rtypes: list[dns.rdatatype.RdataType]) -> LookupResult:
         records: list[DNSRecord] = []
+        answered_types: list[dns.rdatatype.RdataType] = []
         failed_types: list[dns.rdatatype.RdataType] = []
-        
-        # try A record lookup
-        try:
-            answer = await self.resolver.resolve(name, "A")
-            self._add_records(response=answer.response, records=records)
-        except dns.resolver.NoAnswer as e:
-            self._add_records(response=e.response(), records=records)
-        except dns.resolver.NXDOMAIN:
-            return LookupResult(status=LookupStatus.NXDOMAIN, records=[], failed_types=[])
-        except (dns.resolver.NoNameservers, dns.exception.Timeout):
-            return LookupResult(status=LookupStatus.FAILED, records=[], failed_types=[dns.rdatatype.RdataType.A])
 
-        # try AAAA record lookup
-        try:
-            answer = await self.resolver.resolve(name, "AAAA")
-            self._add_records(response=answer.response, records=records)
-        except dns.resolver.NoAnswer as e:
-            self._add_records(response=e.response(), records=records)
-        except dns.resolver.NXDOMAIN:
-            pass
-        except (dns.resolver.NoNameservers, dns.exception.Timeout):
-            failed_types.append(dns.rdatatype.RdataType.AAAA)
+        for i, rtype in enumerate(rtypes):
+            try:
+                answer = await self.resolver.resolve(name, rtype)
+                self._add_records(response=answer.response, records=records)
+                answered_types.append(rtype)
+            except dns.resolver.NoAnswer as e:
+                self._add_records(response=e.response(), records=records)
+                answered_types.append(rtype)
+            except dns.resolver.NXDOMAIN:
+                if not answered_types:
+                    return LookupResult(nxdomain=True, records=[], answered_types=[], failed_types=[])
+                answered_types.append(rtype)
+            except (dns.resolver.NoNameservers, dns.exception.Timeout):
+                failed_types.append(rtype)
+                if i == 0:
+                    break
+        return LookupResult(nxdomain=False, records=records, answered_types=answered_types, failed_types=failed_types)
 
-        if any(r.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA) for r in records):
-            status = LookupStatus.HIT
-        else:
-            status = LookupStatus.NO_IP
-        return LookupResult(status=status, records=records, failed_types=failed_types)
+    def _finalize(self, item: PendingName, results: ResolverResult) -> None:
+        if any(r.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA) for r in item.records):
+            results.resolved.append(ResolvedDomain(name=item.name, records=item.records))
+        elif item.answered:
+            results.exist_without_ip.append(ResolvedDomain(name=item.name, records=item.records))
+        for fail, count in item.given_up.items():
+            results.failed.append(FailedQuery(name=item.name, rtype=fail, fails=count))
