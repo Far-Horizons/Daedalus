@@ -1,6 +1,9 @@
 from dataclasses import dataclass
 from ProteusConfig import ProteusConfig
 from collections.abc import Iterable
+import ProteusHelpers
+import random
+import string
 import asyncio
 import dns.asyncresolver, dns.rdatatype, dns.resolver, dns.exception, dns.message
 
@@ -10,6 +13,8 @@ TIMEOUT         = 2
 LIFETIME        = 5
 MAX_ATTEMPTS    = 3
 DEFAULT_RTYPES  = [dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA]
+WILDCARD_PROBES = 3
+WILDCARD_PROBE_LENGTH = 8
 
 @dataclass(frozen=True)
 class DNSRecord:
@@ -45,7 +50,7 @@ class WildcardParent:
 class ResolverResult:
     resolved: list[ResolvedDomain]
     exist_without_ip: list[ResolvedDomain]
-    wildcards: list[WildcardParent]
+    wildcards: dict[str, WildcardParent]
     failed: list[FailedQuery]
 
 @dataclass
@@ -68,16 +73,23 @@ class ProteusResolver:
         return asyncio.run(self._resolve_all_async(names))
 
     async def _resolve_all_async(self, names: Iterable[str]) -> ResolverResult:
-        results = ResolverResult(resolved=[], exist_without_ip=[], wildcards=[], failed=[])
-        queue = asyncio.Queue()
+        results = ResolverResult(resolved=[], exist_without_ip=[], wildcards={}, failed=[])
+        names = list(names) # make sure generators don't break
+        parents: set[str] = set()
         for name in names:
-            queue.put_nowait(PendingName(name=name, remaining_types=dict.fromkeys(DEFAULT_RTYPES, 0), records=[], given_up={}))
-        tasks = []
-        for _ in range(WORKERS):
-            tasks.append(asyncio.create_task(self._worker(queue=queue, results=results)))
-        await queue.join()
-        for task in tasks:
-            task.cancel()
+            parsed_name = ProteusHelpers.parse_domain(name)
+            if parsed_name is None or not parsed_name.labels:
+                continue
+            parents.add(name.split(".", 1)[1])
+        probe_queue = asyncio.Queue()
+        for parent in parents:
+            probe_queue.put_nowait(parent)
+        await self._run_workers(probe_queue, self._probe_worker, results)
+        
+        name_queue = asyncio.Queue()
+        for name in names:
+            name_queue.put_nowait(PendingName(name=name, remaining_types=dict.fromkeys(DEFAULT_RTYPES, 0), records=[], given_up={}))
+        await self._run_workers(name_queue, self._worker, results)
         return results
 
     async def _worker(self, queue: asyncio.Queue, results: ResolverResult) -> None:
@@ -113,7 +125,27 @@ class ProteusResolver:
                 print(f"worker failed on {item.name}: {e!r}")
             finally:
                 queue.task_done()
-            
+
+    async def _probe_worker(self, queue: asyncio.Queue, results: ResolverResult) -> None:
+        while True:
+            parent = await queue.get()
+            try:
+                wildcard = await self._probe_parent(parent)
+                if wildcard is not None:
+                    results.wildcards[parent] = wildcard
+            except Exception as e:
+                print(f"probe worker failed on {parent}: {e!r}")
+            finally:
+                queue.task_done()
+
+    async def _run_workers(self, queue: asyncio.Queue, worker, *args) -> None:
+        tasks = []
+        for _ in range(WORKERS):
+            tasks.append(asyncio.create_task(worker(queue, *args)))
+        await queue.join()
+        for task in tasks:
+            task.cancel()
+
     def _add_records(self, response:dns.message.Message, records: list[DNSRecord]) -> None:
         for rrset in response.answer:
             record_type = rrset.rdtype
@@ -146,9 +178,37 @@ class ProteusResolver:
         return LookupResult(nxdomain=False, records=records, answered_types=answered_types, failed_types=failed_types)
 
     def _finalize(self, item: PendingName, results: ResolverResult) -> None:
+        ips = set()
+        for record in item.records:
+            if record.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA):
+                ips.add(record.value)
+        parent = item.name.partition(".")[2]
+        wildcard = results.wildcards.get(parent)
+        if wildcard is not None and ips and ips.issubset(wildcard.ips):
+            wildcard.rejected += 1
+            return
         if any(r.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA) for r in item.records):
             results.resolved.append(ResolvedDomain(name=item.name, records=item.records))
         elif item.answered:
             results.exist_without_ip.append(ResolvedDomain(name=item.name, records=item.records))
         for fail, count in item.given_up.items():
             results.failed.append(FailedQuery(name=item.name, rtype=fail, fails=count))
+
+    def _create_wildcard_probe_names(self, parent: str) -> list[str]:
+        probe_names: list[str] = []
+        chars = string.ascii_lowercase + string.digits
+        for _ in range(WILDCARD_PROBES):
+            probe_names.append(f"{''.join(random.choices(chars, k=WILDCARD_PROBE_LENGTH))}.{parent}")
+        return probe_names
+
+    async def _probe_parent(self, parent:str) -> WildcardParent | None:
+        probe_names = self._create_wildcard_probe_names(parent)
+        ips: set[str] = set()
+        for probe_name in probe_names:
+            result = await self._lookup(probe_name, DEFAULT_RTYPES)
+            for record in result.records:
+                if record.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA):
+                    ips.add(record.value)
+        if ips:
+            return WildcardParent(name=parent, ips=ips, rejected=0)
+        return None

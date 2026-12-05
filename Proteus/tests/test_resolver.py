@@ -8,7 +8,7 @@ import dns.exception
 import dns.rrset
 import ProteusResolver as resolver_module
 from ProteusConfig import ProteusConfig
-from ProteusResolver import ProteusResolver, DNSRecord, PendingName, ResolverResult
+from ProteusResolver import ProteusResolver, DNSRecord, PendingName, ResolverResult, WildcardParent
 
 # These tests never send DNS traffic: every ProteusResolver gets a FakeResolver instead of
 # the real dns.asyncresolver.Resolver. The fake builds the same objects dnspython would
@@ -53,6 +53,9 @@ def outcome(kind, name, rtype):
     target = TARGET + "."
     if kind == "hit":
         response = make_response(fqdn, rtype, [(fqdn, rtype, value_for(rtype))])
+    elif kind == "other_hit":
+        # a different IP than "hit", e.g. a real host under a wildcard
+        response = make_response(fqdn, rtype, [(fqdn, rtype, value_for(rtype, 99))])
     elif kind == "multi_hit":
         response = make_response(fqdn, rtype, [(fqdn, rtype, value_for(rtype, 1)), (fqdn, rtype, value_for(rtype, 2))])
     elif kind == "chain_hit":
@@ -81,13 +84,19 @@ class FakeResolver:
 
     plan maps a name to {type: outcome}, e.g. {"A": "hit", "AAAA": ["timeout", "hit"]}.
     An outcome can be one kind (the same every time) or a list with one kind per attempt;
-    the last kind in a list repeats. Names not in the plan use default.
+    the last kind in a list repeats.
+    wildcards maps a parent to {type: outcome}: a name that is not in the plan but sits directly
+    under that parent gets that outcome, like a real *.parent record would (a wildcard never
+    answers for names that exist, so the plan comes first). Every other name uses default.
+    The default default is NXDOMAIN, so the random wildcard probe names find nothing unless a
+    test sets up a wildcard (or a catch-all default, which is a wildcard by definition).
     A type missing from a name's plan fails the test if it is asked anyway.
     Every call is recorded in asked as (name, type text), so tests can check what was sent.
     """
 
-    def __init__(self, plan=None, default=None, delay=0.0):
+    def __init__(self, plan=None, default=None, delay=0.0, wildcards=None):
         self.plan = plan or {}
+        self.wildcards = wildcards or {}
         self.default = default if default is not None else {"A": "nxdomain"}
         self.delay = delay
         self.asked = []
@@ -105,7 +114,7 @@ class FakeResolver:
         try:
             if self.delay:
                 await asyncio.sleep(self.delay)
-            kinds = self.plan.get(name, self.default)
+            kinds = self.kinds_for(name)
             if rtype not in kinds:
                 raise AssertionError(f"{rtype} for {name} should not have been asked")
             kind = kinds[rtype]
@@ -118,11 +127,19 @@ class FakeResolver:
             raise result
         return result
 
+    def kinds_for(self, name):
+        if name in self.plan:
+            return self.plan[name]
+        parent = name.partition(".")[2]
+        if parent in self.wildcards:
+            return self.wildcards[parent]
+        return self.default
 
-def make_resolver(plan=None, default=None, delay=0.0):
+
+def make_resolver(plan=None, default=None, delay=0.0, wildcards=None):
     # known_path is required by the config, but the resolver never reads it
     resolver = ProteusResolver(ProteusConfig(known_path="unused"))
-    resolver.resolver = FakeResolver(plan, default, delay)
+    resolver.resolver = FakeResolver(plan, default, delay, wildcards)
     return resolver
 
 
@@ -132,14 +149,27 @@ def lookup(kinds, rtypes=(A, AAAA), name="x.example.com"):
     return result, [rtype for _, rtype in resolver.resolver.asked]
 
 
-def resolve(plan, default=None):
-    resolver = make_resolver(plan, default)
+def resolve(plan, default=None, wildcards=None):
+    resolver = make_resolver(plan, default, wildcards=wildcards)
     result = resolver.resolve_all(list(plan))
     return result, resolver.resolver
 
 
 def asked_for(fake, name):
     return [rtype for asked_name, rtype in fake.asked if asked_name == name]
+
+
+def probes_asked(fake, names):
+    # every asked name that is not one of the input names is a wildcard probe
+    return [asked_name for asked_name, _ in fake.asked if asked_name not in names]
+
+
+def probed_parents(fake, names):
+    return {probe.partition(".")[2] for probe in probes_asked(fake, names)}
+
+
+def all_hit(names):
+    return {name: {"A": "hit", "AAAA": "noanswer"} for name in names}
 
 
 def failed_set(result):
@@ -150,8 +180,8 @@ def rtypes(records):
     return [record.rtype for record in records]
 
 
-def empty_results():
-    return ResolverResult(resolved=[], exist_without_ip=[], wildcards=[], failed=[])
+def empty_results(wildcards=None):
+    return ResolverResult(resolved=[], exist_without_ip=[], wildcards=dict(wildcards or {}), failed=[])
 
 
 def pending(records=(), answered=False, given_up=None, name="x.example.com"):
@@ -159,8 +189,18 @@ def pending(records=(), answered=False, given_up=None, name="x.example.com"):
                        given_up=dict(given_up or {}), answered=answered)
 
 
-def ip_record(rtype=A, value="192.0.2.1"):
-    return DNSRecord(owner="x.example.com", rtype=rtype, value=value)
+def ip_record(rtype=A, value="192.0.2.1", owner="x.example.com"):
+    return DNSRecord(owner=owner, rtype=rtype, value=value)
+
+
+def finalize(item, results):
+    ProteusResolver(ProteusConfig(known_path="unused"))._finalize(item, results)
+
+
+def fixed_probe_names(resolver, monkeypatch):
+    # replaces the random probe labels with p0, p1, ... so a plan can give each probe its own answer
+    monkeypatch.setattr(resolver, "_create_wildcard_probe_names",
+                        lambda parent: [f"p{i}.{parent}" for i in range(resolver_module.WILDCARD_PROBES)])
 
 
 # --- Setting up ---
@@ -522,8 +562,8 @@ def test_resolved_domain_carries_its_records():
     assert rtypes(chain.records) == [CNAME, A]
 
 
-def test_wildcards_stay_empty_until_wildcard_detection_exists():
-    assert resolve_mixed().wildcards == []
+def test_no_wildcards_when_every_probe_gets_nxdomain():
+    assert resolve_mixed().wildcards == {}
 
 
 # --- resolve_all: retries ---
@@ -586,7 +626,8 @@ def test_retries_go_to_the_back_of_the_queue(monkeypatch):
         "c.example.com":     {"A": "hit", "AAAA": "noanswer"},
     }
     _, fake = resolve(plan)
-    assert fake.asked == [
+    # the probes of example.com run first (see the wildcard tests); only the names' order matters here
+    assert [q for q in fake.asked if q[0] in plan] == [
         ("flaky.example.com", "A"),
         ("b.example.com", "A"), ("b.example.com", "AAAA"),
         ("c.example.com", "A"), ("c.example.com", "AAAA"),
@@ -682,27 +723,28 @@ def test_nxdomain_on_a_retry_keeps_what_was_found_earlier():
 
 def test_every_name_is_looked_up_once():
     names = [f"n{i}.example.com" for i in range(resolver_module.WORKERS * 5 + 3)]
-    resolver = make_resolver(default={"A": "hit", "AAAA": "noanswer"})
+    resolver = make_resolver(all_hit(names))
     result = resolver.resolve_all(names)
     assert sorted(d.name for d in result.resolved) == sorted(names)
-    asked_a = [name for name, rtype in resolver.resolver.asked if rtype == "A"]
+    asked_a = [name for name, rtype in resolver.resolver.asked if rtype == "A" and name in names]
     assert sorted(asked_a) == sorted(names)
 
 
 def test_empty_input_gives_an_empty_result():
     result = make_resolver().resolve_all([])
-    assert (result.resolved, result.exist_without_ip, result.wildcards, result.failed) == ([], [], [], [])
+    assert (result.resolved, result.exist_without_ip, result.wildcards, result.failed) == ([], [], {}, [])
 
 
 def test_accepts_any_iterable_of_names():
     # the Permutator hands over a set
-    result = make_resolver(default={"A": "hit", "AAAA": "noanswer"}).resolve_all({"a.example.com", "b.example.com"})
+    names = {"a.example.com", "b.example.com"}
+    result = make_resolver(all_hit(names)).resolve_all(names)
     assert {d.name for d in result.resolved} == {"a.example.com", "b.example.com"}
 
 
 def test_lookups_run_concurrently_but_never_above_the_worker_count():
     names = [f"n{i}.example.com" for i in range(resolver_module.WORKERS * 3)]
-    resolver = make_resolver(default={"A": "hit", "AAAA": "noanswer"}, delay=0.01)
+    resolver = make_resolver(all_hit(names), delay=0.01)
     resolver.resolve_all(names)
     assert resolver.resolver.max_in_flight == resolver_module.WORKERS
 
@@ -724,6 +766,369 @@ def test_one_broken_name_does_not_stop_the_run(capsys):
 def test_a_bug_on_every_name_still_finishes(capsys):
     # more broken names than workers: if a bug killed its worker, join() would hang here
     names = [f"n{i}.example.com" for i in range(resolver_module.WORKERS * 2)]
-    result = resolve_with_deadline(make_resolver(default={"A": "bug"}), names)
+    plan = {name: {"A": "bug"} for name in names}
+    result = resolve_with_deadline(make_resolver(plan), names)
     assert result.resolved == []
-    assert capsys.readouterr().out.count("worker failed") == len(names)
+    lines = capsys.readouterr().out.splitlines()
+    assert sum(line.startswith("worker failed") for line in lines) == len(names)
+
+
+# --- wildcards: the probe names ---
+
+def test_there_is_at_least_one_probe_per_parent():
+    assert resolver_module.WILDCARD_PROBES >= 1
+    assert resolver_module.WILDCARD_PROBE_LENGTH >= 1
+
+
+def test_probe_names_count_and_parent():
+    probes = make_resolver()._create_wildcard_probe_names("wild.example.com")
+    assert len(probes) == resolver_module.WILDCARD_PROBES
+    assert all(probe.endswith(".wild.example.com") for probe in probes)
+
+
+def test_probe_names_add_exactly_one_random_label():
+    allowed = set("abcdefghijklmnopqrstuvwxyz0123456789")
+    for probe in make_resolver()._create_wildcard_probe_names("wild.example.com"):
+        label, _, parent = probe.partition(".")
+        assert parent == "wild.example.com"
+        assert len(label) == resolver_module.WILDCARD_PROBE_LENGTH
+        assert set(label) <= allowed, label
+
+
+def test_probe_names_differ_between_calls():
+    # fixed labels could be guessed (or happen to exist); with 36**8 options a repeat means no randomness
+    resolver = make_resolver()
+    first = resolver._create_wildcard_probe_names("example.com")
+    second = resolver._create_wildcard_probe_names("example.com")
+    assert set(first).isdisjoint(second)
+
+
+# --- wildcards: which parents are probed ---
+
+def probe_run(names, plan=None):
+    resolver = make_resolver(plan or {})
+    resolver.resolve_all(names)
+    return resolver.resolver
+
+
+def test_only_the_direct_parent_is_probed():
+    names = ["a.b.c.example.com"]
+    assert probed_parents(probe_run(names), names) == {"b.c.example.com"}
+
+
+def test_an_apex_name_is_not_probed():
+    # probing the parent of example.com would mean probing the public suffix com
+    names = ["example.com"]
+    assert probed_parents(probe_run(names), names) == set()
+
+
+@pytest.mark.parametrize("name", ["x.gov.ph", "example.co.uk"])
+def test_a_public_suffix_is_never_probed(name):
+    # both are apexes; their parents gov.ph and co.uk are public suffixes (a whole registry, not a target)
+    assert probed_parents(probe_run([name]), [name]) == set()
+
+
+@pytest.mark.parametrize("name", ["localhost", "gov.ph", "com", "not a domain"])
+def test_names_that_are_not_valid_domains_are_not_probed(name):
+    assert probed_parents(probe_run([name]), [name]) == set()
+
+
+def test_a_parent_shared_by_several_names_is_probed_once():
+    names = ["a.example.com", "b.example.com", "c.example.com"]
+    fake = probe_run(names)
+    assert probed_parents(fake, names) == {"example.com"}
+    assert len(set(probes_asked(fake, names))) == resolver_module.WILDCARD_PROBES
+
+
+def test_every_distinct_parent_is_probed():
+    names = ["a.one.example.com", "b.two.example.com", "c.example.com", "example.com"]
+    assert probed_parents(probe_run(names), names) == {"one.example.com", "two.example.com", "example.com"}
+
+
+def test_every_probe_phase_lookup_happens_before_any_name_is_looked_up():
+    # _finalize reads results.wildcards, so every parent must be probed before the first name finishes
+    names = [f"n{i}.sub{i % 3}.example.com" for i in range(resolver_module.WORKERS * 2)]
+    fake = probe_run(names, all_hit(names))
+    order = [asked_name in names for asked_name, _ in fake.asked]
+    first_name = order.index(True)
+    assert all(order[first_name:])
+    assert first_name == 3 * resolver_module.WILDCARD_PROBES
+
+
+# --- wildcards: _probe_parent ---
+
+def probe(parent, plan, monkeypatch):
+    resolver = make_resolver(plan)
+    fixed_probe_names(resolver, monkeypatch)
+    return asyncio.run(resolver._probe_parent(parent))
+
+
+def test_no_wildcard_when_every_probe_is_nxdomain(monkeypatch):
+    assert probe("example.com", {}, monkeypatch) is None
+
+
+def test_no_wildcard_when_probes_exist_without_ip(monkeypatch):
+    # known gap: a wildcard without A/AAAA (e.g. only TXT) is not detected
+    plan = {f"p{i}.example.com": {"A": "noanswer", "AAAA": "noanswer"} for i in range(resolver_module.WILDCARD_PROBES)}
+    assert probe("example.com", plan, monkeypatch) is None
+
+
+def test_a_probe_that_times_out_counts_as_no_wildcard(monkeypatch):
+    # known gap: a timeout is not retried, so a slow wildcard is missed
+    plan = {f"p{i}.example.com": {"A": "timeout"} for i in range(resolver_module.WILDCARD_PROBES)}
+    assert probe("example.com", plan, monkeypatch) is None
+
+
+def test_a_wildcard_is_returned_with_its_ip(monkeypatch):
+    plan = {f"p{i}.example.com": {"A": "hit", "AAAA": "noanswer"} for i in range(resolver_module.WILDCARD_PROBES)}
+    wildcard = probe("example.com", plan, monkeypatch)
+    assert wildcard == WildcardParent(name="example.com", ips={"192.0.2.1"}, rejected=0)
+
+
+def test_one_answering_probe_is_enough(monkeypatch):
+    plan = {"p0.example.com": {"A": "hit", "AAAA": "noanswer"}}
+    wildcard = probe("example.com", plan, monkeypatch)
+    assert wildcard is not None and wildcard.ips == {"192.0.2.1"}
+
+
+def test_ips_from_every_probe_are_collected(monkeypatch):
+    # a wildcard can rotate IPs, so one probe may see only part of the set
+    plan = {
+        "p0.example.com": {"A": "hit", "AAAA": "noanswer"},
+        "p1.example.com": {"A": "multi_hit", "AAAA": "noanswer"},
+        "p2.example.com": {"A": "noanswer", "AAAA": "hit"},
+    }
+    monkeypatch.setattr(resolver_module, "WILDCARD_PROBES", 3)
+    wildcard = probe("example.com", plan, monkeypatch)
+    assert wildcard.ips == {"192.0.2.1", "192.0.2.2", "2001:db8::1"}
+
+
+def test_an_ipv6_only_wildcard_is_found(monkeypatch):
+    plan = {f"p{i}.example.com": {"A": "noanswer", "AAAA": "hit"} for i in range(resolver_module.WILDCARD_PROBES)}
+    assert probe("example.com", plan, monkeypatch).ips == {"2001:db8::1"}
+
+
+def test_cname_targets_are_not_counted_as_wildcard_ips(monkeypatch):
+    plan = {f"p{i}.example.com": {"A": "chain_hit", "AAAA": "noanswer"} for i in range(resolver_module.WILDCARD_PROBES)}
+    assert probe("example.com", plan, monkeypatch).ips == {"192.0.2.1"}
+
+
+def test_probes_use_the_default_types(monkeypatch):
+    plan = {f"p{i}.example.com": {"A": "hit", "AAAA": "noanswer"} for i in range(resolver_module.WILDCARD_PROBES)}
+    resolver = make_resolver(plan)
+    fixed_probe_names(resolver, monkeypatch)
+    asyncio.run(resolver._probe_parent("example.com"))
+    assert asked_for(resolver.resolver, "p0.example.com") == ["A", "AAAA"]
+
+
+# --- wildcards: rejection in _finalize ---
+
+def wildcard_results(ips=("192.0.2.1",), parent="example.com"):
+    return empty_results({parent: WildcardParent(name=parent, ips=set(ips), rejected=0)})
+
+
+def everywhere(results):
+    return [d.name for d in results.resolved + results.exist_without_ip] + [f.name for f in results.failed]
+
+
+def test_a_name_with_exactly_the_wildcard_ips_is_rejected():
+    results = wildcard_results()
+    finalize(pending([ip_record(A, "192.0.2.1")], answered=True), results)
+    assert everywhere(results) == []
+    assert results.wildcards["example.com"].rejected == 1
+
+
+def test_a_name_with_part_of_the_wildcard_ips_is_rejected():
+    # a rotating wildcard may hand this name only one of its IPs
+    results = wildcard_results(ips=("192.0.2.1", "192.0.2.2"))
+    finalize(pending([ip_record(A, "192.0.2.2")], answered=True), results)
+    assert everywhere(results) == []
+    assert results.wildcards["example.com"].rejected == 1
+
+
+def test_a_name_with_an_ip_outside_the_wildcard_is_kept():
+    # one extra IP means the name has its own record: a real host under a wildcard
+    results = wildcard_results()
+    finalize(pending([ip_record(A, "192.0.2.1"), ip_record(A, "192.0.2.99")], answered=True), results)
+    assert [d.name for d in results.resolved] == ["x.example.com"]
+    assert results.wildcards["example.com"].rejected == 0
+
+
+def test_a_name_with_a_different_ip_is_kept():
+    results = wildcard_results()
+    finalize(pending([ip_record(A, "192.0.2.99")], answered=True), results)
+    assert [d.name for d in results.resolved] == ["x.example.com"]
+    assert results.wildcards["example.com"].rejected == 0
+
+
+@pytest.mark.parametrize("records", [
+    [],
+    [DNSRecord(owner="x.example.com", rtype=CNAME, value=TARGET)],
+    [DNSRecord(owner="x.example.com", rtype=MX, value="10 mail.example.com")],
+])
+def test_a_name_without_ip_is_never_rejected(records):
+    # the empty set is a subset of every set; a wildcard does not answer for names that exist
+    results = wildcard_results()
+    finalize(pending(records, answered=True), results)
+    assert [d.name for d in results.exist_without_ip] == ["x.example.com"]
+    assert results.wildcards["example.com"].rejected == 0
+
+
+def test_a_name_without_a_wildcard_on_its_parent_is_kept():
+    results = wildcard_results(parent="other.example.com")
+    finalize(pending([ip_record(A, "192.0.2.1")], answered=True), results)
+    assert [d.name for d in results.resolved] == ["x.example.com"]
+    assert results.wildcards["other.example.com"].rejected == 0
+
+
+def test_only_the_direct_parent_wildcard_counts():
+    # x.sub.example.com is checked against sub.example.com, not against a wildcard further up
+    results = wildcard_results()
+    item = pending([ip_record(A, "192.0.2.1", owner="x.sub.example.com")], answered=True, name="x.sub.example.com")
+    finalize(item, results)
+    assert [d.name for d in results.resolved] == ["x.sub.example.com"]
+    assert results.wildcards["example.com"].rejected == 0
+
+
+def test_a_name_is_not_checked_against_a_wildcard_below_it():
+    results = wildcard_results(parent="x.example.com")
+    finalize(pending([ip_record(A, "192.0.2.1")], answered=True), results)
+    assert [d.name for d in results.resolved] == ["x.example.com"]
+
+
+def test_an_ipv6_name_inside_an_ipv6_wildcard_is_rejected():
+    results = wildcard_results(ips=("2001:db8::1",))
+    finalize(pending([ip_record(AAAA, "2001:db8::1")], answered=True), results)
+    assert everywhere(results) == []
+    assert results.wildcards["example.com"].rejected == 1
+
+
+def test_a_cname_in_front_of_a_wildcard_ip_does_not_save_the_name():
+    # only A/AAAA values are compared; a CNAME target is not an IP
+    results = wildcard_results()
+    item = pending([DNSRecord(owner="x.example.com", rtype=CNAME, value=TARGET),
+                    ip_record(A, "192.0.2.1", owner=TARGET)], answered=True)
+    finalize(item, results)
+    assert everywhere(results) == []
+    assert results.wildcards["example.com"].rejected == 1
+
+
+def test_a_rejected_name_drops_its_failed_queries_too():
+    results = wildcard_results()
+    finalize(pending([ip_record(A, "192.0.2.1")], answered=True, given_up={AAAA: MAX}), results)
+    assert results.failed == []
+
+
+def test_rejected_counts_every_rejected_name():
+    results = wildcard_results()
+    for i in range(3):
+        finalize(pending([ip_record(A, "192.0.2.1", owner=f"n{i}.example.com")], answered=True, name=f"n{i}.example.com"), results)
+    assert results.wildcards["example.com"].rejected == 3
+
+
+def test_rejection_only_counts_on_the_matching_parent():
+    results = empty_results({
+        "a.example.com": WildcardParent(name="a.example.com", ips={"192.0.2.1"}, rejected=0),
+        "b.example.com": WildcardParent(name="b.example.com", ips={"192.0.2.1"}, rejected=0),
+    })
+    finalize(pending([ip_record(A, "192.0.2.1")], answered=True, name="x.a.example.com"), results)
+    assert results.wildcards["a.example.com"].rejected == 1
+    assert results.wildcards["b.example.com"].rejected == 0
+
+
+# --- wildcards: resolve_all end to end ---
+
+# an offline copy of the teapot491 test zone: *.wild has 192.0.2.1, real.wild has its own IP
+ZONE_PLAN = {
+    "real.wild.example.com": {"A": "other_hit", "AAAA": "noanswer"},
+    "same.wild.example.com": {"A": "hit", "AAAA": "noanswer"},
+    "alias.example.com":     {"A": "chain_hit", "AAAA": "noanswer"},
+    "sub1.example.com":      {"A": "hit", "AAAA": "noanswer"},
+    "example.com":           {"A": "noanswer", "AAAA": "noanswer"},
+    "gone.example.com":      {"A": "nxdomain"},
+}
+ZONE_WILDCARDS = {"wild.example.com": {"A": "hit", "AAAA": "noanswer"}}
+
+
+def resolve_zone():
+    return resolve(ZONE_PLAN, wildcards=ZONE_WILDCARDS)
+
+
+def test_zone_finds_exactly_the_wildcard_parent():
+    result, _ = resolve_zone()
+    assert result.wildcards == {
+        "wild.example.com": WildcardParent(name="wild.example.com", ips={"192.0.2.1"}, rejected=1),
+    }
+
+
+def test_zone_rejects_the_name_that_only_has_the_wildcard_ip():
+    result, _ = resolve_zone()
+    assert "same.wild.example.com" not in everywhere(result)
+
+
+def test_zone_keeps_real_hosts():
+    # real.wild has its own IP; alias and sub1 have the wildcard's IP, but their parent is not a wildcard
+    result, _ = resolve_zone()
+    assert {d.name for d in result.resolved} == {"real.wild.example.com", "alias.example.com", "sub1.example.com"}
+    assert [d.name for d in result.exist_without_ip] == ["example.com"]
+    assert result.failed == []
+
+
+def test_zone_probes_each_parent():
+    result, fake = resolve_zone()
+    assert probed_parents(fake, ZONE_PLAN) == {"wild.example.com", "example.com"}
+
+
+def test_a_candidate_not_in_the_zone_is_answered_by_the_wildcard_and_rejected():
+    # the Permutator's guesses look exactly like this: the name doesn't exist, the wildcard answers
+    plan = dict(ZONE_PLAN)
+    names = list(plan) + ["guess.wild.example.com"]
+    resolver = make_resolver(plan, wildcards=ZONE_WILDCARDS)
+    result = resolver.resolve_all(names)
+    assert "guess.wild.example.com" not in everywhere(result)
+    assert result.wildcards["wild.example.com"].rejected == 2
+
+
+def test_a_catch_all_default_is_a_wildcard():
+    # the reason the queue tests use explicit plans: if every name answers, every probe does too
+    names = ["a.example.com", "b.example.com"]
+    result = make_resolver(default={"A": "hit", "AAAA": "noanswer"}).resolve_all(names)
+    assert result.resolved == []
+    assert result.wildcards["example.com"].rejected == 2
+
+
+def test_wildcard_results_are_separate_per_run():
+    # the resolver keeps no per-run state: a second run must not see the first run's wildcards
+    resolver = make_resolver(ZONE_PLAN, wildcards=ZONE_WILDCARDS)
+    resolver.resolve_all(list(ZONE_PLAN))
+    second = resolver.resolve_all(["sub1.example.com"])
+    assert second.wildcards == {}
+    assert [d.name for d in second.resolved] == ["sub1.example.com"]
+
+
+# --- wildcards: the probe workers ---
+
+def test_a_broken_probe_is_reported_and_the_run_goes_on(capsys):
+    plan = all_hit(["a.example.com"])
+    resolver = make_resolver(plan, wildcards={"example.com": {"A": "bug"}})
+    result = resolve_with_deadline(resolver, list(plan))
+    assert [d.name for d in result.resolved] == ["a.example.com"]
+    assert result.wildcards == {}
+    assert "probe worker failed on example.com" in capsys.readouterr().out
+
+
+def test_a_bug_on_every_probe_still_finishes(capsys):
+    # more broken parents than workers: if a bug killed its probe worker, join() would hang here
+    names = [f"a.p{i}.example.com" for i in range(resolver_module.WORKERS * 2)]
+    wildcards = {f"p{i}.example.com": {"A": "bug"} for i in range(resolver_module.WORKERS * 2)}
+    result = resolve_with_deadline(make_resolver(all_hit(names), wildcards=wildcards), names)
+    assert len(result.resolved) == len(names)
+    lines = capsys.readouterr().out.splitlines()
+    assert sum(line.startswith("probe worker failed") for line in lines) == len(names)
+
+
+def test_probing_never_runs_above_the_worker_count():
+    names = [f"a.p{i}.example.com" for i in range(resolver_module.WORKERS * 3)]
+    resolver = make_resolver({}, delay=0.01)
+    resolver.resolve_all(names)
+    assert resolver.resolver.max_in_flight == resolver_module.WORKERS
