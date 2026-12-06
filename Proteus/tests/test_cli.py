@@ -22,6 +22,8 @@ BOOL_FLAGS = [
     ("--deep-concat", "deep_concat"),
     ("--deep-add-numbers", "deep_add_numbers"),
     ("--numbers-zero-padding", "numbers_zero_padding"),
+    ("--resolve", "resolve"),
+    ("--wildcard-detection", "wildcard_detection"),
 ]
 
 # Every setting that takes a whole number.
@@ -32,13 +34,31 @@ INT_FLAGS = [
     ("--numbers-floor", "numbers_floor"),
     ("--numbers-ceiling", "numbers_ceiling"),
     ("--numbers-zero-padding-depth", "numbers_zero_padding_depth"),
+    ("--resolver-workers", "resolver_workers"),
+    ("--resolver-max-attempts", "resolver_max_attempts"),
+    ("--wildcard-probes", "wildcard_probes"),
+    ("--wildcard-probe-length", "wildcard_probe_length"),
+]
+
+# Every setting that takes a number with a fraction (seconds).
+FLOAT_FLAGS = [
+    ("--resolver-timeout", "resolver_timeout"),
+    ("--resolver-lifetime", "resolver_lifetime"),
+]
+
+# Every setting that takes one or more values.
+LIST_FLAGS = [
+    ("--resolver-rtypes", "resolver_rtypes"),
 ]
 
 # Every setting that takes a path.
 PATH_FLAGS = [
     ("--common-path", "common_path"),
     ("--gen-domains-path", "gen_domains_path"),
+    ("--resolved-path", "resolved_path"),
 ]
+
+ALL_FLAGS = BOOL_FLAGS + INT_FLAGS + FLOAT_FLAGS + LIST_FLAGS + PATH_FLAGS
 
 
 @pytest.fixture(autouse=True)
@@ -84,6 +104,8 @@ def test_help_exits_without_an_error(capsys):
     assert "known_path" in printed
     assert "--max-permutation-words" in printed
     assert "--no-deep-all" in printed
+    assert "--no-resolve" in printed
+    assert "--resolver-rtypes" in printed
 
 
 def test_config_path_is_none_when_not_given():
@@ -120,14 +142,14 @@ def test_every_config_setting_has_an_argument():
 
 
 def test_flag_lists_in_this_file_cover_every_setting():
-    # BOOL_FLAGS, INT_FLAGS and PATH_FLAGS drive most tests here, so a new setting has to be added to one of them
-    listed = [setting for flag, setting in BOOL_FLAGS + INT_FLAGS + PATH_FLAGS]
+    # the flag lists above drive most tests here, so a new setting has to be added to one of them
+    listed = [setting for flag, setting in ALL_FLAGS]
     config_settings = {field.name for field in dataclasses.fields(ProteusConfig)}
     assert len(listed) == len(set(listed))
     assert set(listed) == config_settings - {"known_path"}
 
 
-@pytest.mark.parametrize("flag, setting", BOOL_FLAGS + INT_FLAGS + PATH_FLAGS)
+@pytest.mark.parametrize("flag, setting", ALL_FLAGS)
 def test_flag_is_spelled_like_its_setting(flag, setting):
     # --max-common-words belongs to max_common_words: same words, dashes for underscores
     assert flag == "--" + setting.replace("_", "-")
@@ -360,3 +382,113 @@ def test_flag_that_contradicts_json_raises(tmp_path):
 def test_gen_domains_path_flag_pointing_at_a_folder_raises(tmp_path):
     with pytest.raises(ValueError):
         config_from(["known.txt", "--gen-domains-path", str(tmp_path)])
+
+
+# --- the resolver flags ---
+
+@pytest.mark.parametrize("flag, setting", FLOAT_FLAGS)
+def test_float_flag_is_read_as_a_number(flag, setting):
+    # without type=float, "2.5" would stay text and lifetime < timeout would compare two strings
+    args = parse_args(["known.txt", flag, "2.5"])
+    assert getattr(args, setting) == 2.5
+    assert isinstance(getattr(args, setting), float)
+
+
+@pytest.mark.parametrize("flag, setting", FLOAT_FLAGS)
+def test_float_flag_accepts_a_whole_number(flag, setting):
+    assert getattr(parse_args(["known.txt", flag, "3"]), setting) == 3.0
+
+
+@pytest.mark.parametrize("flag, setting", FLOAT_FLAGS)
+def test_float_flag_rejects_text(flag, setting):
+    with pytest.raises(SystemExit):
+        parse_args(["known.txt", flag, "slow"])
+
+
+@pytest.mark.parametrize("flag, setting", FLOAT_FLAGS)
+def test_float_flag_needs_a_value(flag, setting):
+    with pytest.raises(SystemExit):
+        parse_args(["known.txt", flag])
+
+
+@pytest.mark.parametrize("flag, setting", FLOAT_FLAGS)
+def test_every_float_setting_can_be_set_from_the_command_line(flag, setting):
+    # 2.5 is above the default timeout and below the default lifetime, so both accept it on their own
+    assert getattr(config_from(["known.txt", flag, "2.5"]), setting) == 2.5
+
+
+def test_rtypes_flag_reads_several_values():
+    assert parse_args(["known.txt", "--resolver-rtypes", "A", "AAAA", "MX"]).resolver_rtypes == ["A", "AAAA", "MX"]
+
+
+def test_rtypes_flag_with_one_value_is_still_a_list():
+    # the config check refuses anything that is not a list
+    assert parse_args(["known.txt", "--resolver-rtypes", "AAAA"]).resolver_rtypes == ["AAAA"]
+
+
+def test_rtypes_flag_needs_at_least_one_value():
+    with pytest.raises(SystemExit):
+        parse_args(["known.txt", "--resolver-rtypes"])
+
+
+def test_rtypes_flag_stops_at_the_next_flag():
+    args = parse_args(["known.txt", "--resolver-rtypes", "A", "MX", "--resolver-workers", "3"])
+    assert args.resolver_rtypes == ["A", "MX"]
+    assert args.resolver_workers == 3
+
+
+def test_rtypes_flag_before_known_path_swallows_it():
+    # documents the nargs="+" trap from the help text: known.txt is read as a record type
+    with pytest.raises(SystemExit):
+        parse_args(["--resolver-rtypes", "A", "MX", "known.txt"])
+
+
+def test_rtypes_flag_ends_up_in_the_config():
+    assert config_from(["known.txt", "--resolver-rtypes", "AAAA", "A"]).resolver_rtypes == ["AAAA", "A"]
+
+
+def test_rtypes_flag_beats_json(tmp_path):
+    path = write_json(tmp_path, {"resolver_rtypes": ["A", "AAAA", "MX"]})
+    assert config_from(["known.txt", "--config", str(path), "--resolver-rtypes", "A"]).resolver_rtypes == ["A"]
+
+
+def test_rtypes_from_json_stay_when_the_flag_is_not_given(tmp_path):
+    path = write_json(tmp_path, {"resolver_rtypes": ["AAAA"]})
+    assert config_from(["known.txt", "--config", str(path)]).resolver_rtypes == ["AAAA"]
+
+
+@pytest.mark.parametrize("rtypes", [["MX"], ["A", "FOO"], ["A", "a"]])
+def test_bad_rtypes_flag_is_rejected_by_the_config(rtypes):
+    with pytest.raises(ValueError, match="resolver_rtypes"):
+        config_from(["known.txt", "--resolver-rtypes", *rtypes])
+
+
+def test_no_resolve_lets_resolver_settings_be_anything():
+    config = config_from(["known.txt", "--no-resolve", "--resolver-workers", "0", "--resolver-rtypes", "MX"])
+    assert config.resolve is False
+
+
+def test_no_wildcard_detection_lets_probe_settings_be_anything():
+    config = config_from(["known.txt", "--no-wildcard-detection", "--wildcard-probes", "0"])
+    assert config.wildcard_detection is False
+
+
+def test_lifetime_flag_below_timeout_flag_raises():
+    with pytest.raises(ValueError, match="resolver_lifetime"):
+        config_from(["known.txt", "--resolver-timeout", "3", "--resolver-lifetime", "2"])
+
+
+def test_lifetime_flag_below_json_timeout_raises(tmp_path):
+    path = write_json(tmp_path, {"resolver_timeout": 4.0})
+    with pytest.raises(ValueError, match="resolver_lifetime"):
+        config_from(["known.txt", "--config", str(path), "--resolver-lifetime", "3"])
+
+
+def test_resolved_path_flag_pointing_at_a_folder_raises(tmp_path):
+    with pytest.raises(ValueError, match="resolved_path"):
+        config_from(["known.txt", "--resolved-path", str(tmp_path)])
+
+
+def test_no_resolve_flag_beats_json(tmp_path):
+    path = write_json(tmp_path, {"resolve": True})
+    assert config_from(["known.txt", "--config", str(path), "--no-resolve"]).resolve is False

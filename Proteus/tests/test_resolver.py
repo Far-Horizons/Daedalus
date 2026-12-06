@@ -6,7 +6,6 @@ import dns.rdatatype
 import dns.resolver
 import dns.exception
 import dns.rrset
-import ProteusResolver as resolver_module
 from ProteusConfig import ProteusConfig
 from ProteusResolver import ProteusResolver, DNSRecord, PendingName, ResolverResult, WildcardParent
 
@@ -19,7 +18,11 @@ AAAA = dns.rdatatype.RdataType.AAAA
 CNAME = dns.rdatatype.RdataType.CNAME
 MX = dns.rdatatype.RdataType.MX
 
-MAX = resolver_module.MAX_ATTEMPTS
+# Every test uses the default settings, unless it passes its own to make_resolver / resolve.
+DEFAULTS = ProteusConfig(known_path="unused")
+MAX = DEFAULTS.resolver_max_attempts
+WORKERS = DEFAULTS.resolver_workers
+PROBES = DEFAULTS.wildcard_probes
 TARGET = "target.example.net"   # where every CNAME in these tests points
 
 
@@ -136,9 +139,10 @@ class FakeResolver:
         return self.default
 
 
-def make_resolver(plan=None, default=None, delay=0.0, wildcards=None):
-    # known_path is required by the config, but the resolver never reads it
-    resolver = ProteusResolver(ProteusConfig(known_path="unused"))
+def make_resolver(plan=None, default=None, delay=0.0, wildcards=None, **settings):
+    # settings are ProteusConfig fields, e.g. resolver_workers=1.
+    # known_path is required by the config, but the resolver never reads it.
+    resolver = ProteusResolver(ProteusConfig(known_path="unused", **settings))
     resolver.resolver = FakeResolver(plan, default, delay, wildcards)
     return resolver
 
@@ -149,8 +153,8 @@ def lookup(kinds, rtypes=(A, AAAA), name="x.example.com"):
     return result, [rtype for _, rtype in resolver.resolver.asked]
 
 
-def resolve(plan, default=None, wildcards=None):
-    resolver = make_resolver(plan, default, wildcards=wildcards)
+def resolve(plan, default=None, wildcards=None, **settings):
+    resolver = make_resolver(plan, default, wildcards=wildcards, **settings)
     result = resolver.resolve_all(list(plan))
     return result, resolver.resolver
 
@@ -200,35 +204,50 @@ def finalize(item, results):
 def fixed_probe_names(resolver, monkeypatch):
     # replaces the random probe labels with p0, p1, ... so a plan can give each probe its own answer
     monkeypatch.setattr(resolver, "_create_wildcard_probe_names",
-                        lambda parent: [f"p{i}.{parent}" for i in range(resolver_module.WILDCARD_PROBES)])
+                        lambda parent: [f"p{i}.{parent}" for i in range(resolver.config.wildcard_probes)])
 
 
 # --- Setting up ---
 
-def test_resolver_gets_the_timeout_settings():
-    resolver = ProteusResolver(ProteusConfig(known_path="unused"))
-    assert resolver.resolver.timeout == resolver_module.TIMEOUT
-    assert resolver.resolver.lifetime == resolver_module.LIFETIME
+# The limits on these settings (lifetime >= timeout, at least one attempt, ...) are checked
+# by ProteusConfig, see test_config.py. These tests check that the resolver uses the values.
+
+def test_resolver_gets_the_default_timeout_settings():
+    resolver = ProteusResolver(DEFAULTS)
+    assert resolver.resolver.timeout == DEFAULTS.resolver_timeout
+    assert resolver.resolver.lifetime == DEFAULTS.resolver_lifetime
 
 
-def test_lifetime_is_not_shorter_than_one_timeout():
-    # lifetime caps the whole resolve() call, so a lifetime below one timeout would cut every retry short
-    assert resolver_module.LIFETIME >= resolver_module.TIMEOUT
+def test_resolver_gets_the_configured_timeout_settings():
+    # no make_resolver here: it swaps resolver.resolver for the fake, which has no timeout
+    resolver = ProteusResolver(ProteusConfig(known_path="unused", resolver_timeout=1.5, resolver_lifetime=7.0))
+    assert resolver.resolver.timeout == 1.5
+    assert resolver.resolver.lifetime == 7.0
 
 
 def test_default_types_start_with_a_and_include_aaaa():
     # the first type is the existence check: if it fails, the others are skipped
-    assert resolver_module.DEFAULT_RTYPES[0] == A
-    assert AAAA in resolver_module.DEFAULT_RTYPES
+    rtypes = ProteusResolver(DEFAULTS).rtypes
+    assert rtypes[0] == A
+    assert AAAA in rtypes
 
 
-def test_default_types_are_rdatatypes_not_strings():
+def test_types_are_converted_to_rdatatypes():
     # "A" == RdataType.A is False, so a string here would never match the types _lookup reports
-    assert all(isinstance(rtype, dns.rdatatype.RdataType) for rtype in resolver_module.DEFAULT_RTYPES)
+    resolver = make_resolver(resolver_rtypes=["A", "AAAA", "MX"])
+    assert resolver.rtypes == [A, AAAA, MX]
+    assert all(isinstance(rtype, dns.rdatatype.RdataType) for rtype in resolver.rtypes)
 
 
-def test_every_type_gets_at_least_one_attempt():
-    assert MAX >= 1
+def test_type_names_are_converted_whatever_their_case():
+    assert make_resolver(resolver_rtypes=["aaaa", "a"]).rtypes == [AAAA, A]
+
+
+def test_converting_the_types_leaves_the_config_alone():
+    # the config stays plain strings (JSON and the CLI only know strings)
+    config = ProteusConfig(known_path="unused", resolver_rtypes=["a", "AAAA"])
+    ProteusResolver(config)
+    assert config.resolver_rtypes == ["a", "AAAA"]
 
 
 # --- _add_records ---
@@ -617,15 +636,14 @@ def test_an_answer_from_an_earlier_attempt_is_remembered():
     assert asked_for(fake, "x.example.com").count("AAAA") == MAX
 
 
-def test_retries_go_to_the_back_of_the_queue(monkeypatch):
+def test_retries_go_to_the_back_of_the_queue():
     # with one worker the order of queries is the order of the queue
-    monkeypatch.setattr(resolver_module, "WORKERS", 1)
     plan = {
         "flaky.example.com": {"A": ["timeout", "hit"], "AAAA": "noanswer"},
         "b.example.com":     {"A": "hit", "AAAA": "noanswer"},
         "c.example.com":     {"A": "hit", "AAAA": "noanswer"},
     }
-    _, fake = resolve(plan)
+    _, fake = resolve(plan, resolver_workers=1)
     # the probes of example.com run first (see the wildcard tests); only the names' order matters here
     assert [q for q in fake.asked if q[0] in plan] == [
         ("flaky.example.com", "A"),
@@ -655,29 +673,26 @@ def test_last_round_still_finds_a_name_whose_first_type_is_dead():
     assert failed_set(result) == {("x.example.com", A, MAX)}
 
 
-def test_last_round_gives_every_remaining_type_one_try(monkeypatch):
+def test_last_round_gives_every_remaining_type_one_try():
     # AAAA fails first in the last round, which skips MX; MX must still get its own try
-    monkeypatch.setattr(resolver_module, "DEFAULT_RTYPES", [A, AAAA, MX])
     plan = {"x.example.com": {"A": "timeout", "AAAA": "timeout", "MX": "timeout"}}
-    result, fake = resolve(plan)
+    result, fake = resolve(plan, resolver_rtypes=["A", "AAAA", "MX"])
     assert asked_for(fake, "x.example.com") == ["A"] * MAX + ["AAAA", "MX"]
     assert failed_set(result) == {("x.example.com", A, MAX), ("x.example.com", AAAA, 1), ("x.example.com", MX, 1)}
 
 
-def test_an_answer_in_the_last_round_means_the_name_exists(monkeypatch):
-    monkeypatch.setattr(resolver_module, "DEFAULT_RTYPES", [A, AAAA, MX])
+def test_an_answer_in_the_last_round_means_the_name_exists():
     plan = {"x.example.com": {"A": "timeout", "AAAA": "timeout", "MX": "hit"}}
-    result, _ = resolve(plan)
+    result, _ = resolve(plan, resolver_rtypes=["A", "AAAA", "MX"])
     assert [d.name for d in result.exist_without_ip] == ["x.example.com"]
     assert rtypes(result.exist_without_ip[0].records) == [MX]
     assert failed_set(result) == {("x.example.com", A, MAX), ("x.example.com", AAAA, 1)}
 
 
-def test_last_round_only_starts_when_the_first_type_gives_up(monkeypatch):
+def test_last_round_only_starts_when_the_first_type_gives_up():
     # A answers, AAAA dies: MX must still be asked normally, and AAAA keeps all its attempts
-    monkeypatch.setattr(resolver_module, "DEFAULT_RTYPES", [A, AAAA, MX])
     plan = {"x.example.com": {"A": "hit", "AAAA": "timeout", "MX": "noanswer"}}
-    result, fake = resolve(plan)
+    result, fake = resolve(plan, resolver_rtypes=["A", "AAAA", "MX"])
     asked = asked_for(fake, "x.example.com")
     assert asked.count("AAAA") == MAX
     assert asked.count("MX") == 1
@@ -687,7 +702,7 @@ def test_last_round_only_starts_when_the_first_type_gives_up(monkeypatch):
 def test_names_do_not_share_retry_state():
     # each name needs its own remaining_types dict; a shared one would mix up the counts
     plan = {}
-    for i in range(resolver_module.WORKERS + 5):
+    for i in range(WORKERS + 5):
         plan[f"dead{i}.example.com"] = {"A": "timeout", "AAAA": "timeout"}
         plan[f"ok{i}.example.com"] = {"A": "hit", "AAAA": "noanswer"}
     result, fake = resolve(plan)
@@ -696,8 +711,8 @@ def test_names_do_not_share_retry_state():
             assert asked_for(fake, name) == ["A"] * MAX + ["AAAA"], name
         else:
             assert asked_for(fake, name) == ["A", "AAAA"], name
-    assert len(result.resolved) == resolver_module.WORKERS + 5
-    assert len(result.failed) == 2 * (resolver_module.WORKERS + 5)
+    assert len(result.resolved) == WORKERS + 5
+    assert len(result.failed) == 2 * (WORKERS + 5)
 
 
 # --- resolve_all: NXDOMAIN on a retry ---
@@ -722,7 +737,7 @@ def test_nxdomain_on_a_retry_keeps_what_was_found_earlier():
 # --- resolve_all: the queue and the workers ---
 
 def test_every_name_is_looked_up_once():
-    names = [f"n{i}.example.com" for i in range(resolver_module.WORKERS * 5 + 3)]
+    names = [f"n{i}.example.com" for i in range(WORKERS * 5 + 3)]
     resolver = make_resolver(all_hit(names))
     result = resolver.resolve_all(names)
     assert sorted(d.name for d in result.resolved) == sorted(names)
@@ -743,10 +758,10 @@ def test_accepts_any_iterable_of_names():
 
 
 def test_lookups_run_concurrently_but_never_above_the_worker_count():
-    names = [f"n{i}.example.com" for i in range(resolver_module.WORKERS * 3)]
+    names = [f"n{i}.example.com" for i in range(WORKERS * 3)]
     resolver = make_resolver(all_hit(names), delay=0.01)
     resolver.resolve_all(names)
-    assert resolver.resolver.max_in_flight == resolver_module.WORKERS
+    assert resolver.resolver.max_in_flight == WORKERS
 
 
 def resolve_with_deadline(resolver, names, seconds=5):
@@ -756,7 +771,7 @@ def resolve_with_deadline(resolver, names, seconds=5):
 
 def test_one_broken_name_does_not_stop_the_run(capsys):
     # the worker reports the bug and keeps going; without that, join() would hang once every worker died
-    plan = {f"n{i}.example.com": {"A": "hit", "AAAA": "noanswer"} for i in range(resolver_module.WORKERS * 2)}
+    plan = {f"n{i}.example.com": {"A": "hit", "AAAA": "noanswer"} for i in range(WORKERS * 2)}
     plan["broken.example.com"] = {"A": "bug"}
     result = resolve_with_deadline(make_resolver(plan), list(plan))
     assert len(result.resolved) == len(plan) - 1
@@ -765,7 +780,7 @@ def test_one_broken_name_does_not_stop_the_run(capsys):
 
 def test_a_bug_on_every_name_still_finishes(capsys):
     # more broken names than workers: if a bug killed its worker, join() would hang here
-    names = [f"n{i}.example.com" for i in range(resolver_module.WORKERS * 2)]
+    names = [f"n{i}.example.com" for i in range(WORKERS * 2)]
     plan = {name: {"A": "bug"} for name in names}
     result = resolve_with_deadline(make_resolver(plan), names)
     assert result.resolved == []
@@ -775,14 +790,9 @@ def test_a_bug_on_every_name_still_finishes(capsys):
 
 # --- wildcards: the probe names ---
 
-def test_there_is_at_least_one_probe_per_parent():
-    assert resolver_module.WILDCARD_PROBES >= 1
-    assert resolver_module.WILDCARD_PROBE_LENGTH >= 1
-
-
 def test_probe_names_count_and_parent():
     probes = make_resolver()._create_wildcard_probe_names("wild.example.com")
-    assert len(probes) == resolver_module.WILDCARD_PROBES
+    assert len(probes) == PROBES
     assert all(probe.endswith(".wild.example.com") for probe in probes)
 
 
@@ -791,7 +801,7 @@ def test_probe_names_add_exactly_one_random_label():
     for probe in make_resolver()._create_wildcard_probe_names("wild.example.com"):
         label, _, parent = probe.partition(".")
         assert parent == "wild.example.com"
-        assert len(label) == resolver_module.WILDCARD_PROBE_LENGTH
+        assert len(label) == DEFAULTS.wildcard_probe_length
         assert set(label) <= allowed, label
 
 
@@ -837,7 +847,7 @@ def test_a_parent_shared_by_several_names_is_probed_once():
     names = ["a.example.com", "b.example.com", "c.example.com"]
     fake = probe_run(names)
     assert probed_parents(fake, names) == {"example.com"}
-    assert len(set(probes_asked(fake, names))) == resolver_module.WILDCARD_PROBES
+    assert len(set(probes_asked(fake, names))) == PROBES
 
 
 def test_every_distinct_parent_is_probed():
@@ -847,18 +857,18 @@ def test_every_distinct_parent_is_probed():
 
 def test_every_probe_phase_lookup_happens_before_any_name_is_looked_up():
     # _finalize reads results.wildcards, so every parent must be probed before the first name finishes
-    names = [f"n{i}.sub{i % 3}.example.com" for i in range(resolver_module.WORKERS * 2)]
+    names = [f"n{i}.sub{i % 3}.example.com" for i in range(WORKERS * 2)]
     fake = probe_run(names, all_hit(names))
     order = [asked_name in names for asked_name, _ in fake.asked]
     first_name = order.index(True)
     assert all(order[first_name:])
-    assert first_name == 3 * resolver_module.WILDCARD_PROBES
+    assert first_name == 3 * PROBES
 
 
 # --- wildcards: _probe_parent ---
 
-def probe(parent, plan, monkeypatch):
-    resolver = make_resolver(plan)
+def probe(parent, plan, monkeypatch, **settings):
+    resolver = make_resolver(plan, **settings)
     fixed_probe_names(resolver, monkeypatch)
     return asyncio.run(resolver._probe_parent(parent))
 
@@ -869,18 +879,18 @@ def test_no_wildcard_when_every_probe_is_nxdomain(monkeypatch):
 
 def test_no_wildcard_when_probes_exist_without_ip(monkeypatch):
     # known gap: a wildcard without A/AAAA (e.g. only TXT) is not detected
-    plan = {f"p{i}.example.com": {"A": "noanswer", "AAAA": "noanswer"} for i in range(resolver_module.WILDCARD_PROBES)}
+    plan = {f"p{i}.example.com": {"A": "noanswer", "AAAA": "noanswer"} for i in range(PROBES)}
     assert probe("example.com", plan, monkeypatch) is None
 
 
 def test_a_probe_that_times_out_counts_as_no_wildcard(monkeypatch):
     # known gap: a timeout is not retried, so a slow wildcard is missed
-    plan = {f"p{i}.example.com": {"A": "timeout"} for i in range(resolver_module.WILDCARD_PROBES)}
+    plan = {f"p{i}.example.com": {"A": "timeout"} for i in range(PROBES)}
     assert probe("example.com", plan, monkeypatch) is None
 
 
 def test_a_wildcard_is_returned_with_its_ip(monkeypatch):
-    plan = {f"p{i}.example.com": {"A": "hit", "AAAA": "noanswer"} for i in range(resolver_module.WILDCARD_PROBES)}
+    plan = {f"p{i}.example.com": {"A": "hit", "AAAA": "noanswer"} for i in range(PROBES)}
     wildcard = probe("example.com", plan, monkeypatch)
     assert wildcard == WildcardParent(name="example.com", ips={"192.0.2.1"}, rejected=0)
 
@@ -898,23 +908,22 @@ def test_ips_from_every_probe_are_collected(monkeypatch):
         "p1.example.com": {"A": "multi_hit", "AAAA": "noanswer"},
         "p2.example.com": {"A": "noanswer", "AAAA": "hit"},
     }
-    monkeypatch.setattr(resolver_module, "WILDCARD_PROBES", 3)
-    wildcard = probe("example.com", plan, monkeypatch)
+    wildcard = probe("example.com", plan, monkeypatch, wildcard_probes=3)
     assert wildcard.ips == {"192.0.2.1", "192.0.2.2", "2001:db8::1"}
 
 
 def test_an_ipv6_only_wildcard_is_found(monkeypatch):
-    plan = {f"p{i}.example.com": {"A": "noanswer", "AAAA": "hit"} for i in range(resolver_module.WILDCARD_PROBES)}
+    plan = {f"p{i}.example.com": {"A": "noanswer", "AAAA": "hit"} for i in range(PROBES)}
     assert probe("example.com", plan, monkeypatch).ips == {"2001:db8::1"}
 
 
 def test_cname_targets_are_not_counted_as_wildcard_ips(monkeypatch):
-    plan = {f"p{i}.example.com": {"A": "chain_hit", "AAAA": "noanswer"} for i in range(resolver_module.WILDCARD_PROBES)}
+    plan = {f"p{i}.example.com": {"A": "chain_hit", "AAAA": "noanswer"} for i in range(PROBES)}
     assert probe("example.com", plan, monkeypatch).ips == {"192.0.2.1"}
 
 
 def test_probes_use_the_default_types(monkeypatch):
-    plan = {f"p{i}.example.com": {"A": "hit", "AAAA": "noanswer"} for i in range(resolver_module.WILDCARD_PROBES)}
+    plan = {f"p{i}.example.com": {"A": "hit", "AAAA": "noanswer"} for i in range(PROBES)}
     resolver = make_resolver(plan)
     fixed_probe_names(resolver, monkeypatch)
     asyncio.run(resolver._probe_parent("example.com"))
@@ -1119,8 +1128,8 @@ def test_a_broken_probe_is_reported_and_the_run_goes_on(capsys):
 
 def test_a_bug_on_every_probe_still_finishes(capsys):
     # more broken parents than workers: if a bug killed its probe worker, join() would hang here
-    names = [f"a.p{i}.example.com" for i in range(resolver_module.WORKERS * 2)]
-    wildcards = {f"p{i}.example.com": {"A": "bug"} for i in range(resolver_module.WORKERS * 2)}
+    names = [f"a.p{i}.example.com" for i in range(WORKERS * 2)]
+    wildcards = {f"p{i}.example.com": {"A": "bug"} for i in range(WORKERS * 2)}
     result = resolve_with_deadline(make_resolver(all_hit(names), wildcards=wildcards), names)
     assert len(result.resolved) == len(names)
     lines = capsys.readouterr().out.splitlines()
@@ -1128,7 +1137,131 @@ def test_a_bug_on_every_probe_still_finishes(capsys):
 
 
 def test_probing_never_runs_above_the_worker_count():
-    names = [f"a.p{i}.example.com" for i in range(resolver_module.WORKERS * 3)]
+    names = [f"a.p{i}.example.com" for i in range(WORKERS * 3)]
     resolver = make_resolver({}, delay=0.01)
     resolver.resolve_all(names)
-    assert resolver.resolver.max_in_flight == resolver_module.WORKERS
+    assert resolver.resolver.max_in_flight == WORKERS
+
+
+# --- settings: every config value reaches the resolver ---
+
+def test_worker_count_comes_from_the_config():
+    names = [f"n{i}.example.com" for i in range(12)]
+    resolver = make_resolver(all_hit(names), delay=0.01, resolver_workers=3)
+    resolver.resolve_all(names)
+    assert resolver.resolver.max_in_flight == 3
+
+
+def test_a_single_worker_handles_everything():
+    names = [f"n{i}.example.com" for i in range(5)]
+    result = make_resolver(all_hit(names), resolver_workers=1).resolve_all(names)
+    assert len(result.resolved) == 5
+
+
+@pytest.mark.parametrize("attempts", [1, 2, 5])
+def test_max_attempts_comes_from_the_config(attempts):
+    plan = {"x.example.com": {"A": "hit", "AAAA": "timeout"}}
+    result, fake = resolve(plan, resolver_max_attempts=attempts)
+    assert asked_for(fake, "x.example.com").count("AAAA") == attempts
+    assert failed_set(result) == {("x.example.com", AAAA, attempts)}
+
+
+def test_only_the_configured_types_are_asked():
+    # the plan has no AAAA, so the fake fails the test if AAAA is asked anyway
+    plan = {"x.example.com": {"A": "hit"}}
+    result, fake = resolve(plan, resolver_rtypes=["A"])
+    assert asked_for(fake, "x.example.com") == ["A"]
+    assert [d.name for d in result.resolved] == ["x.example.com"]
+
+
+def test_types_are_asked_in_the_configured_order():
+    # the first configured type is the existence check
+    plan = {"x.example.com": {"A": "hit", "AAAA": "hit", "MX": "hit"}}
+    _, fake = resolve(plan, resolver_rtypes=["MX", "AAAA", "A"])
+    assert asked_for(fake, "x.example.com") == ["MX", "AAAA", "A"]
+
+
+def test_the_first_configured_type_is_the_existence_check():
+    # AAAA first: when it dies, A only gets its one last-round try
+    plan = {"x.example.com": {"A": "timeout", "AAAA": "timeout"}}
+    _, fake = resolve(plan, resolver_rtypes=["AAAA", "A"])
+    assert asked_for(fake, "x.example.com") == ["AAAA"] * MAX + ["A"]
+
+
+@pytest.mark.parametrize("probes", [1, 5])
+def test_probe_count_comes_from_the_config(probes):
+    assert len(make_resolver(wildcard_probes=probes)._create_wildcard_probe_names("example.com")) == probes
+
+
+@pytest.mark.parametrize("length", [1, 12, 63])
+def test_probe_length_comes_from_the_config(length):
+    for probe_name in make_resolver(wildcard_probe_length=length)._create_wildcard_probe_names("example.com"):
+        assert len(probe_name.partition(".")[0]) == length
+
+
+def test_every_parent_gets_the_configured_amount_of_probes():
+    names = ["a.example.com"]
+    resolver = make_resolver(wildcard_probes=5)
+    resolver.resolve_all(names)
+    assert len(set(probes_asked(resolver.resolver, names))) == 5
+
+
+# --- settings: wildcard_detection ---
+
+def test_wildcard_detection_off_sends_no_probes():
+    names = ["a.example.com", "b.sub.example.com"]
+    resolver = make_resolver(all_hit(names), wildcard_detection=False)
+    resolver.resolve_all(names)
+    assert probes_asked(resolver.resolver, names) == []
+
+
+def test_wildcard_detection_off_keeps_names_a_wildcard_would_reject():
+    # same zone as the end-to-end tests: with detection on, same.wild is rejected
+    result, _ = resolve(ZONE_PLAN, wildcards=ZONE_WILDCARDS, wildcard_detection=False)
+    assert "same.wild.example.com" in {d.name for d in result.resolved}
+    assert result.wildcards == {}
+
+
+def test_wildcard_detection_off_still_resolves_everything():
+    result, _ = resolve(MIXED_PLAN, wildcard_detection=False)
+    assert {d.name for d in result.resolved} == {"hit.example.com", "chain.example.com", "halfdead.example.com"}
+    assert [d.name for d in result.exist_without_ip] == ["noip.example.com"]
+
+
+# --- settings: which types the probes ask ---
+
+def test_probes_skip_types_that_cannot_give_an_ip(monkeypatch):
+    # only A/AAAA values are collected, so asking MX would be wasted traffic.
+    # The plan has no MX, so the fake fails the test if a probe asks it.
+    plan = {f"p{i}.example.com": {"A": "hit", "AAAA": "noanswer"} for i in range(PROBES)}
+    resolver = make_resolver(plan, resolver_rtypes=["A", "AAAA", "MX"])
+    fixed_probe_names(resolver, monkeypatch)
+    wildcard = asyncio.run(resolver._probe_parent("example.com"))
+    assert wildcard.ips == {"192.0.2.1"}
+    assert [rtype for _, rtype in resolver.resolver.asked] == ["A", "AAAA"] * PROBES
+
+
+def test_probes_skip_other_types_in_a_full_run():
+    names = ["a.example.com"]
+    plan = {"a.example.com": {"A": "hit", "AAAA": "noanswer", "MX": "noanswer"}}
+    resolver = make_resolver(plan, resolver_rtypes=["MX", "A", "AAAA"])
+    resolver.resolve_all(names)
+    probe_types = {rtype for name, rtype in resolver.resolver.asked if name not in names}
+    assert "MX" not in probe_types
+
+
+@pytest.mark.parametrize("configured, probed", [(["A"], ["A"]), (["AAAA"], ["AAAA"]), (["AAAA", "MX", "A"], ["AAAA", "A"])])
+def test_probes_ask_the_configured_ip_types_in_order(configured, probed, monkeypatch):
+    plan = {f"p{i}.example.com": {"A": "noanswer", "AAAA": "noanswer"} for i in range(PROBES)}
+    resolver = make_resolver(plan, resolver_rtypes=configured)
+    fixed_probe_names(resolver, monkeypatch)
+    asyncio.run(resolver._probe_parent("example.com"))
+    assert asked_for(resolver.resolver, "p0.example.com") == probed
+
+
+def test_an_ipv6_only_config_still_finds_a_wildcard():
+    plan = {"a.wild.example.com": {"AAAA": "hit"}}
+    wildcards = {"wild.example.com": {"AAAA": "hit"}}
+    result, _ = resolve(plan, wildcards=wildcards, resolver_rtypes=["AAAA"])
+    assert result.wildcards["wild.example.com"].ips == {"2001:db8::1"}
+    assert result.resolved == []

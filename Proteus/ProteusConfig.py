@@ -1,4 +1,7 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from ProteusConstants import LABEL_CHAR_LIMIT
+from collections import Counter
+import dns.rdatatype
 import pathlib
 import json
 
@@ -7,10 +10,11 @@ PROTEUS_CONFIG = pathlib.Path(__file__).parent / "proteus_config.json"
 @dataclass # defaults are determined here
 class ProteusConfig:
     # IO settings
-    known_path: str | pathlib.Path
-    common_path: str | pathlib.Path = pathlib.Path(__file__).parent / "common_words/most_common.txt"
-    max_common_words: int | None  = None  # Maximum amount of common words used in the word list for the permutator. None means limit is set equal to max permutation words.
+    known_path      : str | pathlib.Path
+    common_path     : str | pathlib.Path        = pathlib.Path(__file__).parent / "common_words/most_common.txt"
+    max_common_words: int | None                = None  # Maximum amount of common words used in the word list for the permutator. None means limit is set equal to max permutation words.
     gen_domains_path: str | pathlib.Path | None = pathlib.Path(__file__).parent / "outputs/gen_domains.txt" # default file name for generated domains. None means generated domains are not outputted to a file
+    resolved_path   : str | pathlib.Path | None = pathlib.Path(__file__).parent / "outputs/resolved.json"
 
     # Harvester settings
     harvest_split_hyphens: bool = True
@@ -42,6 +46,17 @@ class ProteusConfig:
     numbers_ceiling             : int   = 9     # inclusive
     numbers_zero_padding        : bool  = True  # This causes the permutator to also do zero padding, without zero padding will still be done
     numbers_zero_padding_depth  : int   = 2     # The maximum digits a number will be padded to. For example, with depth 3, and number 1, the following will be generated: 1, 01, 001.
+
+    # Resolver Settings
+    resolve                 : bool      = True
+    resolver_workers        : int       = 20
+    resolver_timeout        : float     = 2.0
+    resolver_lifetime       : float     = 5.0
+    resolver_max_attempts   : int       = 3
+    resolver_rtypes         : list[str] = field(default_factory=lambda: ["A", "AAAA"])
+    wildcard_detection      : bool      = True
+    wildcard_probes         : int       = 3
+    wildcard_probe_length   : int       = 8
 
     def __post_init__(self):
         # consistency checks
@@ -102,3 +117,49 @@ class ProteusConfig:
         # ensure numbers_zero_padding_depth is never smaller than 1, as this is not a meaningful value
         if self.numbers_zero_padding_depth <= 0:
             raise ValueError(f"numbers_zero_padding_depth ({self.numbers_zero_padding_depth}) can't be smaller than 1. To turn padding off, set numbers_zero_padding to False")
+
+        # resolver setting checks
+        if self.resolve:
+            if self.resolved_path is not None:
+                test_path = pathlib.Path(self.resolved_path)
+                if test_path.is_dir():
+                    raise ValueError(f"resolved_path ({self.resolved_path!r}) is a directory, this output should be a file")
+            
+            if self.resolver_workers < 1:
+                raise ValueError(f"resolver_workers ({self.resolver_workers}) needs to be at least 1 when resolve is enabled. To turn off the resolve, set resolve to False")
+
+            if self.resolver_timeout <= 0:
+                raise ValueError(f"resolver_timeout ({self.resolver_timeout}) needs to be larger than 0, as 0 would instantaneously time out any attempt to resolve a domain")
+
+            if self.resolver_lifetime < self.resolver_timeout:
+                raise ValueError(f"resolver_lifetime ({self.resolver_lifetime}) needs to be equal to or larger than resolver_timeout ({self.resolver_timeout}), as the lifetime may otherwise cut short the resolver attempts")
+
+            if self.resolver_max_attempts < 1:
+                raise ValueError(f"resolver_max_attempts ({self.resolver_max_attempts}) needs to be at least 1 when resolve is enabled. To turn off the resolve, set resolve to False")
+
+            if not self.resolver_rtypes:
+                raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) needs to contain at least 1 record type when resolve is enabled. To turn off the resolve, set resolve to False")
+
+            rejected_rtypes = []
+            rtype_counter = Counter()
+            if not isinstance(self.resolver_rtypes, list):
+                raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) must be a list")
+            for rtype in self.resolver_rtypes:
+                try:
+                    rtype_counter[dns.rdatatype.from_text(rtype)] += 1
+                except dns.rdatatype.UnknownRdatatype:
+                    rejected_rtypes.append(rtype)
+            if rejected_rtypes:
+                raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) contains the following unknown record types: {rejected_rtypes}")
+            if dns.rdatatype.RdataType.A not in rtype_counter and dns.rdatatype.RdataType.AAAA not in rtype_counter:
+                raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) must contain at least A or AAAA records")
+            duplicated_rtypes = [rtype for rtype, count in rtype_counter.items() if count > 1]
+            if duplicated_rtypes:
+                raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) contains the following record types multiple times: {duplicated_rtypes}")
+            
+            if self.wildcard_detection:
+                if self.wildcard_probes < 1:
+                    raise ValueError(f"wildcard_probes ({self.wildcard_probes}) needs to be at least 1 when wildcard detection is enabled. To turn off the wildcard detection, set wildcard_detection to False")
+
+                if self.wildcard_probe_length < 1 or self.wildcard_probe_length > LABEL_CHAR_LIMIT:
+                    raise ValueError(f"wildcard_probe_length ({self.wildcard_probe_length}) needs to be between 1 and {LABEL_CHAR_LIMIT}")

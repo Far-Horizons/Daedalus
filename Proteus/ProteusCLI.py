@@ -20,6 +20,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     io.add_argument("--common-path", metavar="PATH", help="file with common words, one per line, most common first")
     io.add_argument("--max-common-words", type=int, metavar="N", help="maximum amount of common words to load")
     io.add_argument("--gen-domains-path", metavar="PATH", help="file the generated domains are written to")
+    io.add_argument("--resolved-path", metavar="PATH", help="JSON file the resolver results are written to")
 
     harvester = parser.add_argument_group("Harvester settings")
     harvester.add_argument("--harvest-split-hyphens", action=argparse.BooleanOptionalAction, help="also harvest the separate words of a hyphenated label")
@@ -50,8 +51,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     numbers.add_argument("--numbers-zero-padding", action=argparse.BooleanOptionalAction, help="also generate zero-padded numbers (1, 01, 001)")
     numbers.add_argument("--numbers-zero-padding-depth", type=int, metavar="N", help="maximum amount of digits a number is padded to")
 
-    # NOT DECIDED YET: four settings use None as a real value in the config
-    # (max_common_words, max_permutation_words, min_word_occurrence, gen_domains_path).
+    resolver = parser.add_argument_group("Resolver settings")
+    resolver.add_argument("--resolve", action=argparse.BooleanOptionalAction, help="resolve the generated domains (sends DNS traffic)")
+    resolver.add_argument("--resolver-workers", type=int, metavar="N", help="maximum amount of DNS lookups running at the same time")
+    resolver.add_argument("--resolver-timeout", type=float, metavar="SECONDS", help="how long to wait for one DNS server to answer")
+    resolver.add_argument("--resolver-lifetime", type=float, metavar="SECONDS", help="how long one lookup may take in total, across all DNS servers")
+    resolver.add_argument("--resolver-max-attempts", type=int, metavar="N", help="how often a record type is tried before giving up on it")
+    # nargs="+" takes every following argument that isn't a flag, so known_path has to come before this flag
+    resolver.add_argument("--resolver-rtypes", nargs="+", metavar="TYPE", help="record types to look up, e.g. A AAAA MX; must include A or AAAA. Put known_path before this flag")
+    resolver.add_argument("--wildcard-detection", action=argparse.BooleanOptionalAction, help="probe each parent with random names and drop candidates that only get the wildcard's answer")
+    resolver.add_argument("--wildcard-probes", type=int, metavar="N", help="amount of random names probed per parent")
+    resolver.add_argument("--wildcard-probe-length", type=int, metavar="N", help="length of the random label of each probe name")
+
+    # NOT DECIDED YET: five settings use None as a real value in the config
+    # (max_common_words, max_permutation_words, min_word_occurrence, gen_domains_path, resolved_path).
     # Because None here means "not given", there is currently no way to ask for that
     # None from the command line, for example "do not write an output file".
 
