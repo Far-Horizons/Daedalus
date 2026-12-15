@@ -37,8 +37,18 @@ class Progress:
         self.done = 0       # parents probed, or names finished (found, gone, or given up)
         self.pacer = pacer
         self.clock = clock
-        self.last_time = clock()
+        self.started = clock()      # each phase has its own timer
+        self.ended: float | None = None
+        self.last_time = self.started
         self.last_lookups = pacer.lookups
+
+    def finish(self) -> None:
+        self.ended = self.clock()
+
+    def elapsed(self) -> float:
+        # seconds since the phase started; frozen once it has finished
+        end = self.ended if self.ended is not None else self.clock()
+        return end - self.started
 
     def lookups_per_second(self) -> float:
         # measured since the previous status line, so it shows what is happening now, not an average of the whole run
@@ -48,6 +58,41 @@ class Progress:
         self.last_time = now
         self.last_lookups = self.pacer.lookups
         return rate
+
+
+def describe_phase_times(phases: list[tuple[str, Progress]]) -> str:
+    # e.g. "8m31s wildcard probing, 26m23s resolving"; a phase that didn't run isn't in the list
+    return ", ".join(f"{ProteusConsole.format_duration(progress.elapsed())} {label}" for label, progress in phases)
+
+
+def nearest_probed_ancestor(name: str, probed: set[str]) -> str | None:
+    # the closest name above name that was probed, skipping the ones that weren't
+    ancestor = name
+    while "." in ancestor:
+        ancestor = ancestor.partition(".")[2]
+        if ancestor in probed:
+            return ancestor
+    return None
+
+
+def merge_wildcards(wildcards: dict[str, WildcardParent], probed: set[str]) -> dict[str, str]:
+    """For every wildcard parent: the parent of the entry it belongs to, which is itself or a wildcard higher up.
+
+    A wildcard answers for every name below it that doesn't exist, at any depth, so a parent that doesn't exist
+    (account.wild under *.wild) looks like a wildcard of its own when probed. A wildcard parent is merged into its
+    nearest probed ancestor when that ancestor is a wildcard and every IP the deeper probes saw is one of its IPs.
+    A probed ancestor that isn't a wildcard exists, and a name that exists blocks the wildcard above it: no merge.
+    """
+    top: dict[str, str] = {}
+    # shallowest first, so a wildcard's ancestors already know where they belong
+    for parent in sorted(wildcards, key=lambda name: name.count(".")):
+        ancestor = nearest_probed_ancestor(parent, probed)
+        # ancestor in top: the nearest probed ancestor is a wildcard (every shallower wildcard is already in top)
+        if ancestor is not None and ancestor in top and wildcards[parent].ips.issubset(wildcards[top[ancestor]].ips):
+            top[parent] = top[ancestor]
+        else:
+            top[parent] = parent
+    return top
 
 
 @dataclass
@@ -74,6 +119,7 @@ class ProteusResolver:
         self.resolver.timeout = self.config.resolver_timeout
         self.resolver.lifetime = self.config.resolver_lifetime
         self.rtypes = [dns.rdatatype.from_text(rtype_string) for rtype_string in self.config.resolver_rtypes]
+        self.clock = time.monotonic     # for the run's timers; tests swap it for a fake clock
 
     def resolve_all(self, generated: Iterable[str], input_names: Iterable[str] = (), inferred_names: Iterable[str] = ()) -> ResolverResult:
         return asyncio.run(self._resolve_all_async(generated, input_names, inferred_names))
@@ -90,10 +136,10 @@ class ProteusResolver:
             sources[name] = NameSource.INPUT
         self._check_scope(sources)
         console = ProteusConsole.Console(silent=self.config.silent)
-        started = time.monotonic()
+        started = self.clock()
 
         def elapsed() -> str:
-            return ProteusConsole.format_duration(time.monotonic() - started)
+            return ProteusConsole.format_duration(self.clock() - started)
 
         stop = RunStop()
 
@@ -135,6 +181,8 @@ class ProteusResolver:
 
     async def _run_phases(self, sources: dict[str, NameSource], results: ResolverResult, pacer: Pacer, stop: RunStop,
                           console: ProteusConsole.Console, elapsed) -> ResolverResult:
+        phases: list[tuple[str, Progress]] = []     # the phases that ran, in order, for the summary line
+        wildcard_for: dict[str, WildcardParent] = {}    # every wildcard parent -> the (merged) entry it belongs to
         if self.config.wildcard_detection:
             parents: set[str] = set()
             for name in sources:
@@ -147,37 +195,47 @@ class ProteusResolver:
             probe_queue = asyncio.Queue()
             for parent in parents:
                 probe_queue.put_nowait(parent)
-            probe_progress = Progress(total=len(parents), pacer=pacer)
+            probe_progress = Progress(total=len(parents), pacer=pacer, clock=self.clock)
+            phases.append(("wildcard probing", probe_progress))
 
             def describe_probing() -> str:
-                return (f"probing parents: {probe_progress.done:,}/{probe_progress.total:,}, wildcards: {len(results.wildcards):,}, "
-                        f"{probe_progress.lookups_per_second():.1f} lookups/s, {elapsed()}")
+                merged = len(set(merge_wildcards(results.wildcards, parents).values()))
+                return (f"probing parents: {probe_progress.done:,}/{probe_progress.total:,}, wildcards: {merged:,}, "
+                        f"{probe_progress.lookups_per_second():.1f} lookups/s, {ProteusConsole.format_duration(probe_progress.elapsed())}")
 
-            await self._run_phase(probe_queue, self._probe_worker, describe_probing, console, stop, results, pacer, probe_progress, console)
+            await self._run_phase(probe_queue, self._probe_worker, describe_probing, probe_progress, console, stop, results, pacer, probe_progress, console)
+            # one wildcard seen at several levels becomes one entry; the rest point to it
+            top = merge_wildcards(results.wildcards, parents)
+            wildcard_for = {parent: results.wildcards[top_parent] for parent, top_parent in top.items()}
+            results.wildcards = {top_parent: results.wildcards[top_parent] for top_parent in set(top.values())}
 
-        name_queue = asyncio.Queue()
-        for name, source in sources.items():
-            name_queue.put_nowait(PendingName(name=name, remaining_types=dict.fromkeys(self.rtypes, 0), records=[], given_up={}, source=source))
-        name_progress = Progress(total=len(sources), pacer=pacer)
-
-        def describe_resolving() -> str:
-            return (f"resolving names: {name_progress.done:,}/{name_progress.total:,}, resolved: {len(results.resolved):,}, "
-                    f"without IP: {len(results.exist_without_ip):,}, failed: {self._failed_names(results):,}, "
-                    f"{name_progress.lookups_per_second():.1f} lookups/s, {elapsed()}")
-
+        names_checked = 0
         if stop.reason is None:     # a run stopped while probing never starts on the names
-            await self._run_phase(name_queue, self._worker, describe_resolving, console, stop, results, pacer, name_progress, console)
+            name_queue = asyncio.Queue()
+            for name, source in sources.items():
+                name_queue.put_nowait(PendingName(name=name, remaining_types=dict.fromkeys(self.rtypes, 0), records=[], given_up={}, source=source))
+            name_progress = Progress(total=len(sources), pacer=pacer, clock=self.clock)
+            phases.append(("resolving", name_progress))
+
+            def describe_resolving() -> str:
+                return (f"resolving names: {name_progress.done:,}/{name_progress.total:,}, resolved: {len(results.resolved):,}, "
+                        f"without IP: {len(results.exist_without_ip):,}, failed: {self._failed_names(results):,}, "
+                        f"{name_progress.lookups_per_second():.1f} lookups/s, {ProteusConsole.format_duration(name_progress.elapsed())}")
+
+            await self._run_phase(name_queue, self._worker, describe_resolving, name_progress, console, stop, results, pacer, name_progress, console, wildcard_for)
+            names_checked = name_progress.done
 
         results.complete = stop.reason is None
         results.stop_reason = stop.reason
-        results.unchecked = len(sources) - name_progress.done
+        results.unchecked = len(sources) - names_checked
         rejected = sum(wildcard.rejected for wildcard in results.wildcards.values())
+        took = f"{elapsed()} ({describe_phase_times(phases)})"
         if results.stop_reason is None:
-            console.info(f"done in {elapsed()}: {len(results.resolved):,} of {len(sources):,} names resolved, "
+            console.info(f"done in {took}: {len(results.resolved):,} of {len(sources):,} names resolved, "
                          f"{len(results.exist_without_ip):,} without IP, {self._failed_names(results):,} failed; "
                          f"{len(results.wildcards):,} wildcards ({rejected:,} names rejected)")
         else:
-            console.info(f"stopped ({results.stop_reason.value}) after {elapsed()}: {name_progress.done:,} of {len(sources):,} names checked, "
+            console.info(f"stopped ({results.stop_reason.value}) after {took}: {names_checked:,} of {len(sources):,} names checked, "
                          f"{results.unchecked:,} not checked; {len(results.resolved):,} resolved, {len(results.exist_without_ip):,} without IP, "
                          f"{self._failed_names(results):,} failed; {len(results.wildcards):,} wildcards ({rejected:,} names rejected)")
         return results
@@ -187,12 +245,13 @@ class ProteusResolver:
         # failed holds one entry per record type that was given up, so count names, not entries
         return len({failed.name for failed in results.failed})
 
-    async def _run_phase(self, queue: asyncio.Queue, worker, describe, console: ProteusConsole.Console, stop: RunStop, *worker_args) -> None:
+    async def _run_phase(self, queue: asyncio.Queue, worker, describe, progress: Progress, console: ProteusConsole.Console, stop: RunStop, *worker_args) -> None:
         reporter = asyncio.create_task(self._report_progress(describe, console))
         try:
             await self._run_workers(queue, worker, stop, *worker_args)
         finally:
             reporter.cancel()
+            progress.finish()
         # the final state of the phase stays on screen
         console.status(describe())
         console.end_status()
@@ -211,7 +270,8 @@ class ProteusResolver:
         if outside:
             raise ValueError(f"refusing to resolve {len(outside)} names outside the scope {self.config.scope} (excluded: {self.config.scope_exclude}), for example {outside[:5]}")
 
-    async def _worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer, progress: Progress, console: ProteusConsole.Console) -> None:
+    async def _worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer, progress: Progress, console: ProteusConsole.Console,
+                      wildcard_for: dict[str, WildcardParent] | None = None) -> None:
         while True:
             item = await queue.get()
             try:
@@ -221,7 +281,7 @@ class ProteusResolver:
                     if not item.answered:
                         progress.done += 1
                         continue
-                    self._finalize(item=item, results=results)
+                    self._finalize(item=item, results=results, wildcard_for=wildcard_for)
                     progress.done += 1
                     continue
                 for record in result.records:
@@ -241,7 +301,7 @@ class ProteusResolver:
                 if item.remaining_types:
                     queue.put_nowait(item=item)
                 else:
-                    self._finalize(item=item, results=results)
+                    self._finalize(item=item, results=results, wildcard_for=wildcard_for)
                     progress.done += 1
             except Exception as e:
                 progress.done += 1      # the name is lost, but the count has to reach the total
@@ -318,7 +378,9 @@ class ProteusResolver:
                     pacer.record(got_answer)
         return LookupResult(nxdomain=False, records=records, answered_types=answered_types, failed_types=failed_types)
 
-    def _finalize(self, item: PendingName, results: ResolverResult) -> None:
+    def _finalize(self, item: PendingName, results: ResolverResult, wildcard_for: dict[str, WildcardParent] | None = None) -> None:
+        # wildcard_for maps every wildcard parent to the merged entry it belongs to; without it, results.wildcards is used as is
+        wildcards = results.wildcards if wildcard_for is None else wildcard_for
         ips = set()
         for record in item.records:
             if record.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA):
@@ -326,7 +388,7 @@ class ProteusResolver:
         # a wildcard never answers for a name that exists, so only generated names can be wildcard answers
         if item.source == NameSource.GENERATED:
             parent = item.name.partition(".")[2]
-            wildcard = results.wildcards.get(parent)
+            wildcard = wildcards.get(parent)
             if wildcard is not None and ips and ips.issubset(wildcard.ips):
                 wildcard.rejected += 1
                 return

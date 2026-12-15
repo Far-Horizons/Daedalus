@@ -94,9 +94,11 @@ class FakeResolver:
     plan maps a name to {type: outcome}, e.g. {"A": "hit", "AAAA": ["timeout", "hit"]}.
     An outcome can be one kind (the same every time) or a list with one kind per attempt;
     the last kind in a list repeats.
-    wildcards maps a parent to {type: outcome}: a name that is not in the plan but sits directly
-    under that parent gets that outcome, like a real *.parent record would (a wildcard never
-    answers for names that exist, so the plan comes first). Every other name uses default.
+    wildcards maps a parent to {type: outcome}, like a real *.parent record: a name that is not in
+    the plan gets that outcome when its closest existing ancestor is that parent, so a wildcard
+    also answers two or more levels down. A name exists if it is in the plan or above a name in
+    the plan (an empty non-terminal); a wildcard never answers for, or through, a name that exists.
+    Every other name uses default.
     The default default is NXDOMAIN, so the random wildcard probe names find nothing unless a
     test sets up a wildcard (or a catch-all default, which is a wildcard by definition).
     A type missing from a name's plan fails the test if it is asked anyway.
@@ -106,6 +108,11 @@ class FakeResolver:
     def __init__(self, plan=None, default=None, delay=0.0, wildcards=None):
         self.plan = plan or {}
         self.wildcards = wildcards or {}
+        self.existing = set()       # every name in the plan, and every name above one
+        for name in self.plan:
+            while "." in name:
+                self.existing.add(name)
+                name = name.partition(".")[2]
         self.default = default if default is not None else {"A": "nxdomain"}
         self.delay = delay
         self.asked = []
@@ -139,9 +146,14 @@ class FakeResolver:
     def kinds_for(self, name):
         if name in self.plan:
             return self.plan[name]
-        parent = name.partition(".")[2]
-        if parent in self.wildcards:
-            return self.wildcards[parent]
+        # walk up to the closest existing ancestor: its wildcard answers, or nothing does
+        ancestor = name
+        while "." in ancestor:
+            ancestor = ancestor.partition(".")[2]
+            if ancestor in self.wildcards:
+                return self.wildcards[ancestor]
+            if ancestor in self.existing:
+                break
         return self.default
 
 
@@ -1534,7 +1546,7 @@ def test_a_lookup_outside_a_run_is_not_paced():
 # --- progress, summary and silent ---
 
 from types import SimpleNamespace
-from ProteusResolver import Progress
+from ProteusResolver import Progress, describe_phase_times
 
 
 def err_lines(capsys):
@@ -1558,14 +1570,68 @@ def test_the_run_ends_with_a_summary(capsys):
     resolver = make_resolver(plan, wildcards=ZONE_WILDCARDS)
     resolver.resolve_all(list(plan) + ["guess.wild.example.com"])
     summary = err_lines(capsys)[-1]
-    assert summary.startswith("done in 0m00s: ")
+    assert summary.startswith("done in 0m00s (0m00s wildcard probing, 0m00s resolving): ")
     # real.wild, alias and sub1 resolve; same.wild and guess.wild only got the wildcard IP; gone does not exist
     assert summary.endswith("3 of 7 names resolved, 1 without IP, 0 failed; 1 wildcards (2 names rejected)")
 
 
 def test_without_wildcard_detection_there_is_no_probing_line(capsys):
     make_resolver(all_hit(["a.example.com"]), wildcard_detection=False).resolve_all(["a.example.com"])
-    assert not any(line.startswith("probing parents:") for line in err_lines(capsys))
+    lines = err_lines(capsys)
+    assert not any(line.startswith("probing parents:") for line in lines)
+    assert lines[-1].startswith("done in 0m00s (0m00s resolving): ")
+
+
+class ClockedResolver(FakeResolver):
+    """Every query moves a fake clock on: a probe (any name not in the plan) by a minute, a name lookup by 5 seconds."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.now = 0.0
+
+    def clock(self):
+        return self.now
+
+    async def resolve(self, name, rtype):
+        self.now += 5 if name in self.plan else 60
+        return await super().resolve(name, rtype)
+
+
+def test_each_phase_has_its_own_timer(capsys):
+    # two parents with one A probe each (2 minutes), then two names with one A lookup each (10 seconds)
+    names = ["a.p1.example.com", "a.p2.example.com"]
+    resolver = make_resolver(all_hit(names), resolver_rtypes=["A"], wildcard_probes=1)
+    resolver.resolver = ClockedResolver(all_hit(names))
+    resolver.clock = resolver.resolver.clock
+    resolver.resolve_all(names)
+    lines = err_lines(capsys)
+    probing = [line for line in lines if line.startswith("probing parents:")]
+    resolving = [line for line in lines if line.startswith("resolving names:")]
+    assert probing[-1].endswith(", 2m00s")
+    assert resolving[-1].endswith(", 0m10s")          # the resolving timer starts at 0, not at the run's 2 minutes
+    assert lines[-1].startswith("done in 2m10s (2m00s wildcard probing, 0m10s resolving): ")
+
+
+def test_progress_elapsed_stops_when_the_phase_finishes():
+    clock = StepClock()
+    progress = Progress(total=1, pacer=SimpleNamespace(lookups=0), clock=clock)
+    clock.now += 90
+    assert progress.elapsed() == 90
+    progress.finish()
+    clock.now += 30
+    assert progress.elapsed() == 90
+
+
+def test_phase_times_are_listed_in_order():
+    clock = StepClock()
+    probing = Progress(total=1, pacer=SimpleNamespace(lookups=0), clock=clock)
+    clock.now += 511
+    probing.finish()
+    resolving = Progress(total=1, pacer=SimpleNamespace(lookups=0), clock=clock)
+    clock.now += 1583
+    resolving.finish()
+    assert describe_phase_times([("wildcard probing", probing), ("resolving", resolving)]) == "8m31s wildcard probing, 26m23s resolving"
+    assert describe_phase_times([("resolving", resolving)]) == "26m23s resolving"
 
 
 def test_a_status_line_appears_every_interval(capsys, monkeypatch):
@@ -1723,7 +1789,7 @@ def test_a_target_that_stops_answering_stops_the_run(instant_pacer, capsys):
     assert len(resolver.resolver.asked) < len(names)      # the rest was never sent
     err = capsys.readouterr().err
     assert "stalled: 100% of the last 100 lookups got no answer, even at the minimum rate of 1 lookups/s; stopping and saving what was found so far" in err
-    assert f"stopped (stalled) after 0m00s: {checked} of 300 names checked, {300 - checked} not checked; 0 resolved" in err
+    assert f"stopped (stalled) after 0m00s (0m00s resolving): {checked} of 300 names checked, {300 - checked} not checked; 0 resolved" in err
 
 
 def test_a_stalled_run_keeps_what_it_found(instant_pacer):
@@ -1736,7 +1802,7 @@ def test_a_stalled_run_keeps_what_it_found(instant_pacer):
     assert [d.name for d in result.resolved] == ["found.example.com"]
 
 
-def test_a_stall_while_probing_never_starts_on_the_names(instant_pacer):
+def test_a_stall_while_probing_never_starts_on_the_names(instant_pacer, capsys):
     # 300 parents whose probes all time out
     names = [f"a.p{i}.example.com" for i in range(300)]
     settings = dict(STALL_SETTINGS, wildcard_detection=True, wildcard_probes=1)
@@ -1745,6 +1811,8 @@ def test_a_stall_while_probing_never_starts_on_the_names(instant_pacer):
     assert result.stop_reason == StopReason.STALLED
     assert result.unchecked == len(names)
     assert not any(name in names for name, _ in resolver.resolver.asked)
+    # the summary only shows the phase that ran
+    assert "stopped (stalled) after 0m00s (0m00s wildcard probing): 0 of 300 names checked, 300 not checked;" in capsys.readouterr().err
 
 
 def test_the_stall_message_shows_even_when_silent(instant_pacer, capsys):
@@ -1843,3 +1911,128 @@ def test_a_bug_in_a_lookup_is_not_counted_by_the_pacer(recording_pacer):
     resolver = make_resolver({"a.example.com": {"A": "bug"}}, resolver_rtypes=["A"], wildcard_detection=False)
     resolver.resolve_all(["a.example.com"])
     assert recording_pacer[0].outcomes == []
+
+
+# --- merging a wildcard seen at several levels ---
+
+from ProteusResolver import merge_wildcards, nearest_probed_ancestor
+
+
+def wc(name, *last_octets, rejected=0):
+    return WildcardParent(name=name, ips={f"192.0.2.{last}" for last in last_octets}, rejected=rejected)
+
+
+def wildcards_of(*entries):
+    return {entry.name: entry for entry in entries}
+
+
+def test_nearest_probed_ancestor_skips_names_that_were_not_probed():
+    probed = {"wild.example.com", "example.com"}
+    assert nearest_probed_ancestor("x.y.wild.example.com", probed) == "wild.example.com"
+    assert nearest_probed_ancestor("wild.example.com", probed) == "example.com"
+    assert nearest_probed_ancestor("example.com", probed) is None
+
+
+def test_a_wildcard_seen_two_and_three_levels_down_merges_into_the_top():
+    wildcards = wildcards_of(wc("wild.example.com", 1), wc("account.wild.example.com", 1), wc("x.account.wild.example.com", 1))
+    probed = set(wildcards) | {"example.com"}
+    assert merge_wildcards(wildcards, probed) == dict.fromkeys(wildcards, "wild.example.com")
+
+
+def test_parents_that_were_not_probed_in_between_are_skipped():
+    wildcards = wildcards_of(wc("wild.example.com", 1), wc("x.y.wild.example.com", 1))
+    assert merge_wildcards(wildcards, set(wildcards))["x.y.wild.example.com"] == "wild.example.com"
+
+
+def test_a_nested_wildcard_with_other_ips_stays_its_own_entry():
+    # *.dev.wild points somewhere else: its children are compared against its own IPs, not the top's
+    wildcards = wildcards_of(wc("wild.example.com", 1), wc("dev.wild.example.com", 99), wc("a.dev.wild.example.com", 99))
+    assert merge_wildcards(wildcards, set(wildcards)) == {
+        "wild.example.com": "wild.example.com",
+        "dev.wild.example.com": "dev.wild.example.com",
+        "a.dev.wild.example.com": "dev.wild.example.com",
+    }
+
+
+def test_a_deeper_wildcard_is_compared_against_the_top_entry_ips():
+    # a.wild's probes only saw .1 and x.a.wild's only .2; both belong to the top, which saw both
+    wildcards = wildcards_of(wc("wild.example.com", 1, 2), wc("a.wild.example.com", 1), wc("x.a.wild.example.com", 2))
+    assert merge_wildcards(wildcards, set(wildcards))["x.a.wild.example.com"] == "wild.example.com"
+
+
+def test_merging_needs_the_deeper_ips_to_be_a_subset():
+    # the deeper probes saw part of a rotating wildcard: merge; they saw an IP the top never gave: don't
+    part = wildcards_of(wc("wild.example.com", 1, 2), wc("a.wild.example.com", 1))
+    more = wildcards_of(wc("wild.example.com", 1), wc("a.wild.example.com", 1, 2))
+    assert merge_wildcards(part, set(part))["a.wild.example.com"] == "wild.example.com"
+    assert merge_wildcards(more, set(more))["a.wild.example.com"] == "a.wild.example.com"
+
+
+def test_no_merge_across_a_probed_name_that_is_not_a_wildcard():
+    # y.wild was probed and gave nothing: it exists, so it blocks *.wild, and the wildcard below it is its own
+    wildcards = wildcards_of(wc("wild.example.com", 1), wc("z.y.wild.example.com", 1))
+    probed = set(wildcards) | {"y.wild.example.com"}
+    assert merge_wildcards(wildcards, probed)["z.y.wild.example.com"] == "z.y.wild.example.com"
+
+
+def test_finalize_rejects_against_the_entry_a_parent_was_merged_into():
+    # account.wild's own probes only saw .1; the top entry saw .1 and .2, and that is what counts
+    top = wc("wild.example.com", 1, 2)
+    results = empty_results({top.name: top})
+    item = pending([ip_record(A, "192.0.2.2", owner="x.account.wild.example.com")], answered=True, name="x.account.wild.example.com")
+    wildcard_for = {"wild.example.com": top, "account.wild.example.com": top}
+    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(item, results, wildcard_for)
+    assert results.resolved == []
+    assert top.rejected == 1
+
+
+# AAAA timing out and then giving NXDOMAIN on the retry takes the worker's other way to _finalize
+@pytest.mark.parametrize("aaaa", ["noanswer", ["timeout", "nxdomain"]])
+def test_a_run_lists_one_wildcard_seen_at_three_levels_once(capsys, aaaa):
+    # none of these names exist, so *.wild answers for all of them, and probing account.wild and b.account.wild finds it too
+    names = ["guess.wild.example.com", "x.account.wild.example.com", "y.account.wild.example.com", "z.b.account.wild.example.com"]
+    resolver = make_resolver({}, wildcards={"wild.example.com": {"A": "hit", "AAAA": aaaa}})
+    result = resolver.resolve_all(names)
+    assert result.wildcards == {"wild.example.com": wc("wild.example.com", 1, rejected=4)}
+    assert result.resolved == []
+    lines = err_lines(capsys)
+    assert [line for line in lines if line.startswith("probing parents:")][-1].startswith("probing parents: 3/3, wildcards: 1, ")
+    assert lines[-1].endswith("; 1 wildcards (4 names rejected)")
+
+
+def test_a_run_keeps_a_nested_wildcard_with_other_ips_apart():
+    names = ["guess.wild.example.com", "x.dev.wild.example.com", "y.dev.wild.example.com"]
+    wildcards = {"wild.example.com": {"A": "hit", "AAAA": "noanswer"}, "dev.wild.example.com": {"A": "other_hit", "AAAA": "noanswer"}}
+    result = make_resolver({}, wildcards=wildcards).resolve_all(names)
+    assert result.wildcards == wildcards_of(wc("wild.example.com", 1, rejected=1), wc("dev.wild.example.com", 99, rejected=2))
+    assert result.resolved == []
+
+
+def test_a_run_does_not_merge_across_a_name_that_exists():
+    # real.y.wild makes y.wild exist (an empty non-terminal), so *.wild stops there; *.z.y.wild is a wildcard of its own
+    plan = {"real.y.wild.example.com": {"A": "other_hit", "AAAA": "noanswer"}}
+    wildcards = {"wild.example.com": {"A": "hit", "AAAA": "noanswer"}, "z.y.wild.example.com": {"A": "hit", "AAAA": "noanswer"}}
+    names = ["guess.wild.example.com", "a.z.y.wild.example.com", "real.y.wild.example.com"]
+    result = make_resolver(plan, wildcards=wildcards).resolve_all(names)
+    assert set(result.wildcards) == {"wild.example.com", "z.y.wild.example.com"}
+    assert [d.name for d in result.resolved] == ["real.y.wild.example.com"]
+
+
+class StopsWhileProbing(FakeResolver):
+    """The probes under slow.example.com press Ctrl-C once every other parent has had time to be probed."""
+
+    async def resolve(self, name, rtype):
+        if name.endswith(".slow.example.com"):
+            await asyncio.sleep(0.05)
+            os.kill(os.getpid(), signal.SIGINT)
+            await asyncio.sleep(10)     # cancelled when the run stops
+        return await super().resolve(name, rtype)
+
+
+def test_a_run_stopped_while_probing_still_merges(signal_safety_net):
+    names = ["guess.wild.example.com", "x.account.wild.example.com", "a.slow.example.com"]
+    resolver = make_resolver({})
+    resolver.resolver = StopsWhileProbing({}, wildcards={"wild.example.com": {"A": "hit", "AAAA": "noanswer"}})
+    result = resolver.resolve_all(names)
+    assert result.stop_reason == StopReason.INTERRUPTED
+    assert result.wildcards == {"wild.example.com": wc("wild.example.com", 1)}
