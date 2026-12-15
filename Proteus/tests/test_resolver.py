@@ -7,7 +7,7 @@ import dns.resolver
 import dns.exception
 import dns.rrset
 from ProteusConfig import ProteusConfig
-from ProteusResolver import ProteusResolver, DNSRecord, PendingName, ResolverResult, WildcardParent
+from ProteusResolver import ProteusResolver, DNSRecord, PendingName, ResolverResult, WildcardParent, NameSource
 
 # These tests never send DNS traffic: every ProteusResolver gets a FakeResolver instead of
 # the real dns.asyncresolver.Resolver. The fake builds the same objects dnspython would
@@ -188,9 +188,9 @@ def empty_results(wildcards=None):
     return ResolverResult(resolved=[], exist_without_ip=[], wildcards=dict(wildcards or {}), failed=[])
 
 
-def pending(records=(), answered=False, given_up=None, name="x.example.com"):
+def pending(records=(), answered=False, given_up=None, name="x.example.com", source=NameSource.GENERATED):
     return PendingName(name=name, remaining_types={}, records=list(records),
-                       given_up=dict(given_up or {}), answered=answered)
+                       given_up=dict(given_up or {}), answered=answered, source=source)
 
 
 def ip_record(rtype=A, value="192.0.2.1", owner="x.example.com"):
@@ -1265,3 +1265,106 @@ def test_an_ipv6_only_config_still_finds_a_wildcard():
     result, _ = resolve(plan, wildcards=wildcards, resolver_rtypes=["AAAA"])
     assert result.wildcards["wild.example.com"].ips == {"2001:db8::1"}
     assert result.resolved == []
+
+
+# --- sources: input, inferred and generated names ---
+
+INPUT = NameSource.INPUT
+INFERRED = NameSource.INFERRED
+GENERATED = NameSource.GENERATED
+
+
+def sources_of(result):
+    found = {}
+    for domain in result.resolved + result.exist_without_ip:
+        found[domain.name] = domain.source
+    for failed in result.failed:
+        found[failed.name] = failed.source
+    return found
+
+
+@pytest.mark.parametrize("source", [INPUT, INFERRED])
+def test_finalize_keeps_a_known_name_with_only_the_wildcard_ips(source):
+    # a wildcard never answers for a name that exists, so its IP is the name's own
+    results = wildcard_results()
+    finalize(pending([ip_record(A, "192.0.2.1")], answered=True, source=source), results)
+    assert [d.name for d in results.resolved] == ["x.example.com"]
+    assert results.wildcards["example.com"].rejected == 0
+
+
+def test_finalize_still_rejects_a_generated_name_with_only_the_wildcard_ips():
+    results = wildcard_results()
+    finalize(pending([ip_record(A, "192.0.2.1")], answered=True, source=GENERATED), results)
+    assert everywhere(results) == []
+    assert results.wildcards["example.com"].rejected == 1
+
+
+@pytest.mark.parametrize("source", [INPUT, INFERRED, GENERATED])
+def test_finalize_puts_the_source_on_every_output_list(source):
+    results = empty_results()
+    finalize(pending([ip_record()], answered=True, source=source, name="hit.example.com"), results)
+    finalize(pending([], answered=True, source=source, name="noip.example.com"), results)
+    finalize(pending([], given_up={AAAA: MAX}, source=source, name="fail.example.com"), results)
+    assert [(d.name, d.source) for d in results.resolved] == [("hit.example.com", source)]
+    assert [(d.name, d.source) for d in results.exist_without_ip] == [("noip.example.com", source)]
+    assert [(f.name, f.source) for f in results.failed] == [("fail.example.com", source)]
+
+
+def test_resolve_all_with_only_names_counts_everything_as_generated():
+    result, _ = resolve(all_hit(["a.example.com", "b.example.com"]))
+    assert sources_of(result) == {"a.example.com": GENERATED, "b.example.com": GENERATED}
+
+
+def test_resolve_all_gives_each_group_its_source():
+    plan = {
+        "gen.example.com":   {"A": "hit", "AAAA": "noanswer"},
+        "eu.example.com":    {"A": "noanswer", "AAAA": "noanswer"},
+        "shop.example.com":  {"A": "timeout", "AAAA": "noanswer"},
+    }
+    resolver = make_resolver(plan)
+    result = resolver.resolve_all(["gen.example.com"], input_names=["shop.example.com"], inferred_names=["eu.example.com"])
+    assert sources_of(result) == {"gen.example.com": GENERATED, "eu.example.com": INFERRED, "shop.example.com": INPUT}
+    assert [f.source for f in result.failed] == [INPUT]
+
+
+def test_resolve_all_accepts_generators_for_every_group():
+    names = ["gen.example.com", "in.example.com", "inf.example.com"]
+    resolver = make_resolver(all_hit(names))
+    result = resolver.resolve_all((n for n in names[:1]), input_names=(n for n in names[1:2]), inferred_names=(n for n in names[2:]))
+    assert sources_of(result) == {"gen.example.com": GENERATED, "in.example.com": INPUT, "inf.example.com": INFERRED}
+
+
+@pytest.mark.parametrize("groups, expected", [
+    ({"generated": True, "inferred_names": True}, INFERRED),
+    ({"generated": True, "input_names": True}, INPUT),
+    ({"inferred_names": True, "input_names": True}, INPUT),
+    ({"generated": True, "inferred_names": True, "input_names": True}, INPUT),
+])
+def test_a_name_in_several_groups_is_resolved_once_with_the_strongest_source(groups, expected):
+    name = "a.example.com"
+    resolver = make_resolver(all_hit([name]))
+    result = resolver.resolve_all(
+        [name] if groups.get("generated") else [],
+        input_names=[name] if groups.get("input_names") else [],
+        inferred_names=[name] if groups.get("inferred_names") else [],
+    )
+    assert [(d.name, d.source) for d in result.resolved] == [(name, expected)]
+    assert asked_for(resolver.resolver, name) == ["A", "AAAA"]
+
+
+def test_parents_of_input_and_inferred_names_are_probed_too():
+    plan = all_hit(["a.in.example.com", "b.inf.example.com", "c.gen.example.com"])
+    resolver = make_resolver(plan)
+    resolver.resolve_all(["c.gen.example.com"], input_names=["a.in.example.com"], inferred_names=["b.inf.example.com"])
+    assert probed_parents(resolver.resolver, plan) == {"in.example.com", "inf.example.com", "gen.example.com"}
+
+
+def test_zone_keeps_a_known_name_with_the_wildcard_ip_and_rejects_a_generated_guess():
+    # same.wild only has the wildcard's IP: kept when it came from the known file, a guess with that IP is still dropped
+    names = list(ZONE_PLAN)
+    resolver = make_resolver(ZONE_PLAN, wildcards=ZONE_WILDCARDS)
+    result = resolver.resolve_all(["guess.wild.example.com"], input_names=names)
+    found = sources_of(result)
+    assert found["same.wild.example.com"] == INPUT
+    assert "guess.wild.example.com" not in found
+    assert result.wildcards["wild.example.com"].rejected == 1

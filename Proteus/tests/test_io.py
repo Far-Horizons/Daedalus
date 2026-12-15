@@ -1,6 +1,11 @@
+import json
+import re
+from datetime import datetime, timezone, timedelta
+import dns.rdatatype
 import pytest
 from ProteusConfig import ProteusConfig
 from ProteusIO import ProteusIO
+from ProteusResolver import ResolverResult, ResolvedDomain, FailedQuery, WildcardParent, DNSRecord, NameSource
 
 
 def make_io(tmp_path, known_lines=None, common_lines=None, max_common_words=None, max_permutation_words=500):
@@ -279,3 +284,164 @@ def test_generated_domains_second_run_replaces_the_first(tmp_path):
     io.write_generated_domains({"first.example.com"})
     io.write_generated_domains({"second.example.com"})
     assert path.read_text() == "second.example.com\n"
+
+
+# --- write_resolver_result ---
+
+A = dns.rdatatype.RdataType.A
+AAAA = dns.rdatatype.RdataType.AAAA
+CNAME = dns.rdatatype.RdataType.CNAME
+
+
+def make_result_io(resolved_path):
+    # always given an explicit path, so these tests can never write into the real Proteus/outputs folder
+    return ProteusIO(ProteusConfig(known_path="unused", resolved_path=resolved_path))
+
+
+def domain(name, source=NameSource.GENERATED, records=None):
+    if records is None:
+        records = [DNSRecord(owner=name, rtype=A, value="192.0.2.1")]
+    return ResolvedDomain(name=name, source=source, records=records)
+
+
+def full_result():
+    # one of everything, including a wildcard: its ips set is what makes a plain json.dumps crash
+    return ResolverResult(
+        resolved=[
+            domain("shop.example.com", records=[
+                DNSRecord(owner="shop.example.com", rtype=CNAME, value="shops.myshopify.com"),
+                DNSRecord(owner="shops.myshopify.com", rtype=A, value="203.0.113.7"),
+            ]),
+            domain("api.example.com", source=NameSource.INPUT, records=[
+                DNSRecord(owner="api.example.com", rtype=AAAA, value="2001:db8::1"),
+            ]),
+        ],
+        exist_without_ip=[domain("eu.example.com", source=NameSource.INFERRED, records=[])],
+        failed=[FailedQuery(name="slow.example.com", source=NameSource.INPUT, rtype=AAAA, fails=3)],
+        wildcards={"dev.example.com": WildcardParent(name="dev.example.com", ips={"192.0.2.9", "192.0.2.1"}, rejected=412)},
+    )
+
+
+def write_and_read(tmp_path, result):
+    path = tmp_path / "resolved.json"
+    make_result_io(path).write_resolver_result(result)
+    return json.loads(path.read_text())
+
+
+def without_time(data):
+    return {key: value for key, value in data.items() if key != "generated_at"}
+
+
+def test_resolver_result_full_shape(tmp_path):
+    data = write_and_read(tmp_path, full_result())
+    assert without_time(data) == {
+        "resolved": [
+            {"name": "api.example.com", "source": "input",
+             "records": [{"owner": "api.example.com", "rtype": "AAAA", "value": "2001:db8::1"}]},
+            {"name": "shop.example.com", "source": "generated",
+             "records": [{"owner": "shop.example.com", "rtype": "CNAME", "value": "shops.myshopify.com"},
+                         {"owner": "shops.myshopify.com", "rtype": "A", "value": "203.0.113.7"}]},
+        ],
+        "exist_without_ip": [{"name": "eu.example.com", "source": "inferred", "records": []}],
+        "failed": [{"name": "slow.example.com", "source": "input", "rtype": "AAAA", "fails": 3}],
+        "wildcards": [{"name": "dev.example.com", "ips": ["192.0.2.1", "192.0.2.9"], "rejected": 412}],
+    }
+
+
+def test_resolver_result_keys_in_agreed_order(tmp_path):
+    data = write_and_read(tmp_path, full_result())
+    assert list(data) == ["generated_at", "resolved", "exist_without_ip", "failed", "wildcards"]
+
+
+def test_resolver_result_rtype_is_text_not_a_number(tmp_path):
+    # RdataType is an integer enum: without conversion json writes A as 1
+    data = write_and_read(tmp_path, full_result())
+    rtypes = [r["rtype"] for d in data["resolved"] for r in d["records"]] + [f["rtype"] for f in data["failed"]]
+    assert rtypes == ["AAAA", "CNAME", "A", "AAAA"]
+
+
+def test_resolver_result_keeps_the_cname_chain_order(tmp_path):
+    # sorting is only for lists of names; inside a name the records keep their order, so the chain reads top to bottom
+    data = write_and_read(tmp_path, full_result())
+    shop = next(d for d in data["resolved"] if d["name"] == "shop.example.com")
+    assert [r["rtype"] for r in shop["records"]] == ["CNAME", "A"]
+
+
+def test_resolver_result_lists_are_sorted(tmp_path):
+    result = ResolverResult(
+        resolved=[domain("c.example.com"), domain("a.example.com"), domain("b.example.com")],
+        exist_without_ip=[domain("z.example.com", records=[]), domain("y.example.com", records=[])],
+        failed=[FailedQuery(name="b.example.com", source=NameSource.GENERATED, rtype=AAAA, fails=3),
+                FailedQuery(name="b.example.com", source=NameSource.GENERATED, rtype=A, fails=3),
+                FailedQuery(name="a.example.com", source=NameSource.GENERATED, rtype=AAAA, fails=3)],
+        wildcards={"y.example.com": WildcardParent(name="y.example.com", ips={"192.0.2.2", "192.0.2.1"}, rejected=1),
+                   "x.example.com": WildcardParent(name="x.example.com", ips={"192.0.2.1"}, rejected=1)},
+    )
+    data = write_and_read(tmp_path, result)
+    assert [d["name"] for d in data["resolved"]] == ["a.example.com", "b.example.com", "c.example.com"]
+    assert [d["name"] for d in data["exist_without_ip"]] == ["y.example.com", "z.example.com"]
+    assert [(f["name"], f["rtype"]) for f in data["failed"]] == [("a.example.com", "AAAA"), ("b.example.com", "A"), ("b.example.com", "AAAA")]
+    assert [w["name"] for w in data["wildcards"]] == ["x.example.com", "y.example.com"]
+    assert data["wildcards"][1]["ips"] == ["192.0.2.1", "192.0.2.2"]
+
+
+def test_resolver_result_same_result_in_another_order_gives_the_same_file(tmp_path):
+    first = full_result()
+    second = full_result()
+    second.resolved.reverse()
+    second.wildcards = dict(reversed(list(second.wildcards.items())))
+    assert without_time(write_and_read(tmp_path, first)) == without_time(write_and_read(tmp_path, second))
+
+
+def test_resolver_result_does_not_change_the_result(tmp_path):
+    # other tools get the Python objects back from run(): writing must not sort or convert them in place
+    result = full_result()
+    write_and_read(tmp_path, result)
+    assert result == full_result()
+
+
+def test_resolver_result_generated_at_is_utc_now(tmp_path):
+    before = datetime.now(timezone.utc).replace(microsecond=0)
+    data = write_and_read(tmp_path, full_result())
+    after = datetime.now(timezone.utc)
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", data["generated_at"])
+    written = datetime.strptime(data["generated_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    assert before <= written <= after + timedelta(seconds=1)
+
+
+def test_resolver_result_empty_result(tmp_path):
+    data = write_and_read(tmp_path, ResolverResult(resolved=[], exist_without_ip=[], wildcards={}, failed=[]))
+    assert without_time(data) == {"resolved": [], "exist_without_ip": [], "failed": [], "wildcards": []}
+
+
+def test_resolver_result_creates_missing_folders(tmp_path):
+    path = tmp_path / "deeper" / "still" / "resolved.json"
+    make_result_io(path).write_resolver_result(full_result())
+    assert json.loads(path.read_text())["resolved"]
+
+
+def test_resolver_result_accepts_a_string_path(tmp_path):
+    path = tmp_path / "resolved.json"
+    make_result_io(str(path)).write_resolver_result(full_result())
+    assert path.exists()
+
+
+def test_resolver_result_second_run_replaces_the_first(tmp_path):
+    path = tmp_path / "resolved.json"
+    io = make_result_io(path)
+    io.write_resolver_result(full_result())
+    io.write_resolver_result(ResolverResult(resolved=[], exist_without_ip=[], wildcards={}, failed=[]))
+    assert json.loads(path.read_text())["resolved"] == []
+
+
+def test_resolver_result_ends_with_a_newline(tmp_path):
+    path = tmp_path / "resolved.json"
+    make_result_io(path).write_resolver_result(full_result())
+    assert path.read_text().endswith("}\n")
+
+
+def test_resolver_result_path_none_writes_nothing(tmp_path, monkeypatch):
+    # run from an empty folder, so a file written to any relative path would show up
+    monkeypatch.chdir(tmp_path)
+    make_result_io(None).write_resolver_result(full_result())
+    assert list(tmp_path.iterdir()) == []

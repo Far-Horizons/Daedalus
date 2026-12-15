@@ -2,10 +2,13 @@ import json
 import pathlib
 import subprocess
 import sys
+from types import SimpleNamespace
+import dns.rdatatype
 import pytest
 import Proteus
 import ProteusConfig as config_module
 from ProteusConfig import ProteusConfig
+from ProteusResolver import ProteusResolver, ResolverResult, LookupResult, DNSRecord, NameSource
 
 # Importing Proteus above is a test of its own: if Proteus.py called main() at the bottom
 # without the `if __name__ == "__main__":` guard, the import would already run the tool.
@@ -40,6 +43,29 @@ def no_default_json(tmp_path, monkeypatch):
     monkeypatch.setattr(config_module, "PROTEUS_CONFIG", tmp_path / "no_default_config.json")
 
 
+@pytest.fixture(autouse=True)
+def fake_dns(monkeypatch):
+    # runs before every test in this file: run() resolves by default, so ProteusResolver._lookup
+    # (the only place that asks dnspython) is replaced. Every name is NXDOMAIN unless a test adds it:
+    #   fake_dns.hits[name] = ip          the name has an A record with that IP
+    #   fake_dns.wildcards[parent] = ip   *.parent answers with that IP for names that are not in hits
+    # fake_dns.asked records every (name, record types) that was looked up, wildcard probes included.
+    fake = SimpleNamespace(hits={}, wildcards={}, asked=[])
+
+    async def fake_lookup(self, name, rtypes):
+        fake.asked.append((name, [dns.rdatatype.to_text(rtype) for rtype in rtypes]))
+        ip = fake.hits.get(name)
+        if ip is None:
+            ip = fake.wildcards.get(name.partition(".")[2])
+        if ip is None:
+            return LookupResult(nxdomain=True, records=[], answered_types=[], failed_types=[])
+        record = DNSRecord(owner=name, rtype=dns.rdatatype.RdataType.A, value=ip)
+        return LookupResult(nxdomain=False, records=[record], answered_types=list(rtypes), failed_types=[])
+
+    monkeypatch.setattr(ProteusResolver, "_lookup", fake_lookup)
+    return fake
+
+
 def write_lines(path, lines):
     path.write_text("".join(line + "\n" for line in lines))
     return path
@@ -48,6 +74,7 @@ def write_lines(path, lines):
 def make_config(tmp_path, known_lines, common_lines=(), **settings):
     # every path is inside tmp_path, so a test can never write into the real Proteus/outputs folder
     settings.setdefault("gen_domains_path", tmp_path / "out.txt")
+    settings.setdefault("resolved_path", tmp_path / "resolved.json")
     return ProteusConfig(
         known_path=write_lines(tmp_path / "known.txt", known_lines),
         common_path=write_lines(tmp_path / "common.txt", common_lines),
@@ -137,9 +164,9 @@ def test_run_creates_the_output_folder(tmp_path):
     assert set(read_output(out)) == API_EXAMPLE_PREPENDED
 
 
-def test_run_without_output_path_writes_no_file(tmp_path, monkeypatch):
+def test_run_without_output_paths_writes_no_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    config = make_config(tmp_path, ["api.example.com"], ["dev"], gen_domains_path=None)
+    config = make_config(tmp_path, ["api.example.com"], ["dev"], gen_domains_path=None, resolved_path=None)
     Proteus.run(config)
     assert sorted(path.name for path in tmp_path.iterdir()) == ["common.txt", "known.txt"]
 
@@ -191,6 +218,113 @@ def test_run_passes_the_word_limit_to_the_permutator(tmp_path):
     assert set(read_output(tmp_path / "out.txt")) == {"dev.example.com", "dev.api.example.com"}
 
 
+# --- run: resolving ---
+
+def read_resolved(tmp_path):
+    return json.loads((tmp_path / "resolved.json").read_text())
+
+
+def resolved_names(data):
+    return {d["name"]: d["source"] for d in data["resolved"]}
+
+
+def test_run_with_resolve_off_returns_none_and_sends_nothing(tmp_path, fake_dns):
+    config = make_config(tmp_path, ["api.example.com"], ["dev"], resolve=False, **ONLY_PREPEND)
+    assert Proteus.run(config) is None
+    assert fake_dns.asked == []
+    assert not (tmp_path / "resolved.json").exists()
+    # generating is not affected
+    assert set(read_output(tmp_path / "out.txt")) == API_EXAMPLE_PREPENDED
+
+
+def test_run_with_resolve_on_returns_the_result_and_writes_it(tmp_path, fake_dns):
+    fake_dns.hits["dev.api.example.com"] = "192.0.2.7"
+    config = make_config(tmp_path, ["api.example.com"], ["dev"], **ONLY_PREPEND)
+    result = Proteus.run(config)
+    assert isinstance(result, ResolverResult)
+    assert [d.name for d in result.resolved] == ["dev.api.example.com"]
+    data = read_resolved(tmp_path)
+    assert resolved_names(data) == {"dev.api.example.com": "generated"}
+    assert data["resolved"][0]["records"] == [{"owner": "dev.api.example.com", "rtype": "A", "value": "192.0.2.7"}]
+
+
+def test_run_resolves_generated_input_and_inferred_names_with_their_source(tmp_path, fake_dns):
+    # api.main.example.com is in the file; main.example.com and example.com are parents the harvester adds
+    for name in ["api.main.example.com", "main.example.com", "example.com", "dev.main.example.com"]:
+        fake_dns.hits[name] = "192.0.2.1"
+    config = make_config(tmp_path, ["api.main.example.com"], ["dev"], **ONLY_PREPEND)
+    Proteus.run(config)
+    assert resolved_names(read_resolved(tmp_path)) == {
+        "api.main.example.com": "input",
+        "main.example.com": "inferred",
+        "example.com": "inferred",
+        "dev.main.example.com": "generated",
+    }
+
+
+def test_run_looks_up_every_generated_and_harvested_name(tmp_path, fake_dns):
+    config = make_config(tmp_path, ["api.example.com"], ["dev"], wildcard_detection=False, **ONLY_PREPEND)
+    Proteus.run(config)
+    asked = {name for name, _ in fake_dns.asked}
+    assert asked == API_EXAMPLE_PREPENDED | {"api.example.com", "example.com"}
+
+
+def test_run_never_resolves_input_lines_the_harvester_skipped(tmp_path, fake_dns):
+    # co.uk passes the domain pattern, but has no registrable domain: it ends up in seen_domains only
+    config = make_config(tmp_path, ["co.uk", "api.example.com"], ["dev"], **ONLY_PREPEND)
+    Proteus.run(config)
+    assert not any(name == "co.uk" or name.endswith(".co.uk") for name, _ in fake_dns.asked)
+
+
+def test_run_keeps_a_known_name_with_the_wildcard_ip_and_rejects_a_generated_one(tmp_path, fake_dns):
+    # *.example.com answers 192.0.2.1; api.example.com really has that IP too
+    fake_dns.wildcards["example.com"] = "192.0.2.1"
+    fake_dns.hits["api.example.com"] = "192.0.2.1"
+    config = make_config(tmp_path, ["api.example.com"], ["dev"], **ONLY_PREPEND)
+    Proteus.run(config)
+    data = read_resolved(tmp_path)
+    assert resolved_names(data) == {"api.example.com": "input"}
+    # dev.example.com and example.example.com are generated and only got the wildcard's answer
+    assert data["wildcards"] == [{"name": "example.com", "ips": ["192.0.2.1"], "rejected": 2}]
+
+
+def test_run_writes_the_generated_domains_before_resolving(tmp_path, fake_dns, monkeypatch):
+    out = tmp_path / "out.txt"
+    file_there = []
+
+    async def checking_lookup(self, name, rtypes):
+        file_there.append(out.exists() and set(read_output(out)) == API_EXAMPLE_PREPENDED)
+        return LookupResult(nxdomain=True, records=[], answered_types=[], failed_types=[])
+
+    monkeypatch.setattr(ProteusResolver, "_lookup", checking_lookup)
+    Proteus.run(make_config(tmp_path, ["api.example.com"], ["dev"], **ONLY_PREPEND))
+    assert file_there and all(file_there)
+
+
+def test_run_with_resolved_path_none_resolves_but_writes_no_json(tmp_path, fake_dns):
+    fake_dns.hits["dev.example.com"] = "192.0.2.1"
+    config = make_config(tmp_path, ["api.example.com"], ["dev"], resolved_path=None, **ONLY_PREPEND)
+    result = Proteus.run(config)
+    assert [d.name for d in result.resolved] == ["dev.example.com"]
+    assert not list(tmp_path.glob("*.json"))
+
+
+def test_run_passes_the_resolver_settings_to_the_resolver(tmp_path, fake_dns):
+    config = make_config(tmp_path, ["api.example.com"], ["dev"], resolver_rtypes=["AAAA"], wildcard_detection=False, **ONLY_PREPEND)
+    Proteus.run(config)
+    assert fake_dns.asked
+    assert all(rtypes == ["AAAA"] for _, rtypes in fake_dns.asked)
+
+
+def test_run_probes_parents_when_wildcard_detection_is_on(tmp_path, fake_dns):
+    config = make_config(tmp_path, ["api.example.com"], ["dev"], **ONLY_PREPEND)
+    Proteus.run(config)
+    names = API_EXAMPLE_PREPENDED | {"api.example.com", "example.com"}
+    probes = [name for name, _ in fake_dns.asked if name not in names]
+    assert probes
+    assert {probe.partition(".")[2] for probe in probes} == {"example.com", "api.example.com"}
+
+
 # --- main: from command line arguments to an output file ---
 
 def write_config_json(tmp_path, data):
@@ -204,7 +338,8 @@ def set_command_line(monkeypatch, tmp_path, *extra):
     # The first item is the script name, which argparse skips.
     known = write_lines(tmp_path / "known.txt", ["api.example.com"])
     common = write_lines(tmp_path / "common.txt", ["dev"])
-    argv = ["Proteus.py", str(known), "--common-path", str(common), "--gen-domains-path", str(tmp_path / "out.txt")]
+    argv = ["Proteus.py", str(known), "--common-path", str(common), "--gen-domains-path", str(tmp_path / "out.txt"),
+            "--resolved-path", str(tmp_path / "resolved.json")]
     monkeypatch.setattr(sys, "argv", argv + [str(item) for item in extra])
 
 
@@ -233,6 +368,21 @@ def test_main_without_config_flag_uses_the_defaults(tmp_path, monkeypatch):
     assert "api1.example.com" in output
 
 
+def test_main_resolves_and_writes_the_json(tmp_path, monkeypatch, fake_dns):
+    fake_dns.hits["dev.example.com"] = "192.0.2.1"
+    config_json = write_config_json(tmp_path, ONLY_PREPEND)
+    set_command_line(monkeypatch, tmp_path, "--config", config_json)
+    Proteus.main()
+    assert resolved_names(read_resolved(tmp_path)) == {"dev.example.com": "generated"}
+
+
+def test_main_no_resolve_flag_skips_resolving(tmp_path, monkeypatch, fake_dns):
+    set_command_line(monkeypatch, tmp_path, "--no-resolve")
+    Proteus.main()
+    assert fake_dns.asked == []
+    assert not (tmp_path / "resolved.json").exists()
+
+
 def test_main_without_arguments_exits_with_a_usage_error(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["Proteus.py"])
     with pytest.raises(SystemExit) as exit_info:
@@ -253,12 +403,14 @@ def run_script(tmp_path, *arguments):
 def test_script_runs_the_pipeline(tmp_path):
     known = write_lines(tmp_path / "known.txt", ["api.example.com"])
     common = write_lines(tmp_path / "common.txt", ["dev"])
-    # an explicit --config, because the fixture above can't reach into a separate process
+    # an explicit --config, because the fixture above can't reach into a separate process.
+    # --no-resolve for the same reason: the fake DNS doesn't exist in that process, so resolving would send real queries
     config_json = write_config_json(tmp_path, ONLY_PREPEND)
     out = tmp_path / "out.txt"
-    result = run_script(tmp_path, known, "--config", config_json, "--common-path", common, "--gen-domains-path", out)
+    result = run_script(tmp_path, known, "--config", config_json, "--common-path", common, "--gen-domains-path", out, "--no-resolve")
     assert result.returncode == 0, result.stderr
     assert set(read_output(out)) == API_EXAMPLE_PREPENDED
+    assert not (tmp_path / "resolved.json").exists()
 
 
 def test_script_without_arguments_prints_usage_and_fails(tmp_path):

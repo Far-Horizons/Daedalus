@@ -2,15 +2,29 @@ from ProteusConfig import ProteusConfig
 from ProteusHarvester import ProteusHarvester
 from ProteusIO import ProteusIO
 from ProteusPermutator import ProteusPermutator
+from ProteusResolver import ProteusResolver, ResolverResult
 import ProteusCLI
 
-def run(config: ProteusConfig):
+def run(config: ProteusConfig) -> ResolverResult | None:
     io = ProteusIO(config=config)
     harvester = ProteusHarvester(config=config)
     harvester.harvest(io.load_known())
     permutator = ProteusPermutator(config=config, harvested_domains=harvester.harvested_domains, common_words=io.load_common(), harvested_words=harvester.harvested_words)
     permutator.generate()
+    # written before resolving, so a crash or Ctrl-C during a long resolve doesn't lose the list
     io.write_generated_domains(permutator.generated_domains)
+
+    if not config.resolve:
+        return None
+    # seen_domains also holds names without a registrable domain (like "co.uk"), which the harvester skipped;
+    # only the ones that made it into harvested_domains are in scope
+    input_names = harvester.harvested_domains & harvester.seen_domains
+    # parents the harvester added, like main.example.com for api.main.example.com
+    inferred_names = harvester.harvested_domains - harvester.seen_domains
+    resolver = ProteusResolver(config=config)
+    result = resolver.resolve_all(permutator.generated_domains, input_names=input_names, inferred_names=inferred_names)
+    io.write_resolver_result(result)
+    return result
 
 def main() -> None:
     run(ProteusCLI.build_config(ProteusCLI.parse_args()))

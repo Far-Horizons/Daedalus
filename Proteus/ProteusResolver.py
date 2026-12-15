@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from enum import Enum
 from ProteusConfig import ProteusConfig
 from collections.abc import Iterable
 import ProteusHelpers
@@ -6,6 +7,11 @@ import random
 import string
 import asyncio
 import dns.asyncresolver, dns.rdatatype, dns.resolver, dns.exception, dns.message
+
+class NameSource(Enum):
+    INPUT = "input"            # in the known domains file
+    INFERRED = "inferred"      # a parent of a known domain, added by the harvester
+    GENERATED = "generated"    # made by the permutator; the only source a wildcard can reject
 
 @dataclass(frozen=True)
 class DNSRecord:
@@ -16,12 +22,14 @@ class DNSRecord:
 @dataclass
 class FailedQuery:
     name: str
+    source: NameSource
     rtype: dns.rdatatype.RdataType
     fails: int
 
 @dataclass
 class ResolvedDomain:
     name: str
+    source: NameSource
     records: list[DNSRecord]
 
 @dataclass
@@ -50,6 +58,7 @@ class PendingName:
     remaining_types: dict[dns.rdatatype.RdataType, int] # dict key is record type, value is how many times it has failed
     records: list[DNSRecord]
     given_up: dict[dns.rdatatype.RdataType, int]
+    source: NameSource
     answered: bool = False
     last_round: bool = False # if the first type repeatedly fails (NoNameservers, Timeout) the other types all get 1 try if they have not been tried yet
 
@@ -61,15 +70,22 @@ class ProteusResolver:
         self.resolver.lifetime = self.config.resolver_lifetime
         self.rtypes = [dns.rdatatype.from_text(rtype_string) for rtype_string in self.config.resolver_rtypes]
 
-    def resolve_all(self, names: Iterable[str]) -> ResolverResult:
-        return asyncio.run(self._resolve_all_async(names))
+    def resolve_all(self, generated: Iterable[str], input_names: Iterable[str] = (), inferred_names: Iterable[str] = ()) -> ResolverResult:
+        return asyncio.run(self._resolve_all_async(generated, input_names, inferred_names))
 
-    async def _resolve_all_async(self, names: Iterable[str]) -> ResolverResult:
+    async def _resolve_all_async(self, generated: Iterable[str], input_names: Iterable[str] = (), inferred_names: Iterable[str] = ()) -> ResolverResult:
         results = ResolverResult(resolved=[], exist_without_ip=[], wildcards={}, failed=[])
-        names = list(names) # make sure generators don't break
+        # every name is resolved once; if it was passed in more than one group, input wins over inferred, and inferred over generated
+        sources: dict[str, NameSource] = {}
+        for name in generated:
+            sources[name] = NameSource.GENERATED
+        for name in inferred_names:
+            sources[name] = NameSource.INFERRED
+        for name in input_names:
+            sources[name] = NameSource.INPUT
         if self.config.wildcard_detection:
             parents: set[str] = set()
-            for name in names:
+            for name in sources:
                 parsed_name = ProteusHelpers.parse_domain(name)
                 if parsed_name is None or not parsed_name.labels:
                     continue
@@ -80,8 +96,8 @@ class ProteusResolver:
             await self._run_workers(probe_queue, self._probe_worker, results)
         
         name_queue = asyncio.Queue()
-        for name in names:
-            name_queue.put_nowait(PendingName(name=name, remaining_types=dict.fromkeys(self.rtypes, 0), records=[], given_up={}))
+        for name, source in sources.items():
+            name_queue.put_nowait(PendingName(name=name, remaining_types=dict.fromkeys(self.rtypes, 0), records=[], given_up={}, source=source))
         await self._run_workers(name_queue, self._worker, results)
         return results
 
@@ -175,17 +191,19 @@ class ProteusResolver:
         for record in item.records:
             if record.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA):
                 ips.add(record.value)
-        parent = item.name.partition(".")[2]
-        wildcard = results.wildcards.get(parent)
-        if wildcard is not None and ips and ips.issubset(wildcard.ips):
-            wildcard.rejected += 1
-            return
+        # a wildcard never answers for a name that exists, so only generated names can be wildcard answers
+        if item.source == NameSource.GENERATED:
+            parent = item.name.partition(".")[2]
+            wildcard = results.wildcards.get(parent)
+            if wildcard is not None and ips and ips.issubset(wildcard.ips):
+                wildcard.rejected += 1
+                return
         if any(r.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA) for r in item.records):
-            results.resolved.append(ResolvedDomain(name=item.name, records=item.records))
+            results.resolved.append(ResolvedDomain(name=item.name, source=item.source, records=item.records))
         elif item.answered:
-            results.exist_without_ip.append(ResolvedDomain(name=item.name, records=item.records))
+            results.exist_without_ip.append(ResolvedDomain(name=item.name, source=item.source, records=item.records))
         for fail, count in item.given_up.items():
-            results.failed.append(FailedQuery(name=item.name, rtype=fail, fails=count))
+            results.failed.append(FailedQuery(name=item.name, source=item.source, rtype=fail, fails=count))
 
     def _create_wildcard_probe_names(self, parent: str) -> list[str]:
         probe_names: list[str] = []
