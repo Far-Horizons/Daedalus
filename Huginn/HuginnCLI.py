@@ -19,6 +19,8 @@ def add_resolver_arguments(parser: argparse.ArgumentParser) -> None:
     resolver.add_argument("--wildcard-detection", action=argparse.BooleanOptionalAction, help="probe each parent with random names and drop candidates that only get the wildcard's answer")
     resolver.add_argument("--wildcard-probes", type=int, metavar="N", help="amount of random names probed per parent")
     resolver.add_argument("--wildcard-probe-length", type=int, metavar="N", help="length of the random label of each probe name")
+    resolver.add_argument("--resolvers-path", metavar="PATH", help="file with public DNS resolvers to spread the queries over, one IP address per line (default: this machine's DNS servers)")
+    resolver.add_argument("--per-resolver-rate", type=int, metavar="N", help="the most lookups per second any one resolver on that list gets (default 10)")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

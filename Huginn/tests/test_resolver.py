@@ -156,6 +156,7 @@ class FakeEngine:
         self.max_in_flight = 0
         self.attempt_hints = []
         self.asked_at = []
+        self.pool = None        # like the real engine without a resolver list
 
     async def query(self, name, rtype, attempt=0):
         rtype = dns.rdatatype.to_text(rtype) if isinstance(rtype, dns.rdatatype.RdataType) else rtype
@@ -1982,6 +1983,8 @@ def test_no_stop_requested_means_no_reason():
 
 
 class CancellingEngine:
+    pool = None
+
     async def query(self, name, rtype, attempt=0):
         raise asyncio.CancelledError()
 

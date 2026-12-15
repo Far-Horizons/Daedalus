@@ -3,8 +3,10 @@
 from Huginn.HuginnResults import ResolverResult, ResolvedDomain, DanglingDomain
 from datetime import datetime, timezone
 import dns.rdatatype
+import ipaddress
 import json
 import pathlib
+import time
 
 
 def load_names(path: str | pathlib.Path) -> set[str]:
@@ -16,6 +18,34 @@ def load_names(path: str | pathlib.Path) -> set[str]:
             if name:
                 names.add(name)
     return names
+
+
+def load_resolver_list(path: str | pathlib.Path) -> tuple[list[str], int]:
+    # one IP address per line (IPv4 or IPv6), the format of the common public lists; blank lines and # comments are
+    # allowed. Returns the addresses (in file order, each once) and how many lines were skipped because they weren't one
+    servers: list[str] = []
+    seen: set[str] = set()      # a set to look up in, so a list of tens of thousands stays fast
+    skipped = 0
+    with open(path, "r") as f:
+        for line in f:
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            try:
+                address = str(ipaddress.ip_address(line))
+            except ValueError:
+                skipped += 1
+                continue
+            if address not in seen:
+                seen.add(address)
+                servers.append(address)
+    return servers, skipped
+
+
+def file_age_days(path: str | pathlib.Path, now: float | None = None) -> float:
+    # how long ago the file was last changed, in days
+    now = time.time() if now is None else now
+    return (now - pathlib.Path(path).stat().st_mtime) / 86400
 
 
 def _domain_to_json(domain: ResolvedDomain | DanglingDomain) -> dict:

@@ -10,8 +10,11 @@
 #   - "dangle-...": a CNAME to gone.test, which doesn't exist (NXDOMAIN with the chain: a dangling CNAME);
 #   - "big-...": over UDP an empty answer with TC (truncated) set, over TCP the A record, like an answer too big for UDP;
 #   - "forge-...": first a forged answer (the right ID, another question), then the real NXDOMAIN 50 ms later;
+#   - "one.one.one.one": 1.1.1.1 and 1.0.0.1, so the resolver pool's canary checks pass;
 #   - everything else: NXDOMAIN.
-# It can also drop a share of the UDP queries (loss) and wait before answering (delay), to imitate a real network.
+# It can also drop a share of the UDP queries (loss) and wait before answering (delay), to imitate a real network,
+# and behave like a bad public resolver: "hijack" answers 198.51.100.7 for names that don't exist (NXDOMAIN hijacking),
+# "wrong_known" gives one.one.one.one a wrong address.
 # It listens on UDP and TCP, on the same port number.
 from dataclasses import dataclass
 from Huginn.HuginnConfig import HuginnConfig
@@ -40,6 +43,9 @@ FLAG_TC = 0x0200
 RCODE_SERVFAIL = 2
 RCODE_NXDOMAIN = 3
 FORGE_GAP = 0.05            # how long after the forged answer the real one follows
+KNOWN_NAME_IPS = [bytes([1, 1, 1, 1]), bytes([1, 0, 0, 1])]     # one.one.one.one
+HIJACK_IP = bytes([198, 51, 100, 7])
+WRONG_KNOWN_IP = bytes([203, 0, 113, 9])
 
 
 # --- the stub server ---
@@ -66,7 +72,7 @@ def _split_query(query: bytes) -> tuple[int, int, bytes, bytes, int] | None:
     return query_id, flags, labels[0], query[12:question_end], query_type
 
 
-def build_response(query: bytes, over_tcp: bool = False) -> bytes | None:
+def build_response(query: bytes, over_tcp: bool = False, behaviour: str = "honest") -> bytes | None:
     # the answer to one query, built by hand: header + the question copied back (+ records). None for junk
     split = _split_query(query)
     if split is None:
@@ -77,9 +83,15 @@ def build_response(query: bytes, over_tcp: bool = False) -> bytes | None:
     def header(rcode=0, answers=0, extra_flags=0):
         return struct.pack("!HHHHHH", query_id, response_flags | extra_flags | rcode, 1, answers, 0, 0)
 
-    def a_record():
+    def a_record(ip=HIT_IP):
         # 0xC00C: a pointer to the name at byte 12 (in the question), so the name isn't written twice
-        return b"\xc0\x0c" + struct.pack("!HHIH", TYPE_A, 1, 60, len(HIT_IP)) + HIT_IP
+        return b"\xc0\x0c" + struct.pack("!HHIH", TYPE_A, 1, 60, len(ip)) + ip
+
+    if question[:-4] == _name_bytes("one.one.one.one"):
+        if query_type != TYPE_A:
+            return header() + question
+        ips = [WRONG_KNOWN_IP] if behaviour == "wrong_known" else KNOWN_NAME_IPS
+        return header(answers=len(ips)) + question + b"".join(a_record(ip) for ip in ips)
 
     if first_label.startswith(HIT_PREFIX.encode()):
         if query_type == TYPE_A:
@@ -95,6 +107,9 @@ def build_response(query: bytes, over_tcp: bool = False) -> bytes | None:
         if not over_tcp:
             return header(extra_flags=FLAG_TC) + question       # "doesn't fit, ask again over TCP"
         return header(answers=1) + question + a_record()
+    if behaviour == "hijack":
+        # what an NXDOMAIN-hijacking resolver does: an address (often an ad or search page) instead of "doesn't exist"
+        return header(answers=1) + question + a_record(HIJACK_IP) if query_type == TYPE_A else header() + question
     return header(rcode=RCODE_NXDOMAIN) + question
 
 
@@ -111,7 +126,8 @@ def build_forgery(query: bytes) -> bytes | None:
 
 
 class _StubProtocol(asyncio.DatagramProtocol):
-    def __init__(self, loss: float, delay: float, seed: int):
+    def __init__(self, loss: float, delay: float, seed: int, behaviour: str = "honest"):
+        self.behaviour = behaviour
         self.loss = loss
         self.delay = delay
         self.random = random.Random(seed)
@@ -123,7 +139,7 @@ class _StubProtocol(asyncio.DatagramProtocol):
 
     def datagram_received(self, data, addr):
         self.counts["received"] += 1
-        response = build_response(data)
+        response = build_response(data, behaviour=self.behaviour)
         if response is None or self.random.random() < self.loss:
             self.counts["dropped"] += 1
             return
@@ -144,7 +160,7 @@ class _StubProtocol(asyncio.DatagramProtocol):
             length = struct.unpack("!H", await reader.readexactly(2))[0]
             query = await reader.readexactly(length)
             self.counts["tcp"] += 1
-            response = build_response(query, over_tcp=True)
+            response = build_response(query, over_tcp=True, behaviour=self.behaviour)
             if response is not None:
                 writer.write(struct.pack("!H", len(response)) + response)
                 await writer.drain()
@@ -154,13 +170,13 @@ class _StubProtocol(asyncio.DatagramProtocol):
             writer.close()
 
 
-def _serve(ready, stop, counts_out, loss: float, delay: float, seed: int, host: str, wanted_port: int) -> None:
+def _serve(ready, stop, counts_out, loss: float, delay: float, seed: int, host: str, wanted_port: int, behaviour: str) -> None:
     # runs in its own process, so the stub never competes with the code being measured for the same CPU core
     async def main():
         loop = asyncio.get_running_loop()
         # a free port for UDP (or the one asked for), then TCP on the same port number (UDP and TCP ports are separate)
         for _ in range(20):
-            transport, protocol = await loop.create_datagram_endpoint(lambda: _StubProtocol(loss, delay, seed), local_addr=(host, wanted_port))
+            transport, protocol = await loop.create_datagram_endpoint(lambda: _StubProtocol(loss, delay, seed, behaviour), local_addr=(host, wanted_port))
             port = transport.get_extra_info("sockname")[1]
             try:
                 tcp_server = await asyncio.start_server(protocol.handle_tcp, host, port)
@@ -183,16 +199,18 @@ class StubServer:
     """A DNS server on 127.0.0.1 in its own process. Use it with `with StubServer() as stub:`; stub.port is where it listens,
     and after the with-block stub.counts says how many UDP queries it received, answered and dropped, and how many came over TCP."""
 
-    def __init__(self, loss: float = 0.0, delay: float = 0.0, seed: int = 0, host: str = "127.0.0.1", port: int = 0):
-        # host: any 127.x.x.x address (all of them are this machine); port 0 means a free one, chosen by the system
-        self.loss, self.delay, self.seed = loss, delay, seed
+    def __init__(self, loss: float = 0.0, delay: float = 0.0, seed: int = 0, host: str = "127.0.0.1", port: int = 0,
+                 behaviour: str = "honest"):
+        # host: any 127.x.x.x address (all of them are this machine); port 0 means a free one, chosen by the system.
+        # behaviour: "honest", or a bad public resolver: "hijack" or "wrong_known" (see the top of this file)
+        self.loss, self.delay, self.seed, self.behaviour = loss, delay, seed, behaviour
         self.host, self.port = host, port
         self.counts = None
 
     def __enter__(self) -> "StubServer":
         context = multiprocessing.get_context("spawn")     # a fresh Python process, no state copied from this one
         self._ready, self._counts, self._stop = context.Queue(), context.Queue(), context.Event()
-        self._process = context.Process(target=_serve, args=(self._ready, self._stop, self._counts, self.loss, self.delay, self.seed, self.host, self.port), daemon=True)
+        self._process = context.Process(target=_serve, args=(self._ready, self._stop, self._counts, self.loss, self.delay, self.seed, self.host, self.port, self.behaviour), daemon=True)
         self._process.start()
         self.port = self._ready.get(timeout=30)
         return self
@@ -201,6 +219,10 @@ class StubServer:
         self._stop.set()
         self.counts = self._counts.get(timeout=30)
         self._process.join(timeout=30)
+        # close the queues here, instead of leaving them to the garbage collector (which made multiprocessing warn now and then)
+        for queue in (self._ready, self._counts):
+            queue.close()
+            queue.join_thread()
 
 
 # --- pointing resolvers at the stub ---

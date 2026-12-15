@@ -1,7 +1,9 @@
 from dataclasses import dataclass, field
 from Huginn.HuginnConfig import HuginnConfig
 from Huginn.HuginnEngine import HuginnEngine, Outcome
+from Huginn.HuginnIO import load_resolver_list, file_age_days
 from Huginn.HuginnPacer import Pacer
+from Huginn.HuginnResolverPool import ResolverPool
 from Huginn.HuginnResults import NameSource, DNSRecord, FailedQuery, ResolvedDomain, DanglingDomain, WildcardParent, ResolverResult, StopReason
 from collections.abc import Iterable
 from common.console import Console, format_duration
@@ -16,6 +18,8 @@ import dns.rdatatype, dns.message
 
 PROGRESS_INTERVAL = 5.0     # seconds between status lines
 RETRY_COOLDOWN = 2.0        # a name (or probe parent) that failed waits this long before its next attempt, doubled after each failure
+STALE_AFTER_DAYS = 7        # a resolver list older than this gets a warning: public resolvers come and go
+STALE_CANARY_SHARE = 0.30   # ... and so does one where more than this share fails the canary checks
 
 
 class RunStop:
@@ -34,7 +38,8 @@ class RunStop:
 class Progress:
     """How far one phase (probing parents, or resolving names) is, for the status line."""
 
-    def __init__(self, total: int, pacer: Pacer, clock=time.monotonic):
+    def __init__(self, total: int, pacer, clock=time.monotonic):
+        # pacer: anything with a `lookups` count (the run's Pacer; for the canary checks a plain counter)
         self.total = total
         self.done = 0       # parents probed, or names finished (found, gone, or given up)
         self.pacer = pacer
@@ -142,6 +147,11 @@ class ProbeRound:
 
 
 @dataclass
+class _QueryCount:
+    lookups: int = 0        # stands in for the pacer's count on the canary checks' status line (they aren't paced)
+
+
+@dataclass
 class PendingParent:
     name: str
     failed_rounds: int = 0      # rounds in which every probe failed (timeout, SERVFAIL)
@@ -164,8 +174,17 @@ class PendingName:
 class HuginnResolver:
     def __init__(self, config: HuginnConfig):
         self.config = config
-        # the engine sends the queries; without a resolver list it asks this machine's DNS servers, in their order
-        self.engine = HuginnEngine.from_system(timeout=self.config.resolver_timeout)
+        # the engine sends the queries: with a resolver list through a pool of them (built per run, see _prepare_pool),
+        # without one to this machine's DNS servers, in their order
+        self.pool_servers: list[str] | None = None
+        self.skipped_resolver_lines = 0
+        if self.config.resolvers_path is not None:
+            self.pool_servers, self.skipped_resolver_lines = load_resolver_list(self.config.resolvers_path)
+            if not self.pool_servers:
+                raise ValueError(f"resolvers_path ({self.config.resolvers_path!r}) holds no resolver IP addresses")
+            self.engine = HuginnEngine(self.pool_servers, timeout=self.config.resolver_timeout)
+        else:
+            self.engine = HuginnEngine.from_system(timeout=self.config.resolver_timeout)
         self.rtypes = [dns.rdatatype.from_text(rtype_string) for rtype_string in self.config.resolver_rtypes]
         self.clock = time.monotonic     # for the run's timers and the retry cool-downs; tests swap it for a fake clock
         self.retry_cooldown = RETRY_COOLDOWN    # tests set it to 0, so a retry doesn't make them wait
@@ -203,6 +222,9 @@ class HuginnResolver:
             return await self._run_phases(sources, results, pacer, stop, console, elapsed)
         finally:
             restore_signals()
+            if self.engine.pool is not None:
+                await self.engine.pool.stop()
+                self.engine.pool = None
             await self.engine.close()
 
     def _catch_stop_signals(self, stop: RunStop, console: Console):
@@ -232,11 +254,13 @@ class HuginnResolver:
     async def _run_phases(self, sources: dict[str, NameSource], results: ResolverResult, pacer: Pacer, stop: RunStop,
                           console: Console, elapsed) -> ResolverResult:
         phases: list[tuple[str, Progress]] = []     # the phases that ran, in order, for the summary line
+        if self.pool_servers is not None:
+            await self._prepare_pool(console, stop, phases)
         parents: set[str] = set()
         top: dict[str, str] = {}                        # every wildcard parent -> the parent of the entry it belongs to
         wildcard_for: dict[str, WildcardParent] = {}    # the same, pointing at the entry itself
         held: list[PendingName] = []                    # generated names with an IP under an unknown parent, decided after the re-probe
-        if self.config.wildcard_detection:
+        if self.config.wildcard_detection and stop.reason is None:     # a run stopped during the resolver checks goes no further
             parents = self._parents_to_probe(sources)
             await self._run_probe_phase(sorted(parents), parents, "probing parents", "wildcard probing", phases, results, pacer, stop, console)
             # one wildcard seen at several levels becomes one entry; the rest point to it.
@@ -255,7 +279,7 @@ class HuginnResolver:
             def describe_resolving() -> str:
                 return (f"resolving names: {name_progress.count()}, resolved: {len(results.resolved):,}, "
                         f"without IP: {len(results.exist_without_ip):,}, dangling: {len(results.dangling):,}, failed: {self._failed_names(results):,}, "
-                        f"{name_progress.lookups_per_second():.1f} lookups/s, {format_duration(name_progress.elapsed())}")
+                        f"{self._pool_status()}{name_progress.lookups_per_second():.1f} lookups/s, {format_duration(name_progress.elapsed())}")
 
             await self._run_phase(name_queue, self._worker, describe_resolving, name_progress, console, stop, results, pacer, name_progress, console, wildcard_for, held)
             names_checked = name_progress.done
@@ -296,6 +320,67 @@ class HuginnResolver:
                          f"{len(results.dangling):,} dangling, {self._failed_names(results):,} failed; {wildcards}")
         return results
 
+    async def _prepare_pool(self, console: Console, stop: RunStop, phases: list[tuple[str, Progress]]) -> None:
+        # the canary checks on every resolver on the list (a phase of its own, with a status line and a timer), then the
+        # ones that passed take turns for the rest of the run, and benched ones get re-checked in the background
+        path = self.config.resolvers_path
+        if self.skipped_resolver_lines:
+            console.info(f"Skipped {self.skipped_resolver_lines:,} lines in {path} that aren't an IP address")
+        age = file_age_days(path)
+        if age > STALE_AFTER_DAYS:
+            console.error(f"warning: {path} is {age:.0f} days old; public resolver lists go stale quickly, a fresh one finds more")
+
+        def on_exhausted(message: str) -> None:
+            console.error(message + "; stopping and saving what was found so far")
+            stop.request(StopReason.STALLED)
+
+        pool = ResolverPool(self.pool_servers, self.config.per_resolver_rate,
+                            ask=lambda server, name, rtype: self.engine.query(name, rtype, server=server),
+                            report=console.info, warn=lambda message: console.error("warning: " + message), on_exhausted=on_exhausted)
+        canary_queries = _QueryCount()
+        progress = Progress(total=len(self.pool_servers), pacer=canary_queries, clock=self.clock)
+        phases.append(("resolver checks", progress))
+        passed = 0
+
+        def on_checked(ok: bool) -> None:
+            nonlocal passed
+            progress.done += 1
+            canary_queries.lookups += 2
+            passed += ok
+
+        def describe() -> str:
+            return (f"checking resolvers: {progress.count()}, passed: {passed:,}, "
+                    f"{progress.lookups_per_second():.1f} lookups/s, {format_duration(progress.elapsed())}")
+
+        reporter = asyncio.create_task(self._report_progress(describe, console))
+        checking = asyncio.create_task(pool.check_all(on_checked))
+        stopped = asyncio.create_task(stop.event.wait())
+        try:
+            await asyncio.wait({checking, stopped}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (reporter, checking, stopped):
+                task.cancel()
+            await asyncio.gather(reporter, checking, stopped, return_exceptions=True)
+            progress.finish()
+        console.status(describe())
+        console.end_status()
+        if stop.reason is not None:
+            return
+        console.info(f"{pool.passed:,} of {len(self.pool_servers):,} resolvers passed the canary checks")
+        if pool.passed == 0:
+            raise RuntimeError(f"none of the {len(self.pool_servers):,} resolvers in {path} passed the canary checks; nothing was sent to the target")
+        if 1 - pool.passed / len(self.pool_servers) > STALE_CANARY_SHARE:
+            console.error(f"warning: {1 - pool.passed / len(self.pool_servers):.0%} of the resolvers failed the canary checks; {path} may be stale")
+        self.engine.pool = pool
+        pool.start_rechecks()
+
+    def _pool_status(self) -> str:
+        # for the status lines: how many resolvers are taking turns, and how many are benched
+        pool = self.engine.pool
+        if pool is None:
+            return ""
+        return f"resolvers: {len(pool.active):,} in use, {pool.benched():,} benched, "
+
     def _parents_to_probe(self, sources: dict[str, NameSource]) -> set[str]:
         parents: set[str] = set()
         for name in sources:
@@ -321,7 +406,7 @@ class HuginnResolver:
             merged = len(set(merge_wildcards(results.wildcards, parents - results.unknown_parents).values()))
             unknown = f"unknown parents: {len(results.unknown_parents):,}, " if results.unknown_parents else ""
             return (f"{status}: {progress.count()}, wildcards: {merged:,}, {unknown}"
-                    f"{progress.lookups_per_second():.1f} lookups/s, {format_duration(progress.elapsed())}")
+                    f"{self._pool_status()}{progress.lookups_per_second():.1f} lookups/s, {format_duration(progress.elapsed())}")
 
         await self._run_phase(queue, self._probe_worker, describe, progress, console, stop, results, pacer, progress, console)
         return items

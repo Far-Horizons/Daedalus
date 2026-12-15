@@ -28,6 +28,8 @@ EXPECTED_DEFAULTS = {
     "wildcard_detection": True,
     "wildcard_probes": 3,
     "wildcard_probe_length": 8,
+    "resolvers_path": None,         # no list: this machine's DNS servers, no pool
+    "per_resolver_rate": 10,
 }
 
 # scope has no usable default (it's required), and resolved_path is checked separately below
@@ -353,3 +355,21 @@ def test_json_sets_the_rates(tmp_path):
     path = write_json(tmp_path, {"resolver_rate": 10, "resolver_min_rate": 2})
     config = HuginnConfig.from_json(path)
     assert (config.resolver_rate, config.resolver_min_rate) == (10, 2)
+
+
+# --- the resolver pool settings ---
+
+def test_resolvers_path_must_be_a_file(tmp_path):
+    with pytest.raises(ValueError, match="resolvers_path"):
+        resolver_config(resolvers_path=tmp_path / "missing.txt")
+    with pytest.raises(ValueError, match="resolvers_path"):
+        resolver_config(resolvers_path=tmp_path)
+    existing = tmp_path / "resolvers.txt"
+    existing.write_text("192.0.2.53\n")
+    assert resolver_config(resolvers_path=existing).resolvers_path == existing
+
+
+@pytest.mark.parametrize("rate", [0, -1])
+def test_per_resolver_rate_below_one_raises(rate):
+    with pytest.raises(ValueError, match="per_resolver_rate"):
+        resolver_config(per_resolver_rate=rate)

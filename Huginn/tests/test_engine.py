@@ -219,3 +219,32 @@ def test_a_packet_that_is_not_a_response_is_ignored():
 
         asyncio.run(run())
     assert outcome["result"].outcome == Outcome.TIMEOUT
+
+
+# --- with a pool ---
+
+class RecordingPool:
+    def __init__(self, server):
+        self.server = server
+        self.recorded = []
+
+    async def pick(self):
+        return self.server
+
+    def record(self, server, answered):
+        self.recorded.append((server, answered))
+
+
+def test_with_a_pool_the_pool_chooses_and_hears_how_it_went(stub):
+    engine = HuginnEngine(["192.0.2.53"], timeout=0.3, port=stub.port)     # the engine's own list is not used
+    engine.pool = RecordingPool("127.0.0.1")
+    assert ask(engine, "nope.example.com").server == "127.0.0.1"
+    assert ask(engine, "fail-1.example.com").outcome == Outcome.FAILED
+    assert engine.pool.recorded == [("127.0.0.1", True), ("127.0.0.1", False)]
+
+
+def test_a_named_server_is_asked_directly_and_not_recorded(stub):
+    engine = HuginnEngine(["192.0.2.53"], timeout=0.3, port=stub.port)
+    engine.pool = RecordingPool("192.0.2.53")
+    assert asyncio.run(engine.query("nope.example.com", A, server="127.0.0.1")).outcome == Outcome.NXDOMAIN
+    assert engine.pool.recorded == []

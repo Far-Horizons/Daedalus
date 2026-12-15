@@ -42,6 +42,7 @@ INT_FLAGS = [
     ("--resolver-min-rate", "resolver_min_rate"),
     ("--wildcard-probes", "wildcard_probes"),
     ("--wildcard-probe-length", "wildcard_probe_length"),
+    ("--per-resolver-rate", "per_resolver_rate"),
 ]
 
 # Every setting that takes a number with a fraction (seconds).
@@ -59,6 +60,7 @@ LIST_FLAGS = [
 # Every setting that takes a path.
 PATH_FLAGS = [
     ("--common-path", "common_path"),
+    ("--resolvers-path", "resolvers_path"),
     ("--gen-domains-path", "gen_domains_path"),
     ("--resolved-path", "resolved_path"),
 ]
@@ -327,8 +329,9 @@ def test_every_int_setting_can_be_set_from_the_command_line(flag, setting):
 
 @pytest.mark.parametrize("flag, setting", PATH_FLAGS)
 def test_every_path_setting_can_be_set_from_the_command_line(tmp_path, flag, setting):
-    path = str(tmp_path / "some_file.txt")
-    assert setting_value(config_from(["known.txt", flag, path]), setting) == path
+    path = tmp_path / "some_file.txt"
+    path.write_text("192.0.2.53\n")     # resolvers_path has to exist; for the output paths an existing file is fine too
+    assert setting_value(config_from(["known.txt", flag, str(path)]), setting) == str(path)
 
 
 # --- build_config: the config's own checks see the final values ---

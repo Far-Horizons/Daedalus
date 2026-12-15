@@ -73,6 +73,7 @@ class HuginnEngine:
         self._sockets: dict[int, list] = {}     # address family -> its transports
         self._loop = None
         self._in_flight: dict[tuple, _InFlight] = {}
+        self.pool = None        # a ResolverPool, when there's a resolver list: it chooses the server and hears how it did
 
     @classmethod
     def from_system(cls, timeout: float) -> "HuginnEngine":
@@ -81,8 +82,19 @@ class HuginnEngine:
 
     # --- asking ---
 
-    async def query(self, name: str, rtype: int, attempt: int = 0) -> EngineResult:
-        server = self.servers[attempt % len(self.servers)]     # attempt 0: the first server, a retry: the next one
+    async def query(self, name: str, rtype: int, attempt: int = 0, server: str | None = None) -> EngineResult:
+        # server: ask this one (the pool's canaries do). Otherwise the pool chooses, or without a pool the servers take
+        # turns by attempt: attempt 0 the first, a retry the next one
+        if server is not None:
+            return await self._ask(server, name, rtype)
+        if self.pool is not None:
+            server = await self.pool.pick()
+            result = await self._ask(server, name, rtype)
+            self.pool.record(server, result.outcome in (Outcome.NOERROR, Outcome.NXDOMAIN))
+            return result
+        return await self._ask(self.servers[attempt % len(self.servers)], name, rtype)
+
+    async def _ask(self, server: str, name: str, rtype: int) -> EngineResult:
         question = encode_question(name, rtype)
         try:
             family, address = self._address_of(server)

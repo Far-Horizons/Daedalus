@@ -33,6 +33,10 @@ class HuginnConfig:
     wildcard_probes         : int       = 3
     wildcard_probe_length   : int       = 8
 
+    # Resolver pool: public DNS resolvers to spread the queries over (see HuginnResolverPool)
+    resolvers_path          : str | pathlib.Path | None = None  # a file with one resolver IP per line. None: this machine's DNS servers, no pool
+    per_resolver_rate       : int       = 10    # the most lookups per second any one resolver in the pool gets
+
     def __post_init__(self):
         self.enforce_consistency()
 
@@ -103,6 +107,12 @@ class HuginnConfig:
         duplicated_rtypes = [rtype for rtype, count in rtype_counter.items() if count > 1]
         if duplicated_rtypes:
             raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) contains the following record types multiple times: {duplicated_rtypes}")
+
+        if self.resolvers_path is not None and not pathlib.Path(self.resolvers_path).is_file():
+            raise ValueError(f"resolvers_path ({self.resolvers_path!r}) is not a file; it should list one resolver IP address per line")
+
+        if self.per_resolver_rate < 1:
+            raise ValueError(f"per_resolver_rate ({self.per_resolver_rate}) needs to be at least 1 lookup per second")
 
         if self.wildcard_detection:
             if self.wildcard_probes < 1:
