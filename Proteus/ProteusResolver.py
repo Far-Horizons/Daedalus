@@ -1,7 +1,7 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from ProteusConfig import ProteusConfig
 from ProteusPacer import Pacer
-from ProteusResults import NameSource, DNSRecord, FailedQuery, ResolvedDomain, WildcardParent, ResolverResult, StopReason
+from ProteusResults import NameSource, DNSRecord, FailedQuery, ResolvedDomain, DanglingDomain, WildcardParent, ResolverResult, StopReason
 from collections.abc import Iterable
 import ProteusConsole
 import ProteusHelpers
@@ -80,12 +80,25 @@ def nearest_probed_ancestor(name: str, probed: set[str]) -> str | None:
     return None
 
 
+def same_wildcard(deeper: WildcardParent, upper: WildcardParent) -> bool:
+    # both kinds of answer must fit: an IP wildcard and a dangling one are different wildcards, even though an empty set fits anywhere
+    return deeper.ips.issubset(upper.ips) and deeper.dangling_targets.issubset(upper.dangling_targets)
+
+
+def is_wildcard_answer(ips: set[str], dangling_target: str | None, wildcard: WildcardParent) -> bool:
+    # a dangling name is a wildcard answer when it points where the wildcard points; a name with IPs when they all belong to the wildcard
+    if dangling_target is not None:
+        return dangling_target in wildcard.dangling_targets
+    return bool(ips) and ips.issubset(wildcard.ips)
+
+
 def merge_wildcards(wildcards: dict[str, WildcardParent], probed: set[str]) -> dict[str, str]:
     """For every wildcard parent: the parent of the entry it belongs to, which is itself or a wildcard higher up.
 
     A wildcard answers for every name below it that doesn't exist, at any depth, so a parent that doesn't exist
     (account.wild under *.wild) looks like a wildcard of its own when probed. A wildcard parent is merged into its
-    nearest probed ancestor when that ancestor is a wildcard and every IP the deeper probes saw is one of its IPs.
+    nearest probed ancestor when that ancestor is a wildcard and every IP (and dangling target) the deeper probes saw
+    is one of its own.
     A probed ancestor that isn't a wildcard exists, and a name that exists blocks the wildcard above it: no merge.
     """
     top: dict[str, str] = {}
@@ -93,7 +106,7 @@ def merge_wildcards(wildcards: dict[str, WildcardParent], probed: set[str]) -> d
     for parent in sorted(wildcards, key=lambda name: name.count(".")):
         ancestor = nearest_probed_ancestor(parent, probed)
         # ancestor in top: the nearest probed ancestor is a wildcard (every shallower wildcard is already in top)
-        if ancestor is not None and ancestor in top and wildcards[parent].ips.issubset(wildcards[top[ancestor]].ips):
+        if ancestor is not None and ancestor in top and same_wildcard(wildcards[parent], wildcards[top[ancestor]]):
             top[parent] = top[ancestor]
         else:
             top[parent] = parent
@@ -116,12 +129,14 @@ class LookupResult:
     records: list[DNSRecord]
     answered_types: list[dns.rdatatype.RdataType]
     failed_types: list[dns.rdatatype.RdataType]
+    dangling_target: str | None = None      # the name is a CNAME chain that ends in this name, which doesn't exist
 
 @dataclass
 class ProbeRound:
     """What one round of wildcard probes (wildcard_probes random names under a parent) found out."""
     ips: set[str]       # every A/AAAA value the probes got; any IP means a wildcard
     answered: bool      # at least one probe got a clean answer: NXDOMAIN, or every type answered
+    dangling_targets: set[str] = field(default_factory=set)    # probes that got a dangling CNAME: a wildcard too
 
 
 @dataclass
@@ -139,6 +154,7 @@ class PendingName:
     given_up: dict[dns.rdatatype.RdataType, int]
     source: NameSource
     answered: bool = False
+    dangling_target: str | None = None
     last_round: bool = False # if the first type repeatedly fails (NoNameservers, Timeout) the other types all get 1 try if they have not been tried yet
 
 class ProteusResolver:
@@ -233,7 +249,7 @@ class ProteusResolver:
 
             def describe_resolving() -> str:
                 return (f"resolving names: {name_progress.count()}, resolved: {len(results.resolved):,}, "
-                        f"without IP: {len(results.exist_without_ip):,}, failed: {self._failed_names(results):,}, "
+                        f"without IP: {len(results.exist_without_ip):,}, dangling: {len(results.dangling):,}, failed: {self._failed_names(results):,}, "
                         f"{name_progress.lookups_per_second():.1f} lookups/s, {ProteusConsole.format_duration(name_progress.elapsed())}")
 
             await self._run_phase(name_queue, self._worker, describe_resolving, name_progress, console, stop, results, pacer, name_progress, console, wildcard_for, held)
@@ -261,15 +277,18 @@ class ProteusResolver:
         rejected = sum(wildcard.rejected for wildcard in results.wildcards.values())
         took = f"{elapsed()} ({describe_phase_times(phases)})"
         wildcards = f"{len(results.wildcards):,} wildcards ({rejected:,} names rejected)"
+        dangling_wildcards = sum(1 for wildcard in results.wildcards.values() if wildcard.dangling_targets)
+        if dangling_wildcards:          # only mentioned when there is something to report
+            wildcards += f"; {dangling_wildcards:,} dangling wildcards"
         if results.unknown_parents:     # only mentioned when there is something to report
             wildcards += f"; {len(results.unknown_parents):,} parents unknown ({len(results.unverified):,} names unverified)"
         if results.stop_reason is None:
             console.info(f"done in {took}: {len(results.resolved):,} of {len(sources):,} names resolved, "
-                         f"{len(results.exist_without_ip):,} without IP, {self._failed_names(results):,} failed; {wildcards}")
+                         f"{len(results.exist_without_ip):,} without IP, {len(results.dangling):,} dangling, {self._failed_names(results):,} failed; {wildcards}")
         else:
             console.info(f"stopped ({results.stop_reason.value}) after {took}: {names_checked:,} of {len(sources):,} names checked, "
                          f"{results.unchecked:,} not checked; {len(results.resolved):,} resolved, {len(results.exist_without_ip):,} without IP, "
-                         f"{self._failed_names(results):,} failed; {wildcards}")
+                         f"{len(results.dangling):,} dangling, {self._failed_names(results):,} failed; {wildcards}")
         return results
 
     def _parents_to_probe(self, sources: dict[str, NameSource]) -> set[str]:
@@ -339,6 +358,15 @@ class ProteusResolver:
             try:
                 rtypes = list(item.remaining_types)
                 result = await self._lookup(name=item.name, rtypes=rtypes, pacer=pacer)
+                if result.dangling_target is not None:
+                    # the rest of the types would get the same NXDOMAIN, so the name is done
+                    for record in result.records:
+                        if record not in item.records:
+                            item.records.append(record)
+                    item.dangling_target = result.dangling_target
+                    self._finalize(item=item, results=results, wildcard_for=wildcard_for, held=held)
+                    progress.done += 1
+                    continue
                 if result.nxdomain:
                     if not item.answered:
                         progress.done += 1
@@ -376,8 +404,9 @@ class ProteusResolver:
             item = await queue.get()
             try:
                 probe_round = await self._probe_parent(item.name, pacer)
-                if probe_round.ips:
-                    results.wildcards[item.name] = WildcardParent(name=item.name, ips=probe_round.ips, rejected=0)
+                if probe_round.ips or probe_round.dangling_targets:
+                    results.wildcards[item.name] = WildcardParent(name=item.name, ips=probe_round.ips, rejected=0,
+                                                                  dangling_targets=probe_round.dangling_targets)
                     item.finished = True
                 elif probe_round.answered:
                     item.finished = True    # no wildcard
@@ -439,9 +468,16 @@ class ProteusResolver:
                 got_answer = True
                 self._add_records(response=e.response(), records=records)
                 answered_types.append(rtype)
-            except dns.resolver.NXDOMAIN:
+            except dns.resolver.NXDOMAIN as e:
                 got_answer = True
                 if not answered_types:
+                    # NXDOMAIN is about the end of the chain: with a CNAME in the answer, the name exists and points at nothing
+                    # dnspython fills in kwargs["responses"]; an NXDOMAIN raised without them (e.g. by a test fake) has none
+                    for response in e.kwargs.get("responses", {}).values():
+                        self._add_records(response=response, records=records)
+                    target = self._chain_end(name, records)
+                    if target is not None:
+                        return LookupResult(nxdomain=False, records=records, answered_types=[], failed_types=[], dangling_target=target)
                     return LookupResult(nxdomain=True, records=[], answered_types=[], failed_types=[])
                 answered_types.append(rtype)
             except (dns.resolver.NoNameservers, dns.exception.Timeout):
@@ -455,6 +491,19 @@ class ProteusResolver:
                     pacer.record(got_answer)
         return LookupResult(nxdomain=False, records=records, answered_types=answered_types, failed_types=failed_types)
 
+    @staticmethod
+    def _chain_end(name: str, records: list[DNSRecord]) -> str | None:
+        # follows the CNAMEs from name (owner -> value) and returns the last value; None if name has no CNAME
+        aliases = {record.owner: record.value for record in records if record.rtype == dns.rdatatype.RdataType.CNAME}
+        if name not in aliases:
+            return None
+        current = name
+        seen = {name}
+        while current in aliases and aliases[current] not in seen:     # seen: a CNAME loop can't make this run forever
+            current = aliases[current]
+            seen.add(current)
+        return current
+
     def _finalize(self, item: PendingName, results: ResolverResult, wildcard_for: dict[str, WildcardParent] | None = None,
                   held: list[PendingName] | None = None) -> None:
         # wildcard_for maps every wildcard parent to the merged entry it belongs to; without it, results.wildcards is used as is.
@@ -466,7 +515,7 @@ class ProteusResolver:
                 ips.add(record.value)
         unverified = False
         # a wildcard never answers for a name that exists, so only generated names can be wildcard answers
-        if item.source == NameSource.GENERATED and ips:
+        if item.source == NameSource.GENERATED and (ips or item.dangling_target is not None):
             parent = item.name.partition(".")[2]
             if parent in results.unknown_parents:
                 if held is not None:
@@ -475,12 +524,15 @@ class ProteusResolver:
                 unverified = True
             else:
                 wildcard = wildcards.get(parent)
-                if wildcard is not None and ips.issubset(wildcard.ips):
+                if wildcard is not None and is_wildcard_answer(ips, item.dangling_target, wildcard):
                     # compared against the merged entry, counted on the name's own parent (added up in collapse_wildcards)
                     results.wildcards[parent].rejected += 1
                     return
         if unverified:
+            # a dangling name under an unknown parent too: its records hold the chain
             results.unverified.append(ResolvedDomain(name=item.name, source=item.source, records=item.records))
+        elif item.dangling_target is not None:
+            results.dangling.append(DanglingDomain(name=item.name, source=item.source, records=item.records, target=item.dangling_target))
         elif any(r.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA) for r in item.records):
             results.resolved.append(ResolvedDomain(name=item.name, source=item.source, records=item.records))
         elif item.answered:
@@ -499,6 +551,7 @@ class ProteusResolver:
         # one round: fresh random names, every IP collected, and whether any probe got a clean answer
         probe_names = self._create_wildcard_probe_names(parent)
         ips: set[str] = set()
+        dangling_targets: set[str] = set()
         answered = False
         probe_types = [probe_type for probe_type in self.rtypes if probe_type in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA)]
         for probe_name in probe_names:
@@ -506,8 +559,11 @@ class ProteusResolver:
             for record in result.records:
                 if record.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA):
                     ips.add(record.value)
-            # NXDOMAIN proves there is no wildcard. Without it, every type has to be answered: an IPv6-only
+            # a random name that dangles: the wildcard is a CNAME into a name that doesn't exist
+            if result.dangling_target is not None:
+                dangling_targets.add(result.dangling_target)
+            # NXDOMAIN proves there is no wildcard (a dangling answer is not an NXDOMAIN here, see _lookup). Without it, every type has to be answered: an IPv6-only
             # wildcard answers A with "no answer", so an A answer with a failed AAAA proves nothing
             if result.nxdomain or not result.failed_types:
                 answered = True
-        return ProbeRound(ips=ips, answered=answered)
+        return ProbeRound(ips=ips, answered=answered, dangling_targets=dangling_targets)

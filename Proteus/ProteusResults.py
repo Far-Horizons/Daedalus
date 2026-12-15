@@ -32,10 +32,19 @@ class ResolvedDomain:
     records: list[DNSRecord]
 
 @dataclass
+class DanglingDomain:
+    """A name whose CNAME chain ends in a name that doesn't exist: a subdomain-takeover candidate."""
+    name: str
+    source: NameSource
+    records: list[DNSRecord]    # the CNAME chain
+    target: str                 # the end of the chain, which doesn't exist
+
+@dataclass
 class WildcardParent:
-    name: str        
+    name: str
     ips: set[str]   # every IP seen across all probes
     rejected: int   # how many candidates were dropped because of it
+    dangling_targets: set[str] = field(default_factory=set)    # a wildcard CNAME into a name that doesn't exist: where it points
 
 @dataclass
 class ResolverResult:
@@ -47,4 +56,5 @@ class ResolverResult:
     stop_reason: StopReason | None = None
     unchecked: int = 0                      # names never finished because the run stopped
     unknown_parents: set[str] = field(default_factory=set)    # parents whose wildcard probes never got an answer
+    dangling: list[DanglingDomain] = field(default_factory=list)
     unverified: list[ResolvedDomain] = field(default_factory=list)  # generated names with an IP under an unknown parent: real or wildcard, can't tell

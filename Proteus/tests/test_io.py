@@ -5,7 +5,7 @@ import dns.rdatatype
 import pytest
 from ProteusConfig import ProteusConfig
 from ProteusIO import ProteusIO
-from ProteusResults import ResolverResult, ResolvedDomain, FailedQuery, WildcardParent, DNSRecord, NameSource
+from ProteusResults import ResolverResult, ResolvedDomain, FailedQuery, WildcardParent, DNSRecord, NameSource, DanglingDomain
 
 # Configs in this file use resolve=False: resolving needs a scope, and nothing here resolves.
 
@@ -320,7 +320,12 @@ def full_result():
         ],
         exist_without_ip=[domain("eu.example.com", source=NameSource.INFERRED, records=[])],
         failed=[FailedQuery(name="slow.example.com", source=NameSource.INPUT, rtype=AAAA, fails=3)],
-        wildcards={"dev.example.com": WildcardParent(name="dev.example.com", ips={"192.0.2.9", "192.0.2.1"}, rejected=412)},
+        wildcards={"dev.example.com": WildcardParent(name="dev.example.com", ips={"192.0.2.9", "192.0.2.1"}, rejected=412),
+                   "old.example.com": WildcardParent(name="old.example.com", ips=set(), rejected=7,
+                                                     dangling_targets={"gone.azurewebsites.net"})},
+        dangling=[DanglingDomain(name="legacy.example.com", source=NameSource.INPUT,
+                                 records=[DNSRecord(owner="legacy.example.com", rtype=CNAME, value="legacy-app.azurewebsites.net")],
+                                 target="legacy-app.azurewebsites.net")],
         unknown_parents={"slow.example.com"},
         unverified=[domain("app.slow.example.com")],
     )
@@ -350,8 +355,12 @@ def test_resolver_result_full_shape(tmp_path):
                          {"owner": "shops.myshopify.com", "rtype": "A", "value": "203.0.113.7"}]},
         ],
         "exist_without_ip": [{"name": "eu.example.com", "source": "inferred", "records": []}],
+        "dangling": [{"name": "legacy.example.com", "source": "input",
+                      "records": [{"owner": "legacy.example.com", "rtype": "CNAME", "value": "legacy-app.azurewebsites.net"}],
+                      "target": "legacy-app.azurewebsites.net"}],
         "failed": [{"name": "slow.example.com", "source": "input", "rtype": "AAAA", "fails": 3}],
-        "wildcards": [{"name": "dev.example.com", "ips": ["192.0.2.1", "192.0.2.9"], "rejected": 412}],
+        "wildcards": [{"name": "dev.example.com", "ips": ["192.0.2.1", "192.0.2.9"], "dangling_targets": [], "rejected": 412},
+                      {"name": "old.example.com", "ips": [], "dangling_targets": ["gone.azurewebsites.net"], "rejected": 7}],
         "unknown_parents": ["slow.example.com"],
         "unverified": [{"name": "app.slow.example.com", "source": "generated",
                         "records": [{"owner": "app.slow.example.com", "rtype": "A", "value": "192.0.2.1"}]}],
@@ -360,8 +369,10 @@ def test_resolver_result_full_shape(tmp_path):
 
 def test_resolver_result_keys_in_agreed_order(tmp_path):
     data = write_and_read(tmp_path, full_result())
-    assert list(data) == ["generated_at", "complete", "stop_reason", "unchecked", "resolved", "exist_without_ip", "failed", "wildcards",
-                          "unknown_parents", "unverified"]
+    assert list(data) == ["generated_at", "complete", "stop_reason", "unchecked", "resolved", "exist_without_ip", "dangling", "failed",
+                          "wildcards", "unknown_parents", "unverified"]
+    assert list(data["dangling"][0]) == ["name", "source", "records", "target"]
+    assert list(data["wildcards"][0]) == ["name", "ips", "dangling_targets", "rejected"]
 
 
 def test_resolver_result_rtype_is_text_not_a_number(tmp_path):
@@ -386,8 +397,10 @@ def test_resolver_result_lists_are_sorted(tmp_path):
                 FailedQuery(name="b.example.com", source=NameSource.GENERATED, rtype=A, fails=3),
                 FailedQuery(name="a.example.com", source=NameSource.GENERATED, rtype=AAAA, fails=3)],
         wildcards={"y.example.com": WildcardParent(name="y.example.com", ips={"192.0.2.2", "192.0.2.1"}, rejected=1),
-                   "x.example.com": WildcardParent(name="x.example.com", ips={"192.0.2.1"}, rejected=1)},
+                   "x.example.com": WildcardParent(name="x.example.com", ips={"192.0.2.1"}, rejected=1,
+                                                   dangling_targets={"z.gone.test", "a.gone.test", "m.gone.test"})},
         unknown_parents={"q.example.com", "p.example.com", "r.example.com"},
+        dangling=[DanglingDomain(name=n, source=NameSource.GENERATED, records=[], target="gone.test") for n in ("d2.example.com", "d1.example.com")],
         unverified=[domain("b.q.example.com"), domain("a.q.example.com")],
     )
     data = write_and_read(tmp_path, result)
@@ -396,7 +409,9 @@ def test_resolver_result_lists_are_sorted(tmp_path):
     assert [(f["name"], f["rtype"]) for f in data["failed"]] == [("a.example.com", "AAAA"), ("b.example.com", "A"), ("b.example.com", "AAAA")]
     assert [w["name"] for w in data["wildcards"]] == ["x.example.com", "y.example.com"]
     assert data["wildcards"][1]["ips"] == ["192.0.2.1", "192.0.2.2"]
+    assert data["wildcards"][0]["dangling_targets"] == ["a.gone.test", "m.gone.test", "z.gone.test"]
     assert data["unknown_parents"] == ["p.example.com", "q.example.com", "r.example.com"]
+    assert [d["name"] for d in data["dangling"]] == ["d1.example.com", "d2.example.com"]
     assert [d["name"] for d in data["unverified"]] == ["a.q.example.com", "b.q.example.com"]
 
 
@@ -429,7 +444,7 @@ def test_resolver_result_generated_at_is_utc_now(tmp_path):
 def test_resolver_result_empty_result(tmp_path):
     data = write_and_read(tmp_path, ResolverResult(resolved=[], exist_without_ip=[], wildcards={}, failed=[]))
     assert without_time(data) == {"complete": True, "stop_reason": None, "unchecked": 0,
-                                  "resolved": [], "exist_without_ip": [], "failed": [], "wildcards": [],
+                                  "resolved": [], "exist_without_ip": [], "dangling": [], "failed": [], "wildcards": [],
                                   "unknown_parents": [], "unverified": []}
 
 

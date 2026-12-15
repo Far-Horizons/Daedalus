@@ -6,6 +6,8 @@ import dns.rdatatype
 import dns.resolver
 import dns.exception
 import dns.rrset
+import dns.rcode
+import dns.name
 from ProteusConfig import ProteusConfig
 from ProteusResolver import ProteusResolver, PendingName, ProbeRound
 from ProteusResults import DNSRecord, ResolverResult, WildcardParent, NameSource
@@ -30,6 +32,7 @@ MAX = DEFAULTS.resolver_max_attempts
 WORKERS = DEFAULTS.resolver_workers
 PROBES = DEFAULTS.wildcard_probes
 TARGET = "target.example.net"   # where every CNAME in these tests points
+GONE = "gone.provider.test"     # where a dangling CNAME points: it doesn't exist
 
 
 # --- Fake DNS ---
@@ -75,6 +78,18 @@ def outcome(kind, name, rtype):
         return dns.resolver.NoAnswer(response=make_response(fqdn, rtype, [(fqdn, "CNAME", target)]))
     elif kind == "nxdomain":
         return dns.resolver.NXDOMAIN()
+    elif kind in ("dangling", "dangling_chain", "dangling_in_scope"):
+        # NXDOMAIN with the CNAME chain in the answer, kept in the exception like dnspython does
+        if kind == "dangling":
+            chain = [(fqdn, "CNAME", GONE + ".")]
+        elif kind == "dangling_chain":
+            chain = [(fqdn, "CNAME", "mid.example.com."), ("mid.example.com.", "CNAME", GONE + ".")]
+        else:
+            chain = [(fqdn, "CNAME", "gone.example.com.")]
+        response = make_response(fqdn, rtype, chain)
+        response.set_rcode(dns.rcode.NXDOMAIN)
+        qname = dns.name.from_text(fqdn)
+        return dns.resolver.NXDOMAIN(qnames=[qname], responses={qname: response})
     elif kind == "timeout":
         return dns.exception.Timeout()
     elif kind == "lifetime_timeout":
@@ -1580,7 +1595,7 @@ def test_each_phase_ends_with_its_final_status_line(capsys):
     probing = [line for line in lines if line.startswith("probing parents:")]
     resolving = [line for line in lines if line.startswith("resolving names:")]
     assert probing[-1].startswith("probing parents: 2/2 (100%), wildcards: 0, ")
-    assert resolving[-1].startswith("resolving names: 3/3 (100%), resolved: 1, without IP: 1, failed: 0, ")
+    assert resolving[-1].startswith("resolving names: 3/3 (100%), resolved: 1, without IP: 1, dangling: 0, failed: 0, ")
     assert lines.index(probing[-1]) < lines.index(resolving[-1])
 
 
@@ -1591,7 +1606,7 @@ def test_the_run_ends_with_a_summary(capsys):
     summary = err_lines(capsys)[-1]
     assert summary.startswith("done in 0m00s (0m00s wildcard probing, 0m00s resolving): ")
     # real.wild, alias and sub1 resolve; same.wild and guess.wild only got the wildcard IP; gone does not exist
-    assert summary.endswith("3 of 7 names resolved, 1 without IP, 0 failed; 1 wildcards (2 names rejected)")
+    assert summary.endswith("3 of 7 names resolved, 1 without IP, 0 dangling, 0 failed; 1 wildcards (2 names rejected)")
 
 
 def test_without_wildcard_detection_there_is_no_probing_line(capsys):
@@ -2317,3 +2332,191 @@ def test_a_stopped_summary_reports_unknown_parents_too(signal_safety_net, capsys
     summary = err_lines(capsys)[-1]
     assert summary.startswith("stopped (interrupted) after ")
     assert summary.endswith("; 1 parents unknown (1 names unverified)")
+
+
+# --- dangling CNAMEs: names ---
+
+from ProteusResults import DanglingDomain
+CNAME_TYPE = dns.rdatatype.RdataType.CNAME
+
+
+def test_lookup_keeps_the_cname_of_a_dangling_name():
+    result, asked = lookup({"A": "dangling"})
+    assert result.dangling_target == GONE
+    assert result.nxdomain is False             # the name exists: only its target doesn't
+    assert result.records == [DNSRecord(owner="x.example.com", rtype=CNAME_TYPE, value=GONE)]
+    assert asked == ["A"]                       # AAAA would get the same NXDOMAIN
+
+
+def test_lookup_follows_a_chain_to_the_target_that_does_not_exist():
+    result, _ = lookup({"A": "dangling_chain"})
+    assert result.dangling_target == GONE
+    assert [(r.owner, r.value) for r in result.records] == [("x.example.com", "mid.example.com"), ("mid.example.com", GONE)]
+
+
+def test_a_plain_nxdomain_still_means_the_name_does_not_exist():
+    result, _ = lookup({"A": "nxdomain"})
+    assert (result.nxdomain, result.dangling_target, result.records) == (True, None, [])
+
+
+def cname(owner, value):
+    return DNSRecord(owner=owner, rtype=CNAME_TYPE, value=value)
+
+
+@pytest.mark.parametrize("records, end", [
+    ([cname("a.example.com", "b.example.com"), cname("b.example.com", "c.test")], "c.test"),
+    ([cname("b.example.com", "c.test"), cname("a.example.com", "b.example.com")], "c.test"),    # order doesn't matter
+    ([cname("other.example.com", "c.test")], None),                                             # no CNAME for the name itself
+    ([], None),
+    ([cname("a.example.com", "b.example.com"), cname("b.example.com", "a.example.com")], "b.example.com"),  # a loop ends
+])
+def test_chain_end_follows_owner_to_value(records, end):
+    assert ProteusResolver._chain_end("a.example.com", records) == end
+
+
+@pytest.mark.parametrize("group", ["generated", "input_names", "inferred_names"])
+def test_a_dangling_name_of_any_source_is_reported(group):
+    plan = {"shop.example.com": {"A": "dangling"}}
+    resolver = make_resolver(plan)
+    if group == "generated":
+        result = resolver.resolve_all(["shop.example.com"])
+    else:
+        result = resolver.resolve_all([], **{group: ["shop.example.com"]})
+    source = {"generated": NameSource.GENERATED, "input_names": NameSource.INPUT, "inferred_names": NameSource.INFERRED}[group]
+    assert result.dangling == [DanglingDomain(name="shop.example.com", source=source,
+                                              records=[cname("shop.example.com", GONE)], target=GONE)]
+    assert everywhere(result) == []
+
+
+def test_proteus_never_asks_about_the_target():
+    # the recursive resolver followed the chain already; the target may be outside the scope, or not
+    plan = {"a.example.com": {"A": "dangling"}, "b.example.com": {"A": "dangling_in_scope"}}
+    result, fake = resolve(plan)
+    assert {d.target for d in result.dangling} == {GONE, "gone.example.com"}
+    assert not any(name in (GONE, "gone.example.com") for name, _ in fake.asked)
+
+
+def test_a_name_that_dangles_after_a_timeout_is_still_found():
+    plan = {"slow.example.com": {"A": ["timeout", "dangling"]}}
+    result, _ = resolve(plan, wildcard_detection=False)
+    assert [d.name for d in result.dangling] == ["slow.example.com"]
+    assert result.failed == []
+
+
+def test_a_dangling_name_counts_as_done_for_the_status_line(capsys):
+    plan = {"a.example.com": {"A": "dangling"}, "b.example.com": {"A": "hit", "AAAA": "noanswer"}}
+    resolve(plan, wildcard_detection=False)
+    assert [line for line in err_lines(capsys) if line.startswith("resolving names:")][-1].startswith("resolving names: 2/2 (100%)")
+
+
+# --- dangling CNAMEs: wildcards ---
+
+from ProteusResolver import same_wildcard, is_wildcard_answer
+
+DWILD = {"dwild.example.com": {"A": "dangling"}}     # *.dwild CNAME gone.provider.test, which doesn't exist
+
+
+def dw(name, *targets, ips=(), rejected=0):
+    return WildcardParent(name=name, ips=set(ips), rejected=rejected, dangling_targets=set(targets))
+
+
+def test_a_probe_that_dangles_is_a_wildcard_answer_not_proof_of_none(monkeypatch):
+    # before step 9 this NXDOMAIN counted as "no wildcard here"
+    plan = {f"p{i}.example.com": {"A": "dangling"} for i in range(PROBES)}
+    assert probe("example.com", plan, monkeypatch) == ProbeRound(ips=set(), answered=True, dangling_targets={GONE})
+
+
+def test_a_dangling_wildcard_rejects_generated_names_and_reports_known_ones():
+    plan = {}
+    resolver = make_resolver(plan, wildcards=DWILD)
+    result = resolver.resolve_all(["guess.dwild.example.com", "x.dwild.example.com"], input_names=["app.dwild.example.com"])
+    assert result.wildcards == {"dwild.example.com": dw("dwild.example.com", GONE, rejected=2)}
+    assert result.dangling == [DanglingDomain(name="app.dwild.example.com", source=NameSource.INPUT,
+                                              records=[cname("app.dwild.example.com", GONE)], target=GONE)]
+
+
+def test_a_generated_name_dangling_somewhere_else_is_kept():
+    # under *.dwild, but its own CNAME points elsewhere: a real record, not the wildcard's answer
+    plan = {"own.dwild.example.com": {"A": "dangling_in_scope"}}
+    result = make_resolver(plan, wildcards=DWILD).resolve_all(["guess.dwild.example.com", "own.dwild.example.com"])
+    assert [(d.name, d.target) for d in result.dangling] == [("own.dwild.example.com", "gone.example.com")]
+    assert result.wildcards["dwild.example.com"].rejected == 1
+
+
+@pytest.mark.parametrize("ips, target, wildcard, expected", [
+    ({"192.0.2.1"}, None, wc("w.example.com", 1), True),
+    (set(), GONE, dw("w.example.com", GONE), True),
+    (set(), "elsewhere.test", dw("w.example.com", GONE), False),
+    (set(), GONE, wc("w.example.com", 1), False),               # dangling name under an IP wildcard
+    ({"192.0.2.1"}, None, dw("w.example.com", GONE), False),    # name with an IP under a dangling wildcard
+    (set(), None, wc("w.example.com", 1), False),               # no IP and not dangling: never a wildcard answer
+])
+def test_is_wildcard_answer(ips, target, wildcard, expected):
+    assert is_wildcard_answer(ips, target, wildcard) is expected
+
+
+@pytest.mark.parametrize("deeper, upper, expected", [
+    (dw("a.w.example.com", GONE), dw("w.example.com", GONE), True),
+    (dw("a.w.example.com", GONE), wc("w.example.com", 1), False),       # dangling under an IP wildcard
+    (wc("a.w.example.com", 1), dw("w.example.com", GONE), False),       # IP under a dangling wildcard
+    (dw("a.w.example.com", "other.test"), dw("w.example.com", GONE), False),
+    (wc("a.w.example.com", 1), wc("w.example.com", 1, 2), True),
+])
+def test_same_wildcard_needs_both_kinds_of_answer_to_fit(deeper, upper, expected):
+    assert same_wildcard(deeper, upper) is expected
+
+
+def test_a_dangling_wildcard_seen_at_two_levels_is_one_entry():
+    names = ["guess.dwild.example.com", "x.account.dwild.example.com", "y.account.dwild.example.com"]
+    result = make_resolver({}, wildcards=DWILD).resolve_all(names)
+    assert result.wildcards == {"dwild.example.com": dw("dwild.example.com", GONE, rejected=3)}
+    assert result.dangling == []
+
+
+def test_an_ip_wildcard_and_a_dangling_wildcard_below_it_stay_apart():
+    # *.wild gives an IP; dev.wild has its own *.dev.wild CNAME into nothing
+    wildcards = {"wild.example.com": {"A": "hit", "AAAA": "noanswer"}, "dev.wild.example.com": {"A": "dangling"}}
+    names = ["guess.wild.example.com", "x.dev.wild.example.com"]
+    result = make_resolver({}, wildcards=wildcards).resolve_all(names)
+    assert result.wildcards == wildcards_of(wc("wild.example.com", 1, rejected=1), dw("dev.wild.example.com", GONE, rejected=1))
+
+
+def test_a_dangling_generated_name_under_an_unknown_parent_is_unverified():
+    names = ["guess.dwild.example.com"]
+    result, _ = run_flaky(names, failing={"dwild.example.com": None}, wildcards=DWILD)
+    assert result.unknown_parents == {"dwild.example.com"}
+    assert [(d.name, d.records) for d in result.unverified] == [("guess.dwild.example.com", [cname("guess.dwild.example.com", GONE)])]
+    assert result.dangling == []
+
+
+def test_a_dangling_wildcard_found_at_the_re_probe_rejects_the_held_names():
+    names = ["guess.dwild.example.com"]
+    result, _ = run_flaky(names, failing={"dwild.example.com": UNKNOWN_WHILE_PROBING}, wildcards=DWILD)
+    assert result.wildcards == {"dwild.example.com": dw("dwild.example.com", GONE, rejected=1)}
+    assert (result.dangling, result.unverified) == ([], [])
+
+
+# --- dangling CNAMEs: console ---
+
+def test_dangling_names_and_wildcards_are_counted_on_the_console(capsys):
+    plan = {"legacy.example.com": {"A": "dangling"}, "a.example.com": {"A": "hit", "AAAA": "noanswer"}}
+    resolver = make_resolver(plan, wildcards=DWILD)
+    resolver.resolve_all(["guess.dwild.example.com"], input_names=list(plan))
+    lines = err_lines(capsys)
+    resolving = [line for line in lines if line.startswith("resolving names:")][-1]
+    assert ", dangling: 1, failed: 0, " in resolving
+    assert lines[-1].endswith("1 of 3 names resolved, 0 without IP, 1 dangling, 0 failed; 1 wildcards (1 names rejected); 1 dangling wildcards")
+
+
+def test_the_summary_leaves_dangling_wildcards_out_when_there_are_none(capsys):
+    resolve_zone()
+    assert "dangling wildcards" not in err_lines(capsys)[-1]
+
+
+def test_a_stopped_summary_counts_dangling_names(signal_safety_net, capsys):
+    names = ["legacy.example.com", "stop.example.com"]
+    plan = {"legacy.example.com": {"A": "dangling"}, "stop.example.com": {"A": "hit"}}
+    resolver = make_resolver(plan, resolver_workers=1, wildcard_detection=False)
+    resolver.resolver = StopsOnName(plan, names=names, stop_name="stop.example.com")
+    resolver.resolve_all(names)
+    assert "; 0 resolved, 0 without IP, 1 dangling, 0 failed; " in err_lines(capsys)[-1]

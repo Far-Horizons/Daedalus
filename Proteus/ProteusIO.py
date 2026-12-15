@@ -1,6 +1,6 @@
 from ProteusConfig import ProteusConfig
 from ProteusConstants import LABEL_RE
-from ProteusResults import ResolverResult, ResolvedDomain
+from ProteusResults import ResolverResult, ResolvedDomain, DanglingDomain
 from collections.abc import Iterable
 from datetime import datetime, timezone
 import dns.rdatatype
@@ -51,7 +51,7 @@ class ProteusIO:
         self._write_lines(self.config.gen_domains_path, gen_domains)
 
     @staticmethod
-    def _domain_to_json(domain: ResolvedDomain) -> dict:
+    def _domain_to_json(domain: ResolvedDomain | DanglingDomain) -> dict:
         return {
             "name": domain.name,
             "source": domain.source.value,
@@ -65,6 +65,7 @@ class ProteusIO:
         # Every list is sorted, because the workers finish in a random order and identical runs should give identical files.
         resolved = sorted(result.resolved, key=lambda d: d.name)
         exist_without_ip = sorted(result.exist_without_ip, key=lambda d: d.name)
+        dangling = sorted(result.dangling, key=lambda d: d.name)
         failed = sorted(result.failed, key=lambda f: (f.name, dns.rdatatype.to_text(f.rtype)))
         wildcards = sorted(result.wildcards.values(), key=lambda w: w.name)
         unverified = sorted(result.unverified, key=lambda d: d.name)
@@ -76,8 +77,12 @@ class ProteusIO:
             "unchecked": result.unchecked,
             "resolved": [ProteusIO._domain_to_json(d) for d in resolved],
             "exist_without_ip": [ProteusIO._domain_to_json(d) for d in exist_without_ip],
+            # CNAME chains that end in a name that doesn't exist: subdomain-takeover candidates
+            "dangling": [ProteusIO._domain_to_json(d) | {"target": d.target} for d in dangling],
             "failed": [{"name": f.name, "source": f.source.value, "rtype": dns.rdatatype.to_text(f.rtype), "fails": f.fails} for f in failed],
-            "wildcards": [{"name": w.name, "ips": sorted(w.ips), "rejected": w.rejected} for w in wildcards],
+            # dangling_targets: a wildcard that is itself a CNAME into a name that doesn't exist
+            "wildcards": [{"name": w.name, "ips": sorted(w.ips), "dangling_targets": sorted(w.dangling_targets), "rejected": w.rejected}
+                          for w in wildcards],
             # parents whose wildcard check never got an answer, and the generated names under them that resolved:
             # real or a wildcard answer, there is no telling
             "unknown_parents": sorted(result.unknown_parents),

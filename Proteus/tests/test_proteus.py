@@ -291,7 +291,7 @@ def test_run_keeps_a_known_name_with_the_wildcard_ip_and_rejects_a_generated_one
     data = read_resolved(tmp_path)
     assert resolved_names(data) == {"api.example.com": "input"}
     # dev.example.com and example.example.com are generated and only got the wildcard's answer
-    assert data["wildcards"] == [{"name": "example.com", "ips": ["192.0.2.1"], "rejected": 2}]
+    assert data["wildcards"] == [{"name": "example.com", "ips": ["192.0.2.1"], "dangling_targets": [], "rejected": 2}]
     # every probe got an answer, so the probe-failure lists are written, and empty
     assert (data["unknown_parents"], data["unverified"]) == ([], [])
 
