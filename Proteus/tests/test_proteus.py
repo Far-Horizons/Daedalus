@@ -292,6 +292,8 @@ def test_run_keeps_a_known_name_with_the_wildcard_ip_and_rejects_a_generated_one
     assert resolved_names(data) == {"api.example.com": "input"}
     # dev.example.com and example.example.com are generated and only got the wildcard's answer
     assert data["wildcards"] == [{"name": "example.com", "ips": ["192.0.2.1"], "rejected": 2}]
+    # every probe got an answer, so the probe-failure lists are written, and empty
+    assert (data["unknown_parents"], data["unverified"]) == ([], [])
 
 
 def test_run_writes_the_generated_domains_before_resolving(tmp_path, fake_dns, monkeypatch):
@@ -514,7 +516,7 @@ def test_run_prints_progress_and_a_summary_on_stderr(tmp_path, fake_dns, capsys)
     Proteus.run(make_config(tmp_path, ["api.example.com"], ["dev"], **ONLY_PREPEND))
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "resolving names: 7/7" in captured.err
+    assert "resolving names: 7/7 (100%)" in captured.err
     assert "1 of 7 names resolved" in captured.err
 
 

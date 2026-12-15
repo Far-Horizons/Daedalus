@@ -321,6 +321,8 @@ def full_result():
         exist_without_ip=[domain("eu.example.com", source=NameSource.INFERRED, records=[])],
         failed=[FailedQuery(name="slow.example.com", source=NameSource.INPUT, rtype=AAAA, fails=3)],
         wildcards={"dev.example.com": WildcardParent(name="dev.example.com", ips={"192.0.2.9", "192.0.2.1"}, rejected=412)},
+        unknown_parents={"slow.example.com"},
+        unverified=[domain("app.slow.example.com")],
     )
 
 
@@ -350,12 +352,16 @@ def test_resolver_result_full_shape(tmp_path):
         "exist_without_ip": [{"name": "eu.example.com", "source": "inferred", "records": []}],
         "failed": [{"name": "slow.example.com", "source": "input", "rtype": "AAAA", "fails": 3}],
         "wildcards": [{"name": "dev.example.com", "ips": ["192.0.2.1", "192.0.2.9"], "rejected": 412}],
+        "unknown_parents": ["slow.example.com"],
+        "unverified": [{"name": "app.slow.example.com", "source": "generated",
+                        "records": [{"owner": "app.slow.example.com", "rtype": "A", "value": "192.0.2.1"}]}],
     }
 
 
 def test_resolver_result_keys_in_agreed_order(tmp_path):
     data = write_and_read(tmp_path, full_result())
-    assert list(data) == ["generated_at", "complete", "stop_reason", "unchecked", "resolved", "exist_without_ip", "failed", "wildcards"]
+    assert list(data) == ["generated_at", "complete", "stop_reason", "unchecked", "resolved", "exist_without_ip", "failed", "wildcards",
+                          "unknown_parents", "unverified"]
 
 
 def test_resolver_result_rtype_is_text_not_a_number(tmp_path):
@@ -381,6 +387,8 @@ def test_resolver_result_lists_are_sorted(tmp_path):
                 FailedQuery(name="a.example.com", source=NameSource.GENERATED, rtype=AAAA, fails=3)],
         wildcards={"y.example.com": WildcardParent(name="y.example.com", ips={"192.0.2.2", "192.0.2.1"}, rejected=1),
                    "x.example.com": WildcardParent(name="x.example.com", ips={"192.0.2.1"}, rejected=1)},
+        unknown_parents={"q.example.com", "p.example.com", "r.example.com"},
+        unverified=[domain("b.q.example.com"), domain("a.q.example.com")],
     )
     data = write_and_read(tmp_path, result)
     assert [d["name"] for d in data["resolved"]] == ["a.example.com", "b.example.com", "c.example.com"]
@@ -388,6 +396,8 @@ def test_resolver_result_lists_are_sorted(tmp_path):
     assert [(f["name"], f["rtype"]) for f in data["failed"]] == [("a.example.com", "AAAA"), ("b.example.com", "A"), ("b.example.com", "AAAA")]
     assert [w["name"] for w in data["wildcards"]] == ["x.example.com", "y.example.com"]
     assert data["wildcards"][1]["ips"] == ["192.0.2.1", "192.0.2.2"]
+    assert data["unknown_parents"] == ["p.example.com", "q.example.com", "r.example.com"]
+    assert [d["name"] for d in data["unverified"]] == ["a.q.example.com", "b.q.example.com"]
 
 
 def test_resolver_result_same_result_in_another_order_gives_the_same_file(tmp_path):
@@ -395,6 +405,8 @@ def test_resolver_result_same_result_in_another_order_gives_the_same_file(tmp_pa
     second = full_result()
     second.resolved.reverse()
     second.wildcards = dict(reversed(list(second.wildcards.items())))
+    second.unverified.append(domain("other.slow.example.com"))
+    first.unverified.insert(0, domain("other.slow.example.com"))
     assert without_time(write_and_read(tmp_path, first)) == without_time(write_and_read(tmp_path, second))
 
 
@@ -417,7 +429,8 @@ def test_resolver_result_generated_at_is_utc_now(tmp_path):
 def test_resolver_result_empty_result(tmp_path):
     data = write_and_read(tmp_path, ResolverResult(resolved=[], exist_without_ip=[], wildcards={}, failed=[]))
     assert without_time(data) == {"complete": True, "stop_reason": None, "unchecked": 0,
-                                  "resolved": [], "exist_without_ip": [], "failed": [], "wildcards": []}
+                                  "resolved": [], "exist_without_ip": [], "failed": [], "wildcards": [],
+                                  "unknown_parents": [], "unverified": []}
 
 
 def test_resolver_result_creates_missing_folders(tmp_path):

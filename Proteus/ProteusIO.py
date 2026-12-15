@@ -67,6 +67,7 @@ class ProteusIO:
         exist_without_ip = sorted(result.exist_without_ip, key=lambda d: d.name)
         failed = sorted(result.failed, key=lambda f: (f.name, dns.rdatatype.to_text(f.rtype)))
         wildcards = sorted(result.wildcards.values(), key=lambda w: w.name)
+        unverified = sorted(result.unverified, key=lambda d: d.name)
         return {
             "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             # a stopped run still writes what it found; these say whether it is everything
@@ -77,6 +78,10 @@ class ProteusIO:
             "exist_without_ip": [ProteusIO._domain_to_json(d) for d in exist_without_ip],
             "failed": [{"name": f.name, "source": f.source.value, "rtype": dns.rdatatype.to_text(f.rtype), "fails": f.fails} for f in failed],
             "wildcards": [{"name": w.name, "ips": sorted(w.ips), "rejected": w.rejected} for w in wildcards],
+            # parents whose wildcard check never got an answer, and the generated names under them that resolved:
+            # real or a wildcard answer, there is no telling
+            "unknown_parents": sorted(result.unknown_parents),
+            "unverified": [ProteusIO._domain_to_json(d) for d in unverified],
         }
 
     def write_resolver_result(self, result: ResolverResult) -> None:

@@ -42,6 +42,11 @@ class Progress:
         self.last_time = self.started
         self.last_lookups = pacer.lookups
 
+    def count(self) -> str:
+        # e.g. "795/1,590 (50%)". Rounded down, so 100% only shows when everything is done; an empty phase is complete
+        percent = self.done * 100 // self.total if self.total else 100
+        return f"{self.done:,}/{self.total:,} ({percent}%)"
+
     def finish(self) -> None:
         self.ended = self.clock()
 
@@ -95,12 +100,36 @@ def merge_wildcards(wildcards: dict[str, WildcardParent], probed: set[str]) -> d
     return top
 
 
+def collapse_wildcards(wildcards: dict[str, WildcardParent], top: dict[str, str]) -> dict[str, WildcardParent]:
+    """Only the top entries, each with the names rejected under every parent merged into it added to its count.
+    Run once, at the end: until then every rejection is counted on the name's own parent, so a merge that changes
+    later (after the re-probe) never moves a count to the wrong entry."""
+    for parent, top_parent in top.items():
+        if top_parent != parent:
+            wildcards[top_parent].rejected += wildcards[parent].rejected
+    return {top_parent: wildcards[top_parent] for top_parent in set(top.values())}
+
+
 @dataclass
 class LookupResult:
     nxdomain: bool
     records: list[DNSRecord]
     answered_types: list[dns.rdatatype.RdataType]
     failed_types: list[dns.rdatatype.RdataType]
+
+@dataclass
+class ProbeRound:
+    """What one round of wildcard probes (wildcard_probes random names under a parent) found out."""
+    ips: set[str]       # every A/AAAA value the probes got; any IP means a wildcard
+    answered: bool      # at least one probe got a clean answer: NXDOMAIN, or every type answered
+
+
+@dataclass
+class PendingParent:
+    name: str
+    failed_rounds: int = 0      # rounds in which every probe failed (timeout, SERVFAIL)
+    finished: bool = False      # has an outcome: wildcard, no wildcard, or unknown
+
 
 @dataclass
 class PendingName:
@@ -182,32 +211,17 @@ class ProteusResolver:
     async def _run_phases(self, sources: dict[str, NameSource], results: ResolverResult, pacer: Pacer, stop: RunStop,
                           console: ProteusConsole.Console, elapsed) -> ResolverResult:
         phases: list[tuple[str, Progress]] = []     # the phases that ran, in order, for the summary line
-        wildcard_for: dict[str, WildcardParent] = {}    # every wildcard parent -> the (merged) entry it belongs to
+        parents: set[str] = set()
+        top: dict[str, str] = {}                        # every wildcard parent -> the parent of the entry it belongs to
+        wildcard_for: dict[str, WildcardParent] = {}    # the same, pointing at the entry itself
+        held: list[PendingName] = []                    # generated names with an IP under an unknown parent, decided after the re-probe
         if self.config.wildcard_detection:
-            parents: set[str] = set()
-            for name in sources:
-                # a name with no labels is the scope entry itself: its parent is outside the scope
-                parsed_name = ProteusHelpers.parse_domain(name, scope=self.config.scope, exclude=self.config.scope_exclude)
-                if parsed_name is None or not parsed_name.labels:
-                    continue
-                parents.add(name.split(".", 1)[1])
-            self._check_scope(parents)
-            probe_queue = asyncio.Queue()
-            for parent in parents:
-                probe_queue.put_nowait(parent)
-            probe_progress = Progress(total=len(parents), pacer=pacer, clock=self.clock)
-            phases.append(("wildcard probing", probe_progress))
-
-            def describe_probing() -> str:
-                merged = len(set(merge_wildcards(results.wildcards, parents).values()))
-                return (f"probing parents: {probe_progress.done:,}/{probe_progress.total:,}, wildcards: {merged:,}, "
-                        f"{probe_progress.lookups_per_second():.1f} lookups/s, {ProteusConsole.format_duration(probe_progress.elapsed())}")
-
-            await self._run_phase(probe_queue, self._probe_worker, describe_probing, probe_progress, console, stop, results, pacer, probe_progress, console)
-            # one wildcard seen at several levels becomes one entry; the rest point to it
-            top = merge_wildcards(results.wildcards, parents)
+            parents = self._parents_to_probe(sources)
+            await self._run_probe_phase(sorted(parents), parents, "probing parents", "wildcard probing", phases, results, pacer, stop, console)
+            # one wildcard seen at several levels becomes one entry; the rest point to it.
+            # Unknown parents are left out: nothing is known about them, so they don't block a merge like a name that exists
+            top = merge_wildcards(results.wildcards, parents - results.unknown_parents)
             wildcard_for = {parent: results.wildcards[top_parent] for parent, top_parent in top.items()}
-            results.wildcards = {top_parent: results.wildcards[top_parent] for top_parent in set(top.values())}
 
         names_checked = 0
         if stop.reason is None:     # a run stopped while probing never starts on the names
@@ -218,27 +232,75 @@ class ProteusResolver:
             phases.append(("resolving", name_progress))
 
             def describe_resolving() -> str:
-                return (f"resolving names: {name_progress.done:,}/{name_progress.total:,}, resolved: {len(results.resolved):,}, "
+                return (f"resolving names: {name_progress.count()}, resolved: {len(results.resolved):,}, "
                         f"without IP: {len(results.exist_without_ip):,}, failed: {self._failed_names(results):,}, "
                         f"{name_progress.lookups_per_second():.1f} lookups/s, {ProteusConsole.format_duration(name_progress.elapsed())}")
 
-            await self._run_phase(name_queue, self._worker, describe_resolving, name_progress, console, stop, results, pacer, name_progress, console, wildcard_for)
+            await self._run_phase(name_queue, self._worker, describe_resolving, name_progress, console, stop, results, pacer, name_progress, console, wildcard_for, held)
             names_checked = name_progress.done
+
+        if stop.reason is None and results.unknown_parents:
+            # a second chance for the parents nobody answered for, long after their first rounds
+            again = sorted(results.unknown_parents)
+            results.unknown_parents = set()     # the probe workers add back the ones that fail again
+            items = await self._run_probe_phase(again, parents, "re-probing parents", "re-probing", phases, results, pacer, stop, console)
+            for item in items:
+                if not item.finished:           # the run stopped before this parent had an outcome
+                    results.unknown_parents.add(item.name)
+            top = merge_wildcards(results.wildcards, parents - results.unknown_parents)
+            wildcard_for = {parent: results.wildcards[top_parent] for parent, top_parent in top.items()}
+
+        # the held names: rejected, kept, or (parent still unknown, or no re-probe because the run stopped) unverified
+        for item in held:
+            self._finalize(item=item, results=results, wildcard_for=wildcard_for)
+        results.wildcards = collapse_wildcards(results.wildcards, top)
 
         results.complete = stop.reason is None
         results.stop_reason = stop.reason
         results.unchecked = len(sources) - names_checked
         rejected = sum(wildcard.rejected for wildcard in results.wildcards.values())
         took = f"{elapsed()} ({describe_phase_times(phases)})"
+        wildcards = f"{len(results.wildcards):,} wildcards ({rejected:,} names rejected)"
+        if results.unknown_parents:     # only mentioned when there is something to report
+            wildcards += f"; {len(results.unknown_parents):,} parents unknown ({len(results.unverified):,} names unverified)"
         if results.stop_reason is None:
             console.info(f"done in {took}: {len(results.resolved):,} of {len(sources):,} names resolved, "
-                         f"{len(results.exist_without_ip):,} without IP, {self._failed_names(results):,} failed; "
-                         f"{len(results.wildcards):,} wildcards ({rejected:,} names rejected)")
+                         f"{len(results.exist_without_ip):,} without IP, {self._failed_names(results):,} failed; {wildcards}")
         else:
             console.info(f"stopped ({results.stop_reason.value}) after {took}: {names_checked:,} of {len(sources):,} names checked, "
                          f"{results.unchecked:,} not checked; {len(results.resolved):,} resolved, {len(results.exist_without_ip):,} without IP, "
-                         f"{self._failed_names(results):,} failed; {len(results.wildcards):,} wildcards ({rejected:,} names rejected)")
+                         f"{self._failed_names(results):,} failed; {wildcards}")
         return results
+
+    def _parents_to_probe(self, sources: dict[str, NameSource]) -> set[str]:
+        parents: set[str] = set()
+        for name in sources:
+            # a name with no labels is the scope entry itself: its parent is outside the scope
+            parsed_name = ProteusHelpers.parse_domain(name, scope=self.config.scope, exclude=self.config.scope_exclude)
+            if parsed_name is None or not parsed_name.labels:
+                continue
+            parents.add(name.split(".", 1)[1])
+        self._check_scope(parents)
+        return parents
+
+    async def _run_probe_phase(self, to_probe: list[str], parents: set[str], status: str, label: str, phases: list[tuple[str, Progress]],
+                               results: ResolverResult, pacer: Pacer, stop: RunStop, console: ProteusConsole.Console) -> list[PendingParent]:
+        # probes to_probe (all parents, or the unknown ones again); parents is every parent of the run, for the merged wildcard count
+        items = [PendingParent(name=parent) for parent in to_probe]
+        queue = asyncio.Queue()
+        for item in items:
+            queue.put_nowait(item)
+        progress = Progress(total=len(items), pacer=pacer, clock=self.clock)
+        phases.append((label, progress))
+
+        def describe() -> str:
+            merged = len(set(merge_wildcards(results.wildcards, parents - results.unknown_parents).values()))
+            unknown = f"unknown parents: {len(results.unknown_parents):,}, " if results.unknown_parents else ""
+            return (f"{status}: {progress.count()}, wildcards: {merged:,}, {unknown}"
+                    f"{progress.lookups_per_second():.1f} lookups/s, {ProteusConsole.format_duration(progress.elapsed())}")
+
+        await self._run_phase(queue, self._probe_worker, describe, progress, console, stop, results, pacer, progress, console)
+        return items
 
     @staticmethod
     def _failed_names(results: ResolverResult) -> int:
@@ -271,7 +333,7 @@ class ProteusResolver:
             raise ValueError(f"refusing to resolve {len(outside)} names outside the scope {self.config.scope} (excluded: {self.config.scope_exclude}), for example {outside[:5]}")
 
     async def _worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer, progress: Progress, console: ProteusConsole.Console,
-                      wildcard_for: dict[str, WildcardParent] | None = None) -> None:
+                      wildcard_for: dict[str, WildcardParent] | None = None, held: list[PendingName] | None = None) -> None:
         while True:
             item = await queue.get()
             try:
@@ -281,7 +343,7 @@ class ProteusResolver:
                     if not item.answered:
                         progress.done += 1
                         continue
-                    self._finalize(item=item, results=results, wildcard_for=wildcard_for)
+                    self._finalize(item=item, results=results, wildcard_for=wildcard_for, held=held)
                     progress.done += 1
                     continue
                 for record in result.records:
@@ -301,7 +363,7 @@ class ProteusResolver:
                 if item.remaining_types:
                     queue.put_nowait(item=item)
                 else:
-                    self._finalize(item=item, results=results, wildcard_for=wildcard_for)
+                    self._finalize(item=item, results=results, wildcard_for=wildcard_for, held=held)
                     progress.done += 1
             except Exception as e:
                 progress.done += 1      # the name is lost, but the count has to reach the total
@@ -311,15 +373,30 @@ class ProteusResolver:
 
     async def _probe_worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer, progress: Progress, console: ProteusConsole.Console) -> None:
         while True:
-            parent = await queue.get()
+            item = await queue.get()
             try:
-                wildcard = await self._probe_parent(parent, pacer)
-                if wildcard is not None:
-                    results.wildcards[parent] = wildcard
+                probe_round = await self._probe_parent(item.name, pacer)
+                if probe_round.ips:
+                    results.wildcards[item.name] = WildcardParent(name=item.name, ips=probe_round.ips, rejected=0)
+                    item.finished = True
+                elif probe_round.answered:
+                    item.finished = True    # no wildcard
+                else:
+                    # every probe failed: try again later from the back of the queue, or give up at the limit
+                    item.failed_rounds += 1
+                    if item.failed_rounds >= self.config.resolver_max_attempts:
+                        results.unknown_parents.add(item.name)
+                        item.finished = True
+                    else:
+                        queue.put_nowait(item)
             except Exception as e:
-                console.error(f"probe worker failed on {parent}: {e!r}")
+                # a bug won't go away by waiting, so no retry: the parent is unknown
+                results.unknown_parents.add(item.name)
+                item.finished = True
+                console.error(f"probe worker failed on {item.name}: {e!r}")
             finally:
-                progress.done += 1
+                if item.finished:
+                    progress.done += 1
                 queue.task_done()
 
     async def _run_workers(self, queue: asyncio.Queue, worker, stop: RunStop, *args) -> None:
@@ -378,21 +455,33 @@ class ProteusResolver:
                     pacer.record(got_answer)
         return LookupResult(nxdomain=False, records=records, answered_types=answered_types, failed_types=failed_types)
 
-    def _finalize(self, item: PendingName, results: ResolverResult, wildcard_for: dict[str, WildcardParent] | None = None) -> None:
-        # wildcard_for maps every wildcard parent to the merged entry it belongs to; without it, results.wildcards is used as is
+    def _finalize(self, item: PendingName, results: ResolverResult, wildcard_for: dict[str, WildcardParent] | None = None,
+                  held: list[PendingName] | None = None) -> None:
+        # wildcard_for maps every wildcard parent to the merged entry it belongs to; without it, results.wildcards is used as is.
+        # held collects names whose parent is unknown, to be decided after the re-probe; without it, they go to unverified
         wildcards = results.wildcards if wildcard_for is None else wildcard_for
         ips = set()
         for record in item.records:
             if record.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA):
                 ips.add(record.value)
+        unverified = False
         # a wildcard never answers for a name that exists, so only generated names can be wildcard answers
-        if item.source == NameSource.GENERATED:
+        if item.source == NameSource.GENERATED and ips:
             parent = item.name.partition(".")[2]
-            wildcard = wildcards.get(parent)
-            if wildcard is not None and ips and ips.issubset(wildcard.ips):
-                wildcard.rejected += 1
-                return
-        if any(r.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA) for r in item.records):
+            if parent in results.unknown_parents:
+                if held is not None:
+                    held.append(item)
+                    return
+                unverified = True
+            else:
+                wildcard = wildcards.get(parent)
+                if wildcard is not None and ips.issubset(wildcard.ips):
+                    # compared against the merged entry, counted on the name's own parent (added up in collapse_wildcards)
+                    results.wildcards[parent].rejected += 1
+                    return
+        if unverified:
+            results.unverified.append(ResolvedDomain(name=item.name, source=item.source, records=item.records))
+        elif any(r.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA) for r in item.records):
             results.resolved.append(ResolvedDomain(name=item.name, source=item.source, records=item.records))
         elif item.answered:
             results.exist_without_ip.append(ResolvedDomain(name=item.name, source=item.source, records=item.records))
@@ -406,15 +495,19 @@ class ProteusResolver:
             probe_names.append(f"{''.join(random.choices(chars, k=self.config.wildcard_probe_length))}.{parent}")
         return probe_names
 
-    async def _probe_parent(self, parent: str, pacer: Pacer | None = None) -> WildcardParent | None:
+    async def _probe_parent(self, parent: str, pacer: Pacer | None = None) -> ProbeRound:
+        # one round: fresh random names, every IP collected, and whether any probe got a clean answer
         probe_names = self._create_wildcard_probe_names(parent)
         ips: set[str] = set()
+        answered = False
         probe_types = [probe_type for probe_type in self.rtypes if probe_type in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA)]
         for probe_name in probe_names:
             result = await self._lookup(probe_name, probe_types, pacer)
             for record in result.records:
                 if record.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA):
                     ips.add(record.value)
-        if ips:
-            return WildcardParent(name=parent, ips=ips, rejected=0)
-        return None
+            # NXDOMAIN proves there is no wildcard. Without it, every type has to be answered: an IPv6-only
+            # wildcard answers A with "no answer", so an A answer with a failed AAAA proves nothing
+            if result.nxdomain or not result.failed_types:
+                answered = True
+        return ProbeRound(ips=ips, answered=answered)

@@ -7,7 +7,7 @@ import dns.resolver
 import dns.exception
 import dns.rrset
 from ProteusConfig import ProteusConfig
-from ProteusResolver import ProteusResolver, PendingName
+from ProteusResolver import ProteusResolver, PendingName, ProbeRound
 from ProteusResults import DNSRecord, ResolverResult, WildcardParent, NameSource
 
 # These tests never send DNS traffic: every ProteusResolver gets a FakeResolver instead of
@@ -900,26 +900,41 @@ def probe(parent, plan, monkeypatch, **settings):
     return asyncio.run(resolver._probe_parent(parent))
 
 
+NO_WILDCARD = ProbeRound(ips=set(), answered=True)
+FAILED_ROUND = ProbeRound(ips=set(), answered=False)
+
+
 def test_no_wildcard_when_every_probe_is_nxdomain(monkeypatch):
-    assert probe("example.com", {}, monkeypatch) is None
+    assert probe("example.com", {}, monkeypatch) == NO_WILDCARD
 
 
 def test_no_wildcard_when_probes_exist_without_ip(monkeypatch):
     # known gap: a wildcard without A/AAAA (e.g. only TXT) is not detected
     plan = {f"p{i}.example.com": {"A": "noanswer", "AAAA": "noanswer"} for i in range(PROBES)}
-    assert probe("example.com", plan, monkeypatch) is None
+    assert probe("example.com", plan, monkeypatch) == NO_WILDCARD
 
 
-def test_a_probe_that_times_out_counts_as_no_wildcard(monkeypatch):
-    # known gap: a timeout is not retried, so a slow wildcard is missed
+def test_a_round_where_every_probe_times_out_is_a_failed_round(monkeypatch):
     plan = {f"p{i}.example.com": {"A": "timeout"} for i in range(PROBES)}
-    assert probe("example.com", plan, monkeypatch) is None
+    assert probe("example.com", plan, monkeypatch) == FAILED_ROUND
+
+
+def test_one_nxdomain_among_timeouts_proves_there_is_no_wildcard(monkeypatch):
+    plan = {f"p{i}.example.com": {"A": "timeout"} for i in range(PROBES)}
+    plan["p1.example.com"] = {"A": "nxdomain"}
+    assert probe("example.com", plan, monkeypatch) == NO_WILDCARD
+
+
+@pytest.mark.parametrize("kinds", [{"A": "noanswer", "AAAA": "timeout"}, {"A": "noanswer", "AAAA": "servfail"}])
+def test_an_a_answer_with_a_failed_aaaa_proves_nothing(monkeypatch, kinds):
+    # an IPv6-only wildcard answers A with "no answer": only the AAAA answer would have shown it
+    plan = {f"p{i}.example.com": kinds for i in range(PROBES)}
+    assert probe("example.com", plan, monkeypatch) == FAILED_ROUND
 
 
 def test_a_wildcard_is_returned_with_its_ip(monkeypatch):
     plan = {f"p{i}.example.com": {"A": "hit", "AAAA": "noanswer"} for i in range(PROBES)}
-    wildcard = probe("example.com", plan, monkeypatch)
-    assert wildcard == WildcardParent(name="example.com", ips={"192.0.2.1"}, rejected=0)
+    assert probe("example.com", plan, monkeypatch) == ProbeRound(ips={"192.0.2.1"}, answered=True)
 
 
 def test_one_answering_probe_is_enough(monkeypatch):
@@ -1148,8 +1163,11 @@ def test_a_broken_probe_is_reported_and_the_run_goes_on(capsys):
     plan = all_hit(["a.example.com"])
     resolver = make_resolver(plan, wildcards={"example.com": {"A": "bug"}})
     result = resolve_with_deadline(resolver, list(plan))
-    assert [d.name for d in result.resolved] == ["a.example.com"]
+    # the parent is unknown (a bug proves nothing), so the generated name can't be confirmed
+    assert [d.name for d in result.unverified] == ["a.example.com"]
+    assert result.resolved == []
     assert result.wildcards == {}
+    assert result.unknown_parents == {"example.com"}
     assert "probe worker failed on example.com" in capsys.readouterr().err
 
 
@@ -1158,9 +1176,10 @@ def test_a_bug_on_every_probe_still_finishes(capsys):
     names = [f"a.p{i}.example.com" for i in range(WORKERS * 2)]
     wildcards = {f"p{i}.example.com": {"A": "bug"} for i in range(WORKERS * 2)}
     result = resolve_with_deadline(make_resolver(all_hit(names), wildcards=wildcards), names)
-    assert len(result.resolved) == len(names)
+    assert len(result.unverified) == len(names)
     lines = capsys.readouterr().err.splitlines()
-    assert sum(line.startswith("probe worker failed") for line in lines) == len(names)
+    # every parent fails once while probing and once more in the re-probe
+    assert sum(line.startswith("probe worker failed") for line in lines) == 2 * len(names)
 
 
 def test_probing_never_runs_above_the_worker_count():
@@ -1560,8 +1579,8 @@ def test_each_phase_ends_with_its_final_status_line(capsys):
     lines = err_lines(capsys)
     probing = [line for line in lines if line.startswith("probing parents:")]
     resolving = [line for line in lines if line.startswith("resolving names:")]
-    assert probing[-1].startswith("probing parents: 2/2, wildcards: 0, ")
-    assert resolving[-1].startswith("resolving names: 3/3, resolved: 1, without IP: 1, failed: 0, ")
+    assert probing[-1].startswith("probing parents: 2/2 (100%), wildcards: 0, ")
+    assert resolving[-1].startswith("resolving names: 3/3 (100%), resolved: 1, without IP: 1, failed: 0, ")
     assert lines.index(probing[-1]) < lines.index(resolving[-1])
 
 
@@ -1644,7 +1663,7 @@ def test_a_status_line_appears_every_interval(capsys, monkeypatch):
     assert len(resolving) >= 3                       # several on the way, plus the final one
     counts = [int(line.split()[2].split("/")[0]) for line in resolving]
     assert counts == sorted(counts)                 # the count only goes up
-    assert resolving[-1].startswith("resolving names: 10/10")
+    assert resolving[-1].startswith("resolving names: 10/10 (100%)")
 
 
 def test_done_reaches_the_total_whatever_happens_to_the_names(capsys):
@@ -1657,7 +1676,7 @@ def test_done_reaches_the_total_whatever_happens_to_the_names(capsys):
     }
     make_resolver(plan, wildcard_detection=False).resolve_all(list(plan))
     resolving = [line for line in err_lines(capsys) if line.startswith("resolving names:")]
-    assert resolving[-1].startswith("resolving names: 5/5, ")
+    assert resolving[-1].startswith("resolving names: 5/5 (100%), ")
 
 
 def test_failed_counts_names_not_record_types(capsys):
@@ -1672,7 +1691,7 @@ def test_the_probe_count_includes_broken_probes(capsys):
     names = ["a.p1.example.com", "a.p2.example.com"]
     resolver = make_resolver(all_hit(names), wildcards={"p1.example.com": {"A": "bug"}})
     resolver.resolve_all(names)
-    assert any(line.startswith("probing parents: 2/2,") for line in err_lines(capsys))
+    assert any(line.startswith("probing parents: 2/2 (100%),") for line in err_lines(capsys))
 
 
 class StepClock:
@@ -1694,6 +1713,30 @@ def test_progress_measures_lookups_per_second_since_the_last_line():
     clock.now += 5
     pacer.lookups += 10
     assert progress.lookups_per_second() == 2
+
+
+@pytest.mark.parametrize("done, total, shown", [
+    (0, 1_590, "0/1,590 (0%)"),
+    (795, 1_590, "795/1,590 (50%)"),
+    (1_589, 1_590, "1,589/1,590 (99%)"),    # rounded down: 100% only when everything is done
+    (1_590, 1_590, "1,590/1,590 (100%)"),
+    (0, 0, "0/0 (100%)"),                   # nothing to do is done, and no division by zero
+])
+def test_progress_count_shows_the_percentage(done, total, shown):
+    progress = Progress(total=total, pacer=SimpleNamespace(lookups=0), clock=StepClock())
+    progress.done = done
+    assert progress.count() == shown
+
+
+def test_the_percentage_goes_up_on_the_status_lines(capsys, monkeypatch):
+    # a slow run with one worker: the lines on the way show the percentage climbing
+    monkeypatch.setattr(resolver_module, "PROGRESS_INTERVAL", 0.02)
+    names = [f"n{i}.example.com" for i in range(10)]
+    make_resolver(all_hit(names), delay=0.01, resolver_workers=1, wildcard_detection=False).resolve_all(names)
+    resolving = [line for line in err_lines(capsys) if line.startswith("resolving names:")]
+    percents = [int(line.split("(")[1].split("%")[0]) for line in resolving]
+    assert percents == sorted(percents) and percents[-1] == 100
+    assert any(percent < 100 for percent in percents)
 
 
 def test_progress_rate_without_time_passing_is_zero():
@@ -1915,7 +1958,7 @@ def test_a_bug_in_a_lookup_is_not_counted_by_the_pacer(recording_pacer):
 
 # --- merging a wildcard seen at several levels ---
 
-from ProteusResolver import merge_wildcards, nearest_probed_ancestor
+from ProteusResolver import merge_wildcards, nearest_probed_ancestor, collapse_wildcards
 
 
 def wc(name, *last_octets, rejected=0):
@@ -1978,12 +2021,14 @@ def test_no_merge_across_a_probed_name_that_is_not_a_wildcard():
 def test_finalize_rejects_against_the_entry_a_parent_was_merged_into():
     # account.wild's own probes only saw .1; the top entry saw .1 and .2, and that is what counts
     top = wc("wild.example.com", 1, 2)
-    results = empty_results({top.name: top})
+    own = wc("account.wild.example.com", 1)
+    results = empty_results({top.name: top, own.name: own})
     item = pending([ip_record(A, "192.0.2.2", owner="x.account.wild.example.com")], answered=True, name="x.account.wild.example.com")
     wildcard_for = {"wild.example.com": top, "account.wild.example.com": top}
     ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(item, results, wildcard_for)
     assert results.resolved == []
-    assert top.rejected == 1
+    # counted on the name's own parent; collapse_wildcards adds it to the top at the end of the run
+    assert (own.rejected, top.rejected) == (1, 0)
 
 
 # AAAA timing out and then giving NXDOMAIN on the retry takes the worker's other way to _finalize
@@ -1996,7 +2041,7 @@ def test_a_run_lists_one_wildcard_seen_at_three_levels_once(capsys, aaaa):
     assert result.wildcards == {"wild.example.com": wc("wild.example.com", 1, rejected=4)}
     assert result.resolved == []
     lines = err_lines(capsys)
-    assert [line for line in lines if line.startswith("probing parents:")][-1].startswith("probing parents: 3/3, wildcards: 1, ")
+    assert [line for line in lines if line.startswith("probing parents:")][-1].startswith("probing parents: 3/3 (100%), wildcards: 1, ")
     assert lines[-1].endswith("; 1 wildcards (4 names rejected)")
 
 
@@ -2036,3 +2081,239 @@ def test_a_run_stopped_while_probing_still_merges(signal_safety_net):
     result = resolver.resolve_all(names)
     assert result.stop_reason == StopReason.INTERRUPTED
     assert result.wildcards == {"wild.example.com": wc("wild.example.com", 1)}
+
+
+# --- probe failures: failed rounds, the back of the queue, unknown parents ---
+
+class FlakyParents(FakeResolver):
+    """Probes directly under a parent in failing time out: the first n probe queries, or all of them (None).
+    Names passed to the run (names) are never treated as probes."""
+
+    def __init__(self, *args, names=(), failing=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.names = set(names)
+        self.failing = failing or {}
+        self.probe_queries = {}
+
+    async def resolve(self, name, rtype):
+        parent = name.partition(".")[2]
+        if name not in self.names and parent in self.failing:
+            count = self.probe_queries.get(parent, 0)
+            self.probe_queries[parent] = count + 1
+            limit = self.failing[parent]
+            if limit is None or count < limit:
+                self.asked.append((name, rtype))
+                raise dns.exception.Timeout()
+        return await super().resolve(name, rtype)
+
+
+def run_flaky(names, failing, plan=None, wildcards=None, **settings):
+    resolver = make_resolver(plan or {}, **settings)
+    resolver.resolver = FlakyParents(plan or {}, names=names, failing=failing, wildcards=wildcards)
+    return resolver.resolve_all(names), resolver.resolver
+
+
+WILD = {"wild.example.com": {"A": "hit", "AAAA": "noanswer"}}
+
+
+def test_a_parent_whose_first_round_fails_is_probed_again():
+    # the first round: every probe times out (one A query each); the second round finds the wildcard
+    names = ["guess.wild.example.com"]
+    result, fake = run_flaky(names, failing={"wild.example.com": PROBES}, wildcards=WILD)
+    assert set(result.wildcards) == {"wild.example.com"}
+    assert result.unknown_parents == set()
+    assert result.wildcards["wild.example.com"].rejected == 1
+
+
+def test_a_parent_that_keeps_failing_is_unknown_after_the_limit():
+    names = ["guess.wild.example.com"]
+    result, fake = run_flaky(names, failing={"wild.example.com": None}, wildcards=WILD, resolver_max_attempts=2)
+    assert result.unknown_parents == {"wild.example.com"}
+    assert result.wildcards == {}
+    assert fake.probe_queries["wild.example.com"] == 2 * 2 * PROBES     # two rounds while probing, two more in the re-probe
+
+
+def test_a_failed_parent_goes_to_the_back_of_the_queue():
+    # one worker: after p0's failed round, every other parent is probed before p0 again
+    names = [f"a.p{i}.example.com" for i in range(5)]
+    result, fake = run_flaky(names, failing={"p0.example.com": PROBES}, resolver_workers=1, resolver_rtypes=["A"])
+    probe_parents = [asked.partition(".")[2] for asked, _ in fake.asked if asked not in names]
+    p0_rounds = [i for i, parent in enumerate(probe_parents) if parent == "p0.example.com"]
+    second_round_starts = p0_rounds[PROBES]
+    others = {parent for parent in probe_parents[:second_round_starts] if parent != "p0.example.com"}
+    assert others == {f"p{i}.example.com" for i in range(1, 5)}
+    assert result.unknown_parents == set()
+
+
+def test_a_bug_while_probing_makes_the_parent_unknown_without_a_retry(capsys):
+    names = ["a.p1.example.com"]
+    resolver = make_resolver(all_hit(names), wildcards={"p1.example.com": {"A": "bug"}})
+    result = resolver.resolve_all(names)
+    assert result.unknown_parents == {"p1.example.com"}
+    assert len(probes_asked(resolver.resolver, names)) == 2     # one round while probing, one in the re-probe
+    assert "probe worker failed on p1.example.com" in capsys.readouterr().err
+
+
+def test_merging_walks_past_an_unknown_parent():
+    # account.wild's probes always fail: unknown is not "exists", so b.account.wild still merges into wild
+    names = ["guess.wild.example.com", "y.account.wild.example.com", "a.b.account.wild.example.com"]
+    result, _ = run_flaky(names, failing={"account.wild.example.com": None}, wildcards=WILD)
+    assert result.unknown_parents == {"account.wild.example.com"}
+    assert set(result.wildcards) == {"wild.example.com"}
+
+
+def test_the_status_line_shows_unknown_parents_only_when_there_are_some(capsys):
+    names = ["a.p1.example.com", "a.p2.example.com"]
+    run_flaky(names, failing={"p1.example.com": None})
+    probing = [line for line in err_lines(capsys) if line.startswith("probing parents:")]
+    assert probing[-1].startswith("probing parents: 2/2 (100%), wildcards: 0, unknown parents: 1, ")
+    run_flaky(names, failing={})
+    probing = [line for line in err_lines(capsys) if line.startswith("probing parents:")]
+    assert "unknown parents" not in probing[-1]
+
+
+# --- probe failures: holding names back and the re-probe ---
+
+MAX = 3                                 # resolver_max_attempts default
+UNKNOWN_WHILE_PROBING = MAX * PROBES    # probe queries that time out: every round of the probe phase
+
+
+def test_a_parent_that_answers_at_the_re_probe_as_a_wildcard_gets_its_held_names_rejected(capsys):
+    names = ["guess.wild.example.com"]
+    result, _ = run_flaky(names, failing={"wild.example.com": UNKNOWN_WHILE_PROBING}, wildcards=WILD)
+    assert result.wildcards == {"wild.example.com": wc("wild.example.com", 1, rejected=1)}
+    assert (result.resolved, result.unverified, result.unknown_parents) == ([], [], set())
+    lines = err_lines(capsys)
+    assert [line for line in lines if line.startswith("re-probing parents:")][-1].startswith("re-probing parents: 1/1 (100%), wildcards: 1, ")
+    assert "re-probing): " in lines[-1]
+
+
+def test_a_parent_that_answers_at_the_re_probe_without_a_wildcard_gets_its_held_names_kept():
+    names = ["a.p1.example.com"]
+    result, _ = run_flaky(names, failing={"p1.example.com": UNKNOWN_WHILE_PROBING}, plan=all_hit(names))
+    assert [d.name for d in result.resolved] == ["a.p1.example.com"]
+    assert (result.unverified, result.unknown_parents, result.wildcards) == ([], set(), {})
+
+
+def test_a_parent_still_unknown_after_the_re_probe_puts_its_names_in_unverified():
+    names = ["a.p1.example.com", "gone.p1.example.com", "noip.p1.example.com"]
+    plan = all_hit(["a.p1.example.com"]) | {"gone.p1.example.com": {"A": "nxdomain"}, "noip.p1.example.com": {"A": "noanswer", "AAAA": "noanswer"}}
+    result, _ = run_flaky(names, failing={"p1.example.com": None}, plan=plan)
+    assert result.unknown_parents == {"p1.example.com"}
+    assert [d.name for d in result.unverified] == ["a.p1.example.com"]
+    # only names with an IP can be wildcard answers: without one, or gone, they end up where they always do
+    assert [d.name for d in result.exist_without_ip] == ["noip.p1.example.com"]
+    assert result.resolved == []
+
+
+def test_known_names_under_an_unknown_parent_are_placed_as_usual():
+    plan = all_hit(["a.p1.example.com"])
+    resolver = make_resolver(plan)
+    resolver.resolver = FlakyParents(plan, names=list(plan), failing={"p1.example.com": None})
+    result = resolver.resolve_all([], input_names=["a.p1.example.com"])
+    assert [d.name for d in result.resolved] == ["a.p1.example.com"]
+    assert result.unverified == []
+
+
+def test_a_wildcard_found_at_the_re_probe_takes_in_the_entries_below_it():
+    # wild is unknown while probing, so account.wild (seeing *.wild) is its own entry and rejects 2 names;
+    # the re-probe finds wild, account.wild merges into it, and its count goes along
+    names = ["guess.wild.example.com", "x.account.wild.example.com", "y.account.wild.example.com"]
+    result, _ = run_flaky(names, failing={"wild.example.com": UNKNOWN_WHILE_PROBING}, wildcards=WILD)
+    assert result.wildcards == {"wild.example.com": wc("wild.example.com", 1, rejected=3)}
+
+
+def test_counts_follow_a_merge_that_comes_apart_after_the_re_probe():
+    # u.wild exists (real.u.wild is in the plan) but is unknown while probing, so d.u.wild (its own *.d.u.wild,
+    # same IP as *.wild) is merged into wild past it. The re-probe finds u.wild without a wildcard: it blocks *.wild,
+    # so d.u.wild becomes its own entry, and the name rejected under it is counted there, not on wild
+    plan = {"real.u.wild.example.com": {"A": "other_hit", "AAAA": "noanswer"}}
+    wildcards = {"wild.example.com": {"A": "hit", "AAAA": "noanswer"}, "d.u.wild.example.com": {"A": "hit", "AAAA": "noanswer"}}
+    names = ["guess.wild.example.com", "x.d.u.wild.example.com", "real.u.wild.example.com"]
+    result, _ = run_flaky(names, failing={"u.wild.example.com": UNKNOWN_WHILE_PROBING}, plan=plan, wildcards=wildcards)
+    assert result.wildcards == wildcards_of(wc("wild.example.com", 1, rejected=1), wc("d.u.wild.example.com", 1, rejected=1))
+    assert [d.name for d in result.resolved] == ["real.u.wild.example.com"]     # held, then kept: u.wild has no wildcard
+
+
+def test_collapse_adds_the_counts_into_the_top_entry_once():
+    wildcards = wildcards_of(wc("wild.example.com", 1, rejected=2), wc("a.wild.example.com", 1, rejected=3), wc("b.a.wild.example.com", 1, rejected=4))
+    top = merge_wildcards(wildcards, set(wildcards))
+    assert collapse_wildcards(wildcards, top) == {"wild.example.com": wc("wild.example.com", 1, rejected=9)}
+
+
+class StopsOnName(FlakyParents):
+    """Presses Ctrl-C when stop_name is asked (a name), or on the nth probe query under stop_parent."""
+
+    def __init__(self, *args, stop_name=None, stop_parent=None, stop_at=0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.stop_name, self.stop_parent, self.stop_at = stop_name, stop_parent, stop_at
+
+    async def resolve(self, name, rtype):
+        parent = name.partition(".")[2]
+        if name == self.stop_name or (name not in self.names and parent == self.stop_parent
+                                      and self.probe_queries.get(parent, 0) == self.stop_at):
+            os.kill(os.getpid(), signal.SIGINT)
+            await asyncio.sleep(10)     # cancelled when the run stops
+        return await super().resolve(name, rtype)
+
+
+def test_a_run_stopped_before_the_re_probe_puts_the_held_names_in_unverified(signal_safety_net, capsys):
+    # one worker, so a.p1 is finished (and held) before stop.example.com is asked
+    names = ["a.p1.example.com", "stop.example.com"]
+    plan = all_hit(names)
+    resolver = make_resolver(plan, resolver_workers=1)
+    resolver.resolver = StopsOnName(plan, names=names, failing={"p1.example.com": None}, stop_name="stop.example.com")
+    result = resolver.resolve_all(names)
+    assert result.stop_reason == StopReason.INTERRUPTED
+    assert [d.name for d in result.unverified] == ["a.p1.example.com"]
+    assert result.unknown_parents == {"p1.example.com"}
+    assert not any(line.startswith("re-probing parents:") for line in err_lines(capsys))
+
+
+def test_a_run_stopped_during_the_re_probe_keeps_unfinished_parents_unknown(signal_safety_net, capsys):
+    # p1's probes fail throughout probing; the first re-probe query presses Ctrl-C
+    names = ["a.p1.example.com"]
+    plan = all_hit(names)
+    resolver = make_resolver(plan)
+    resolver.resolver = StopsOnName(plan, names=names, failing={"p1.example.com": None},
+                                    stop_parent="p1.example.com", stop_at=UNKNOWN_WHILE_PROBING)
+    result = resolver.resolve_all(names)
+    assert result.stop_reason == StopReason.INTERRUPTED
+    assert result.unknown_parents == {"p1.example.com"}
+    assert [d.name for d in result.unverified] == ["a.p1.example.com"]
+    assert "re-probing): " in err_lines(capsys)[-1]
+
+
+def test_there_is_no_re_probe_without_unknown_parents(capsys):
+    names = ["a.p1.example.com"]
+    run_flaky(names, failing={}, plan=all_hit(names))
+    lines = err_lines(capsys)
+    assert not any(line.startswith("re-probing parents:") for line in lines)
+    assert "re-probing" not in lines[-1]
+
+
+# --- probe failures: the summary line ---
+
+def test_the_summary_reports_unknown_parents_and_unverified_names(capsys):
+    names = ["a.p1.example.com", "b.p1.example.com", "a.p2.example.com"]
+    run_flaky(names, failing={"p1.example.com": None, "p2.example.com": None}, plan=all_hit(names))
+    assert err_lines(capsys)[-1].endswith("; 0 wildcards (0 names rejected); 2 parents unknown (3 names unverified)")
+
+
+def test_the_summary_leaves_unknown_parents_out_when_there_are_none(capsys):
+    names = ["a.p1.example.com"]
+    run_flaky(names, failing={}, plan=all_hit(names))
+    summary = err_lines(capsys)[-1]
+    assert summary.endswith("; 0 wildcards (0 names rejected)")
+    assert "unknown" not in summary
+
+
+def test_a_stopped_summary_reports_unknown_parents_too(signal_safety_net, capsys):
+    names = ["a.p1.example.com", "stop.example.com"]
+    plan = all_hit(names)
+    resolver = make_resolver(plan, resolver_workers=1)
+    resolver.resolver = StopsOnName(plan, names=names, failing={"p1.example.com": None}, stop_name="stop.example.com")
+    resolver.resolve_all(names)
+    summary = err_lines(capsys)[-1]
+    assert summary.startswith("stopped (interrupted) after ")
+    assert summary.endswith("; 1 parents unknown (1 names unverified)")

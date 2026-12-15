@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import dns.rdatatype
 
@@ -46,3 +46,5 @@ class ResolverResult:
     complete: bool = True                   # False when the run was stopped before every name was checked
     stop_reason: StopReason | None = None
     unchecked: int = 0                      # names never finished because the run stopped
+    unknown_parents: set[str] = field(default_factory=set)    # parents whose wildcard probes never got an answer
+    unverified: list[ResolvedDomain] = field(default_factory=list)  # generated names with an IP under an unknown parent: real or wildcard, can't tell
