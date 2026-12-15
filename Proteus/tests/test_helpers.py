@@ -1,6 +1,6 @@
 import pytest
 from dataclasses import FrozenInstanceError
-from ProteusHelpers import is_valid_domain, Domain, parse_domain, parse_domain_set
+from ProteusHelpers import is_valid_domain, Domain, parse_domain, parse_domain_set, clean_scope_entry, covers, scope_apex, is_excluded, in_scope
 
 
 def make_domain(length):
@@ -206,3 +206,159 @@ def test_parse_set_merges_duplicates():
 
 def test_parse_set_of_nothing_is_empty():
     assert parse_domain_set(set()) == set()
+
+
+# --- scope: clean_scope_entry ---
+
+@pytest.mark.parametrize("entry, clean", [
+    ("example.com", "example.com"),
+    ("*.example.com", "example.com"),
+    (" *.Example.COM. ", "example.com"),
+    ("Shop.Example.com", "shop.example.com"),
+    ("teapot491.messwithdns.com.", "teapot491.messwithdns.com"),
+])
+def test_clean_scope_entry(entry, clean):
+    assert clean_scope_entry(entry) == clean
+
+
+def test_clean_scope_entry_only_removes_a_leading_wildcard():
+    # a * anywhere else is left alone, so the config check rejects it as an invalid domain
+    assert clean_scope_entry("api.*.example.com") == "api.*.example.com"
+
+
+# --- scope: covers ---
+
+@pytest.mark.parametrize("entry, name, expected", [
+    ("example.com", "example.com", True),            # the entry itself
+    ("example.com", "api.example.com", True),        # a child
+    ("example.com", "a.b.example.com", True),        # a grandchild
+    ("example.com", "badexample.com", False),        # same ending, but not a child: the dot matters
+    ("api.example.com", "example.com", False),       # a parent is not covered
+    ("example.com", "example.com.evil.net", False),
+    ("example.com", "example.net", False),
+])
+def test_covers(entry, name, expected):
+    assert covers(entry, name) is expected
+
+
+# --- scope: scope_apex ---
+
+def test_scope_apex_is_the_matching_entry():
+    assert scope_apex("api.shop.example.com", ["other.com", "shop.example.com"]) == "shop.example.com"
+
+
+def test_scope_apex_picks_the_broadest_of_overlapping_entries():
+    # everything below example.com is in scope anyway, so it is the apex
+    assert scope_apex("api.shop.example.com", ["shop.example.com", "example.com"]) == "example.com"
+
+
+def test_scope_apex_is_none_outside_every_entry():
+    assert scope_apex("api.example.net", ["example.com", "shop.example.org"]) is None
+
+
+# --- scope: is_excluded and in_scope ---
+
+def test_nothing_is_excluded_without_exclusions():
+    assert is_excluded("corp.example.com", None) is False
+    assert is_excluded("corp.example.com", []) is False
+
+
+@pytest.mark.parametrize("name", ["corp.example.com", "vpn.corp.example.com"])
+def test_an_exclusion_covers_itself_and_its_children(name):
+    assert is_excluded(name, ["corp.example.com"])
+
+
+@pytest.mark.parametrize("name", ["example.com", "api.example.com", "notcorp.example.com"])
+def test_an_exclusion_does_not_cover_parents_or_siblings(name):
+    assert not is_excluded(name, ["corp.example.com"])
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("example.com", True),
+    ("api.example.com", True),
+    ("corp.example.com", False),
+    ("vpn.corp.example.com", False),
+    ("example.net", False),
+])
+def test_in_scope_with_scope_and_exclusions(name, expected):
+    assert in_scope(name, ["example.com"], ["corp.example.com"]) is expected
+
+
+def test_in_scope_without_a_scope_only_checks_exclusions():
+    assert in_scope("anything.example.net")
+    assert not in_scope("corp.example.com", None, ["corp.example.com"])
+
+
+# --- scope: parse_domain with a scope ---
+
+MESSWITHDNS = ["teapot491.messwithdns.com"]
+
+
+def test_scope_entry_becomes_the_apex():
+    d = parse_domain("sub1.teapot491.messwithdns.com", scope=MESSWITHDNS)
+    assert d == Domain(labels=("sub1",), domain="teapot491", suffix="messwithdns.com")
+    assert d.apex == "teapot491.messwithdns.com"
+    assert d.fqdn == "sub1.teapot491.messwithdns.com"
+
+
+def test_without_a_scope_the_same_name_has_the_public_suffix_apex():
+    # the reason scope exists: here teapot491 is just a label, free to be permuted
+    assert parse_domain("sub1.teapot491.messwithdns.com").apex == "messwithdns.com"
+
+
+def test_scope_entry_itself_has_no_labels():
+    assert parse_domain("teapot491.messwithdns.com", scope=MESSWITHDNS).labels == ()
+
+
+def test_scope_keeps_every_label_below_the_apex():
+    d = parse_domain("real.wild.teapot491.messwithdns.com", scope=MESSWITHDNS)
+    assert d.labels == ("real", "wild")
+
+
+@pytest.mark.parametrize("name", [
+    "messwithdns.com",                    # above the scope
+    "sandbox.messwithdns.com",            # someone else's zone
+    "sub1.sandbox.messwithdns.com",
+    "xteapot491.messwithdns.com",         # same ending, but not below the scope entry
+    "example.com",
+])
+def test_names_outside_the_scope_give_none(name):
+    assert parse_domain(name, scope=MESSWITHDNS) is None
+
+
+def test_scope_with_several_entries():
+    scope = ["example.com", "shop.example.org"]
+    assert parse_domain("api.example.com", scope=scope).apex == "example.com"
+    assert parse_domain("cdn.shop.example.org", scope=scope).apex == "shop.example.org"
+    assert parse_domain("example.org", scope=scope) is None
+
+
+def test_overlapping_scope_entries_use_the_broadest_as_apex():
+    d = parse_domain("api.shop.example.com", scope=["shop.example.com", "example.com"])
+    assert d == Domain(labels=("api", "shop"), domain="example", suffix="com")
+
+
+def test_apex_scope_entry_parses_like_the_public_suffix_list():
+    # a scope entry that is a registrable domain gives the same Domain as no scope at all
+    assert parse_domain("api.example.co.uk", scope=["example.co.uk"]) == parse_domain("api.example.co.uk")
+
+
+@pytest.mark.parametrize("name", ["corp.example.com", "vpn.corp.example.com"])
+def test_excluded_names_give_none(name):
+    assert parse_domain(name, scope=["example.com"], exclude=["corp.example.com"]) is None
+
+
+def test_names_next_to_an_exclusion_still_parse():
+    assert parse_domain("api.example.com", scope=["example.com"], exclude=["corp.example.com"]).labels == ("api",)
+
+
+def test_exclusions_work_without_a_scope():
+    assert parse_domain("vpn.corp.example.com", exclude=["corp.example.com"]) is None
+    assert parse_domain("api.example.com", exclude=["corp.example.com"]).apex == "example.com"
+
+
+def test_parse_domain_set_passes_scope_and_exclusions_on():
+    names = {"api.example.com", "corp.example.com", "api.example.net"}
+    parsed = parse_domain_set(names, scope=["example.com"], exclude=["corp.example.com"])
+    assert {d.fqdn for d in parsed} == {"api.example.com"}
+

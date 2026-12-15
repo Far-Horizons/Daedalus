@@ -18,8 +18,11 @@ AAAA = dns.rdatatype.RdataType.AAAA
 CNAME = dns.rdatatype.RdataType.CNAME
 MX = dns.rdatatype.RdataType.MX
 
+# Resolving needs a scope: this one covers every name these tests resolve.
+TEST_SCOPE = ["example.com", "example.net", "example.co.uk"]
+
 # Every test uses the default settings, unless it passes its own to make_resolver / resolve.
-DEFAULTS = ProteusConfig(known_path="unused")
+DEFAULTS = ProteusConfig(known_path="unused", scope=TEST_SCOPE)
 MAX = DEFAULTS.resolver_max_attempts
 WORKERS = DEFAULTS.resolver_workers
 PROBES = DEFAULTS.wildcard_probes
@@ -142,6 +145,7 @@ class FakeResolver:
 def make_resolver(plan=None, default=None, delay=0.0, wildcards=None, **settings):
     # settings are ProteusConfig fields, e.g. resolver_workers=1.
     # known_path is required by the config, but the resolver never reads it.
+    settings.setdefault("scope", TEST_SCOPE)
     resolver = ProteusResolver(ProteusConfig(known_path="unused", **settings))
     resolver.resolver = FakeResolver(plan, default, delay, wildcards)
     return resolver
@@ -198,7 +202,7 @@ def ip_record(rtype=A, value="192.0.2.1", owner="x.example.com"):
 
 
 def finalize(item, results):
-    ProteusResolver(ProteusConfig(known_path="unused"))._finalize(item, results)
+    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(item, results)
 
 
 def fixed_probe_names(resolver, monkeypatch):
@@ -220,7 +224,7 @@ def test_resolver_gets_the_default_timeout_settings():
 
 def test_resolver_gets_the_configured_timeout_settings():
     # no make_resolver here: it swaps resolver.resolver for the fake, which has no timeout
-    resolver = ProteusResolver(ProteusConfig(known_path="unused", resolver_timeout=1.5, resolver_lifetime=7.0))
+    resolver = ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE, resolver_timeout=1.5, resolver_lifetime=7.0))
     assert resolver.resolver.timeout == 1.5
     assert resolver.resolver.lifetime == 7.0
 
@@ -245,7 +249,7 @@ def test_type_names_are_converted_whatever_their_case():
 
 def test_converting_the_types_leaves_the_config_alone():
     # the config stays plain strings (JSON and the CLI only know strings)
-    config = ProteusConfig(known_path="unused", resolver_rtypes=["a", "AAAA"])
+    config = ProteusConfig(known_path="unused", scope=TEST_SCOPE, resolver_rtypes=["a", "AAAA"])
     ProteusResolver(config)
     assert config.resolver_rtypes == ["a", "AAAA"]
 
@@ -464,7 +468,7 @@ def test_lookup_does_not_hide_unexpected_errors():
 def test_finalize_puts_a_name_with_an_a_record_in_resolved():
     results = empty_results()
     item = pending([ip_record(A)], answered=True)
-    ProteusResolver(ProteusConfig(known_path="unused"))._finalize(item, results)
+    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(item, results)
     assert [d.name for d in results.resolved] == ["x.example.com"]
     assert results.resolved[0].records == [ip_record(A)]
     assert results.exist_without_ip == []
@@ -473,7 +477,7 @@ def test_finalize_puts_a_name_with_an_a_record_in_resolved():
 def test_finalize_counts_an_aaaa_record_as_an_ip():
     results = empty_results()
     item = pending([ip_record(AAAA, "2001:db8::1")], answered=True)
-    ProteusResolver(ProteusConfig(known_path="unused"))._finalize(item, results)
+    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(item, results)
     assert [d.name for d in results.resolved] == ["x.example.com"]
 
 
@@ -485,7 +489,7 @@ def test_finalize_counts_an_aaaa_record_as_an_ip():
 def test_finalize_puts_an_answered_name_without_ip_in_exist_without_ip(records):
     # a CNAME (or any other record) is not an IP: records being non-empty must not make it a hit
     results = empty_results()
-    ProteusResolver(ProteusConfig(known_path="unused"))._finalize(pending(records, answered=True), results)
+    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(pending(records, answered=True), results)
     assert results.resolved == []
     assert [d.name for d in results.exist_without_ip] == ["x.example.com"]
     assert results.exist_without_ip[0].records == records
@@ -493,7 +497,7 @@ def test_finalize_puts_an_answered_name_without_ip_in_exist_without_ip(records):
 
 def test_finalize_puts_a_never_answered_name_in_neither_list():
     results = empty_results()
-    ProteusResolver(ProteusConfig(known_path="unused"))._finalize(pending(given_up={A: MAX}), results)
+    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(pending(given_up={A: MAX}), results)
     assert results.resolved == []
     assert results.exist_without_ip == []
 
@@ -501,21 +505,21 @@ def test_finalize_puts_a_never_answered_name_in_neither_list():
 def test_finalize_reports_each_given_up_type_with_its_own_count():
     results = empty_results()
     item = pending(given_up={A: MAX, AAAA: 1})
-    ProteusResolver(ProteusConfig(known_path="unused"))._finalize(item, results)
+    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(item, results)
     assert failed_set(results) == {("x.example.com", A, MAX), ("x.example.com", AAAA, 1)}
 
 
 def test_finalize_reports_failures_for_resolved_names_too():
     results = empty_results()
     item = pending([ip_record(A)], answered=True, given_up={AAAA: MAX})
-    ProteusResolver(ProteusConfig(known_path="unused"))._finalize(item, results)
+    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(item, results)
     assert [d.name for d in results.resolved] == ["x.example.com"]
     assert failed_set(results) == {("x.example.com", AAAA, MAX)}
 
 
 def test_finalize_without_given_up_types_reports_no_failures():
     results = empty_results()
-    ProteusResolver(ProteusConfig(known_path="unused"))._finalize(pending([ip_record(A)], answered=True), results)
+    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(pending([ip_record(A)], answered=True), results)
     assert results.failed == []
 
 
@@ -834,13 +838,19 @@ def test_an_apex_name_is_not_probed():
 
 @pytest.mark.parametrize("name", ["x.gov.ph", "example.co.uk"])
 def test_a_public_suffix_is_never_probed(name):
-    # both are apexes; their parents gov.ph and co.uk are public suffixes (a whole registry, not a target)
-    assert probed_parents(probe_run([name]), [name]) == set()
+    # both are apexes (and here the scope entry); their parents gov.ph and co.uk are public suffixes (a whole registry, not a target)
+    resolver = make_resolver({}, scope=[name])
+    resolver.resolve_all([name])
+    assert probed_parents(resolver.resolver, [name]) == set()
 
 
 @pytest.mark.parametrize("name", ["localhost", "gov.ph", "com", "not a domain"])
-def test_names_that_are_not_valid_domains_are_not_probed(name):
-    assert probed_parents(probe_run([name]), [name]) == set()
+def test_names_that_are_not_valid_domains_are_refused_before_any_query(name):
+    # none of these can be inside a scope, so the scope guard refuses the whole run
+    resolver = make_resolver({})
+    with pytest.raises(ValueError, match="outside the scope"):
+        resolver.resolve_all(["a.example.com", name])
+    assert resolver.resolver.asked == []
 
 
 def test_a_parent_shared_by_several_names_is_probed_once():
@@ -1368,3 +1378,71 @@ def test_zone_keeps_a_known_name_with_the_wildcard_ip_and_rejects_a_generated_gu
     assert found["same.wild.example.com"] == INPUT
     assert "guess.wild.example.com" not in found
     assert result.wildcards["wild.example.com"].rejected == 1
+
+
+# --- scope guard ---
+
+@pytest.mark.parametrize("group", ["generated", "input_names", "inferred_names"])
+def test_a_name_outside_the_scope_is_refused_before_any_query(group):
+    resolver = make_resolver(all_hit(["a.example.com"]), scope=["example.com"])
+    groups = {"generated": ["a.example.com"], "input_names": [], "inferred_names": []}
+    groups[group] = groups[group] + ["sub1.sandbox.messwithdns.com"]
+    with pytest.raises(ValueError, match="outside the scope") as error:
+        resolver.resolve_all(groups["generated"], input_names=groups["input_names"], inferred_names=groups["inferred_names"])
+    assert "sub1.sandbox.messwithdns.com" in str(error.value)
+    assert resolver.resolver.asked == []
+
+
+@pytest.mark.parametrize("name", ["corp.example.com", "vpn.corp.example.com"])
+def test_an_excluded_name_is_refused_before_any_query(name):
+    resolver = make_resolver(all_hit(["a.example.com"]), scope=["example.com"], scope_exclude=["corp.example.com"])
+    with pytest.raises(ValueError, match="outside the scope"):
+        resolver.resolve_all(["a.example.com"], input_names=[name])
+    assert resolver.resolver.asked == []
+
+
+def test_the_error_counts_and_names_a_few_offenders():
+    names = [f"n{i}.example.org" for i in range(8)]
+    resolver = make_resolver({}, scope=["example.com"])
+    with pytest.raises(ValueError, match="refusing to resolve 8 names") as error:
+        resolver.resolve_all(names)
+    assert "n0.example.org" in str(error.value)
+    assert "n7.example.org" not in str(error.value)   # only the first five (sorted) are listed
+
+
+def test_a_resolver_without_a_scope_refuses_to_run():
+    # a config that doesn't resolve may have no scope; a resolver built from it still refuses
+    resolver = ProteusResolver(ProteusConfig(known_path="unused", resolve=False))
+    resolver.resolver = FakeResolver(all_hit(["a.example.com"]))
+    with pytest.raises(ValueError, match="needs a scope"):
+        resolver.resolve_all(["a.example.com"])
+    assert resolver.resolver.asked == []
+
+
+def test_names_inside_a_subdomain_scope_are_resolved():
+    scope = ["teapot491.messwithdns.com"]
+    names = ["sub1.teapot491.messwithdns.com", "teapot491.messwithdns.com"]
+    result, _ = resolve(all_hit(names), scope=scope)
+    assert {d.name for d in result.resolved} == set(names)
+
+
+def test_the_scope_entry_itself_is_resolved_but_its_parent_never_probed():
+    scope = ["teapot491.messwithdns.com"]
+    names = ["teapot491.messwithdns.com", "sub1.teapot491.messwithdns.com"]
+    resolver = make_resolver(all_hit(names), scope=scope)
+    resolver.resolve_all(names)
+    assert probed_parents(resolver.resolver, names) == {"teapot491.messwithdns.com"}
+    assert all(name == "teapot491.messwithdns.com" or name.endswith(".teapot491.messwithdns.com") for name, _ in resolver.resolver.asked)
+
+
+def test_the_probe_guard_stops_a_parent_outside_the_scope(monkeypatch):
+    # in-scope names only have in-scope parents, so this guard only matters if the parent calculation breaks.
+    # Simulate that: parse without the scope, so teapot491.messwithdns.com gets the parent messwithdns.com
+    import ProteusHelpers
+    real_parse = ProteusHelpers.parse_domain
+    monkeypatch.setattr(ProteusHelpers, "parse_domain", lambda name, scope=None, exclude=None: real_parse(name))
+    resolver = make_resolver({}, scope=["teapot491.messwithdns.com"])
+    with pytest.raises(ValueError, match="outside the scope") as error:
+        resolver.resolve_all(["teapot491.messwithdns.com"])
+    assert "messwithdns.com" in str(error.value)
+    assert resolver.resolver.asked == []

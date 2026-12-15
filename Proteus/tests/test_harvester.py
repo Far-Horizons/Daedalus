@@ -3,10 +3,12 @@ from collections import Counter
 from ProteusConfig import ProteusConfig
 from ProteusHarvester import ProteusHarvester
 
+# Configs in this file use resolve=False: resolving needs a scope, and nothing here resolves.
+
 
 def make_harvester(split_hyphens=True):
     # known_path is required by the config, but the harvester never reads it
-    config = ProteusConfig(known_path="unused", harvest_split_hyphens=split_hyphens)
+    config = ProteusConfig(resolve=False, known_path="unused", harvest_split_hyphens=split_hyphens)
     return ProteusHarvester(config)
 
 
@@ -193,7 +195,7 @@ def test_parent_domain_in_input_is_still_counted():
 
 def test_splits_hyphens_by_default():
     # no harvest_split_hyphens passed at all, so this is the config's own default
-    h = ProteusHarvester(ProteusConfig(known_path="unused"))
+    h = ProteusHarvester(ProteusConfig(resolve=False, known_path="unused"))
     h.harvest(["dev-api.example.com"])
     assert h.harvested_words == {"dev-api": 1, "dev": 1, "api": 1, "example": 1}
 
@@ -260,3 +262,77 @@ def test_registered_domain_word_not_split():
     h = make_harvester(split_hyphens=True)
     h.harvest(["my-company.com"])
     assert h.harvested_words == {"my-company": 1}
+
+
+# --- scope and exclusions ---
+
+def make_scoped_harvester(scope=None, exclude=None):
+    return ProteusHarvester(ProteusConfig(resolve=False, known_path="unused", scope=scope, scope_exclude=exclude))
+
+
+MESSWITHDNS = ["teapot491.messwithdns.com"]
+
+
+def test_scope_entry_is_the_highest_harvested_domain():
+    h = make_scoped_harvester(scope=MESSWITHDNS)
+    h.harvest(["real.wild.teapot491.messwithdns.com"])
+    # without a scope, messwithdns.com would be harvested too
+    assert h.harvested_domains == {"real.wild.teapot491.messwithdns.com", "wild.teapot491.messwithdns.com", "teapot491.messwithdns.com"}
+
+
+def test_scope_does_not_change_the_harvested_words():
+    # words come from the public suffix split: messwithdns is still a word even though it is above the scope
+    h = make_scoped_harvester(scope=MESSWITHDNS)
+    h.harvest(["sub1.teapot491.messwithdns.com"])
+    assert h.harvested_words == Counter({"sub1": 1, "teapot491": 1, "messwithdns": 1})
+
+
+@pytest.mark.parametrize("scope, names", [
+    (["teapot491.messwithdns.com"], ["real.wild.teapot491.messwithdns.com", "sub1.teapot491.messwithdns.com"]),
+    (["shop.eu.example.com"], ["cdn.shop.eu.example.com", "shop.eu.example.com"]),
+    (["my-shop.example.com"], ["dev-api.my-shop.example.com"]),            # hyphen splitting included
+    (["example.co.uk"], ["api.example.co.uk"]),                             # the public suffix is never a word
+])
+def test_words_are_the_same_with_and_without_a_scope(scope, names):
+    scoped = make_scoped_harvester(scope=scope)
+    unscoped = make_scoped_harvester()
+    scoped.harvest(names)
+    unscoped.harvest(names)
+    assert scoped.harvested_words == unscoped.harvested_words
+
+
+def test_words_from_above_a_deep_scope_entry_are_harvested():
+    h = make_scoped_harvester(scope=["shop.eu.example.com"])
+    h.harvest(["cdn.shop.eu.example.com"])
+    assert h.harvested_words == Counter({"cdn": 1, "shop": 1, "eu": 1, "example": 1})
+    # the domains still stop at the scope entry
+    assert h.harvested_domains == {"cdn.shop.eu.example.com", "shop.eu.example.com"}
+
+
+def test_known_domains_outside_the_scope_are_skipped_but_seen():
+    h = make_scoped_harvester(scope=MESSWITHDNS)
+    h.harvest(["sub1.teapot491.messwithdns.com", "sub1.sandbox.messwithdns.com", "messwithdns.com", "example.com"])
+    assert h.harvested_domains == {"sub1.teapot491.messwithdns.com", "teapot491.messwithdns.com"}
+    assert "sandbox" not in h.harvested_words
+    # seen: run() compares seen and harvested to count what was skipped
+    assert h.seen_domains == {"sub1.teapot491.messwithdns.com", "sub1.sandbox.messwithdns.com", "messwithdns.com", "example.com"}
+
+
+@pytest.mark.parametrize("name", ["corp.example.com", "vpn.corp.example.com"])
+def test_excluded_known_domains_are_skipped(name):
+    h = make_scoped_harvester(scope=["example.com"], exclude=["corp.example.com"])
+    h.harvest([name, "api.example.com"])
+    assert h.harvested_domains == {"api.example.com", "example.com"}
+    assert "corp" not in h.harvested_words and "vpn" not in h.harvested_words
+
+
+def test_exclusions_without_a_scope_still_skip_names():
+    h = make_scoped_harvester(exclude=["corp.example.com"])
+    h.harvest(["vpn.corp.example.com", "api.example.com"])
+    assert h.harvested_domains == {"api.example.com", "example.com"}
+
+
+def test_several_scope_entries_each_stop_the_parents():
+    h = make_scoped_harvester(scope=["shop.example.com", "example.org"])
+    h.harvest(["cdn.shop.example.com", "api.example.org"])
+    assert h.harvested_domains == {"cdn.shop.example.com", "shop.example.com", "api.example.org", "example.org"}

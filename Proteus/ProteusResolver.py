@@ -83,13 +83,16 @@ class ProteusResolver:
             sources[name] = NameSource.INFERRED
         for name in input_names:
             sources[name] = NameSource.INPUT
+        self._check_scope(sources)
         if self.config.wildcard_detection:
             parents: set[str] = set()
             for name in sources:
-                parsed_name = ProteusHelpers.parse_domain(name)
+                # a name with no labels is the scope entry itself: its parent is outside the scope
+                parsed_name = ProteusHelpers.parse_domain(name, scope=self.config.scope, exclude=self.config.scope_exclude)
                 if parsed_name is None or not parsed_name.labels:
                     continue
                 parents.add(name.split(".", 1)[1])
+            self._check_scope(parents)
             probe_queue = asyncio.Queue()
             for parent in parents:
                 probe_queue.put_nowait(parent)
@@ -100,6 +103,15 @@ class ProteusResolver:
             name_queue.put_nowait(PendingName(name=name, remaining_types=dict.fromkeys(self.rtypes, 0), records=[], given_up={}, source=source))
         await self._run_workers(name_queue, self._worker, results)
         return results
+
+    def _check_scope(self, names: Iterable[str]) -> None:
+        # The last line of defence: with the scope entry as apex, no name outside the scope should get this far.
+        # Reaching it means a bug upstream or a caller passing such names, and raising before the first query means nothing was sent.
+        if self.config.scope is None:
+            raise ValueError("the resolver needs a scope (config.scope), so no DNS traffic goes outside the target")
+        outside = sorted(name for name in names if not ProteusHelpers.in_scope(name, self.config.scope, self.config.scope_exclude))
+        if outside:
+            raise ValueError(f"refusing to resolve {len(outside)} names outside the scope {self.config.scope} (excluded: {self.config.scope_exclude}), for example {outside[:5]}")
 
     async def _worker(self, queue: asyncio.Queue, results: ResolverResult) -> None:
         while True:

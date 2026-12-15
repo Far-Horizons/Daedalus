@@ -6,6 +6,11 @@ import ProteusConfig as config_module
 from ProteusConfig import ProteusConfig
 
 
+# Resolving is on by default and needs a scope, so every config here gets this one
+# (write_json adds it to the JSON as well), unless a test is about scope itself.
+SCOPE = ["example.com"]
+
+
 # --- defaults ---
 
 # What every setting is when nothing is passed, as documented in ProteusConfig.
@@ -42,6 +47,8 @@ EXPECTED_DEFAULTS = {
     "wildcard_detection": True,
     "wildcard_probes": 3,
     "wildcard_probe_length": 8,
+    "scope": None,
+    "scope_exclude": None,
 }
 
 # the four path settings are checked separately below
@@ -50,7 +57,11 @@ PATH_SETTINGS = {"known_path", "common_path", "gen_domains_path", "resolved_path
 
 @pytest.mark.parametrize("setting, expected", EXPECTED_DEFAULTS.items())
 def test_default_value(setting, expected):
-    config = ProteusConfig(known_path="unused")
+    if setting == "scope":
+        # a config that resolves can't have the default scope (None), so read it from one that doesn't
+        config = ProteusConfig(known_path="unused", resolve=False)
+    else:
+        config = ProteusConfig(known_path="unused", scope=SCOPE)
     assert getattr(config, setting) == expected
 
 
@@ -66,15 +77,15 @@ def test_known_path_is_required():
 
 
 def test_default_common_path_is_the_shipped_word_list():
-    config = ProteusConfig(known_path="unused")
+    config = ProteusConfig(known_path="unused", scope=SCOPE)
     assert pathlib.Path(config.common_path).is_file()
 
 
 def test_default_paths_do_not_depend_on_the_current_folder(tmp_path, monkeypatch):
     # both defaults are anchored to the Proteus folder, so running from somewhere else must not move them
-    before = ProteusConfig(known_path="unused")
+    before = ProteusConfig(known_path="unused", scope=SCOPE)
     monkeypatch.chdir(tmp_path)
-    after = ProteusConfig(known_path="unused")
+    after = ProteusConfig(known_path="unused", scope=SCOPE)
     assert after.common_path == before.common_path
     assert after.gen_domains_path == before.gen_domains_path
     assert pathlib.Path(after.gen_domains_path).is_absolute()
@@ -88,37 +99,37 @@ def test_default_paths_do_not_depend_on_the_current_folder(tmp_path, monkeypatch
 
 def test_common_words_above_max_raises():
     with pytest.raises(ValueError):
-        ProteusConfig(known_path="unused", max_common_words=600, max_permutation_words=500)
+        ProteusConfig(known_path="unused", scope=SCOPE, max_common_words=600, max_permutation_words=500)
 
 
 def test_common_words_equal_to_max_is_allowed():
-    config = ProteusConfig(known_path="unused", max_common_words=500, max_permutation_words=500)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, max_common_words=500, max_permutation_words=500)
     assert config.max_common_words == 500
 
 
 def test_common_words_below_max_is_kept():
-    config = ProteusConfig(known_path="unused", max_common_words=100, max_permutation_words=500)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, max_common_words=100, max_permutation_words=500)
     assert config.max_common_words == 100
 
 
 def test_unset_common_words_is_capped_at_max():
-    config = ProteusConfig(known_path="unused", max_common_words=None, max_permutation_words=500)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, max_common_words=None, max_permutation_words=500)
     assert config.max_common_words == 500
 
 
 def test_no_limits_stays_unlimited():
-    config = ProteusConfig(known_path="unused", max_common_words=None, max_permutation_words=None)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, max_common_words=None, max_permutation_words=None)
     assert config.max_common_words is None
 
 
 def test_common_limit_without_max_is_kept():
-    config = ProteusConfig(known_path="unused", max_common_words=100, max_permutation_words=None)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, max_common_words=100, max_permutation_words=None)
     assert config.max_common_words == 100
 
 
 def test_max_of_zero_caps_common_words_at_zero():
     # 0 is a real limit, not "no limit"; a truthiness check (if max_permutation_words:) would get this wrong
-    config = ProteusConfig(known_path="unused", max_permutation_words=0)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, max_permutation_words=0)
     assert config.max_common_words == 0
 
 
@@ -126,13 +137,13 @@ def test_max_of_zero_caps_common_words_at_zero():
 
 def test_default_gen_domains_path_is_accepted():
     # catches a check that always raises, like is_dir without the brackets
-    config = ProteusConfig(known_path="unused")
+    config = ProteusConfig(known_path="unused", scope=SCOPE)
     assert config.gen_domains_path is not None
 
 
 def test_gen_domains_path_none_is_accepted():
     # None means "don't write the generated domains to a file"
-    config = ProteusConfig(known_path="unused", gen_domains_path=None)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, gen_domains_path=None)
     assert config.gen_domains_path is None
 
 
@@ -140,22 +151,22 @@ def test_gen_domains_path_none_is_accepted():
 def test_gen_domains_path_current_folder_raises(path):
     # every one of these is a spelling of the current folder
     with pytest.raises(ValueError):
-        ProteusConfig(known_path="unused", gen_domains_path=path)
+        ProteusConfig(known_path="unused", scope=SCOPE, gen_domains_path=path)
 
 
 def test_gen_domains_path_existing_folder_raises(tmp_path):
     with pytest.raises(ValueError):
-        ProteusConfig(known_path="unused", gen_domains_path=tmp_path)
+        ProteusConfig(known_path="unused", scope=SCOPE, gen_domains_path=tmp_path)
 
 
 def test_gen_domains_path_existing_folder_as_string_raises(tmp_path):
     with pytest.raises(ValueError):
-        ProteusConfig(known_path="unused", gen_domains_path=str(tmp_path))
+        ProteusConfig(known_path="unused", scope=SCOPE, gen_domains_path=str(tmp_path))
 
 
 def test_gen_domains_path_new_file_is_accepted(tmp_path):
     path = tmp_path / "gen_domains.txt"
-    config = ProteusConfig(known_path="unused", gen_domains_path=path)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, gen_domains_path=path)
     assert config.gen_domains_path == path
 
 
@@ -163,20 +174,20 @@ def test_gen_domains_path_existing_file_is_accepted(tmp_path):
     # an existing file gets overwritten, it is not an error
     path = tmp_path / "gen_domains.txt"
     path.write_text("old.example.com\n")
-    config = ProteusConfig(known_path="unused", gen_domains_path=path)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, gen_domains_path=path)
     assert config.gen_domains_path == path
 
 
 def test_gen_domains_path_in_missing_folder_is_accepted(tmp_path):
     # the folder is created when the file is written, so it doesn't have to exist yet
     path = tmp_path / "outputs" / "gen_domains.txt"
-    config = ProteusConfig(known_path="unused", gen_domains_path=path)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, gen_domains_path=path)
     assert config.gen_domains_path == path
 
 
 def test_gen_domains_path_is_not_changed_by_the_check():
     # the check converts to a Path to test it, but must leave the setting itself as it was given
-    config = ProteusConfig(known_path="unused", gen_domains_path="gen_domains.txt")
+    config = ProteusConfig(known_path="unused", scope=SCOPE, gen_domains_path="gen_domains.txt")
     assert config.gen_domains_path == "gen_domains.txt"
 
 
@@ -185,74 +196,74 @@ def test_gen_domains_path_is_not_changed_by_the_check():
 
 def test_floor_above_ceiling_raises():
     with pytest.raises(ValueError, match="numbers_ceiling"):
-        ProteusConfig(known_path="unused", numbers_floor=5, numbers_ceiling=2)
+        ProteusConfig(known_path="unused", scope=SCOPE, numbers_floor=5, numbers_ceiling=2)
 
 
 def test_floor_one_above_ceiling_raises():
     # the closest wrong value to the allowed "equal" case below
     with pytest.raises(ValueError, match="numbers_ceiling"):
-        ProteusConfig(known_path="unused", numbers_floor=3, numbers_ceiling=2)
+        ProteusConfig(known_path="unused", scope=SCOPE, numbers_floor=3, numbers_ceiling=2)
 
 
 def test_floor_equal_to_ceiling_is_accepted():
     # a range of exactly one number is a real choice
-    config = ProteusConfig(known_path="unused", numbers_floor=5, numbers_ceiling=5)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, numbers_floor=5, numbers_ceiling=5)
     assert (config.numbers_floor, config.numbers_ceiling) == (5, 5)
 
 
 def test_floor_below_ceiling_is_accepted():
-    config = ProteusConfig(known_path="unused", numbers_floor=2, numbers_ceiling=50)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, numbers_floor=2, numbers_ceiling=50)
     assert (config.numbers_floor, config.numbers_ceiling) == (2, 50)
 
 
 def test_floor_above_default_ceiling_raises():
     # only the floor is passed, so it is compared with the default ceiling of 9
     with pytest.raises(ValueError, match="numbers_ceiling"):
-        ProteusConfig(known_path="unused", numbers_floor=10)
+        ProteusConfig(known_path="unused", scope=SCOPE, numbers_floor=10)
 
 
 def test_negative_floor_raises():
     with pytest.raises(ValueError, match="numbers_floor"):
-        ProteusConfig(known_path="unused", numbers_floor=-1)
+        ProteusConfig(known_path="unused", scope=SCOPE, numbers_floor=-1)
 
 
 def test_negative_floor_raises_even_below_a_negative_ceiling():
     # -5 to -1 is a valid range as far as "floor not above ceiling" goes, so only the negative check can stop it
     with pytest.raises(ValueError, match="numbers_floor"):
-        ProteusConfig(known_path="unused", numbers_floor=-5, numbers_ceiling=-1)
+        ProteusConfig(known_path="unused", scope=SCOPE, numbers_floor=-5, numbers_ceiling=-1)
 
 
 def test_floor_of_zero_is_accepted():
     # 0 is the lowest allowed floor (and the default); "< 0" must not become "<= 0"
-    config = ProteusConfig(known_path="unused", numbers_floor=0, numbers_ceiling=3)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, numbers_floor=0, numbers_ceiling=3)
     assert config.numbers_floor == 0
 
 
 def test_negative_ceiling_raises():
     # there is no separate check for the ceiling: it can't be below a floor that is at least 0
     with pytest.raises(ValueError):
-        ProteusConfig(known_path="unused", numbers_ceiling=-1)
+        ProteusConfig(known_path="unused", scope=SCOPE, numbers_ceiling=-1)
 
 
 def test_floor_and_ceiling_both_zero_is_accepted():
-    config = ProteusConfig(known_path="unused", numbers_floor=0, numbers_ceiling=0)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, numbers_floor=0, numbers_ceiling=0)
     assert (config.numbers_floor, config.numbers_ceiling) == (0, 0)
 
 
 @pytest.mark.parametrize("depth", [0, -1, -10])
 def test_padding_depth_below_one_raises(depth):
     with pytest.raises(ValueError, match="numbers_zero_padding_depth"):
-        ProteusConfig(known_path="unused", numbers_zero_padding_depth=depth)
+        ProteusConfig(known_path="unused", scope=SCOPE, numbers_zero_padding_depth=depth)
 
 
 def test_padding_depth_of_one_is_accepted():
     # 1 is the lowest depth that means something: one digit, so no extra zeros
-    config = ProteusConfig(known_path="unused", numbers_zero_padding_depth=1)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, numbers_zero_padding_depth=1)
     assert config.numbers_zero_padding_depth == 1
 
 
 def test_large_padding_depth_is_accepted():
-    config = ProteusConfig(known_path="unused", numbers_zero_padding_depth=6)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, numbers_zero_padding_depth=6)
     assert config.numbers_zero_padding_depth == 6
 
 
@@ -264,34 +275,34 @@ def test_large_padding_depth_is_accepted():
 def test_padding_depth_below_one_raises_whatever_the_other_settings_are(other_setting):
     # the depth is judged on its own, so a config can't turn invalid later by flipping an unrelated toggle
     with pytest.raises(ValueError, match="numbers_zero_padding_depth"):
-        ProteusConfig(known_path="unused", numbers_zero_padding_depth=0, **other_setting)
+        ProteusConfig(known_path="unused", scope=SCOPE, numbers_zero_padding_depth=0, **other_setting)
 
 
 def test_padding_depth_error_says_how_to_turn_padding_off():
     # someone who tries depth 0 probably wants no padding, so the message should point at the setting for that
     with pytest.raises(ValueError, match="numbers_zero_padding to False"):
-        ProteusConfig(known_path="unused", numbers_zero_padding_depth=0)
+        ProteusConfig(known_path="unused", scope=SCOPE, numbers_zero_padding_depth=0)
 
 
 # --- configure_depth (deep_all and the deep_* overrides) ---
 
 def test_deep_all_on_by_default():
-    config = ProteusConfig(known_path="unused")
+    config = ProteusConfig(known_path="unused", scope=SCOPE)
     assert (config.deep_hyphenate, config.deep_concat, config.deep_add_numbers) == (True, True, True)
 
 
 def test_deep_all_off_turns_every_depth_off():
-    config = ProteusConfig(known_path="unused", deep_all=False)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, deep_all=False)
     assert (config.deep_hyphenate, config.deep_concat, config.deep_add_numbers) == (False, False, False)
 
 
 def test_override_on_while_deep_all_off():
-    config = ProteusConfig(known_path="unused", deep_all=False, deep_hyphenate=True)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, deep_all=False, deep_hyphenate=True)
     assert (config.deep_hyphenate, config.deep_concat, config.deep_add_numbers) == (True, False, False)
 
 
 def test_override_off_while_deep_all_on():
-    config = ProteusConfig(known_path="unused", deep_all=True, deep_concat=False)
+    config = ProteusConfig(known_path="unused", scope=SCOPE, deep_all=True, deep_concat=False)
     assert (config.deep_hyphenate, config.deep_concat, config.deep_add_numbers) == (True, False, True)
 
 
@@ -299,6 +310,8 @@ def test_override_off_while_deep_all_on():
 
 def write_json(tmp_path, data):
     path = tmp_path / "config.json"
+    if isinstance(data, dict) and "scope" not in data:
+        data = {"scope": SCOPE, **data}
     path.write_text(json.dumps(data))
     return path
 
@@ -390,8 +403,9 @@ def test_malformed_default_json_raises(tmp_path, monkeypatch):
 def test_shipped_default_json_gives_a_valid_config():
     # the only test that reads the real proteus_config.json, on purpose:
     # a typo or an inconsistent value in that file would break every normal run
+    # the scope is given as an override, the way it comes from --scope: it belongs to a target, not to the shipped file
     assert config_module.PROTEUS_CONFIG.is_file()
-    ProteusConfig.from_json("known.txt")
+    ProteusConfig.from_json("known.txt", override={"scope": SCOPE})
 
 
 def test_missing_explicit_json_raises(tmp_path):
@@ -507,14 +521,14 @@ def test_override_applies_on_top_of_the_default_json(tmp_path, monkeypatch):
 
 def test_override_applies_when_default_json_is_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(config_module, "PROTEUS_CONFIG", tmp_path / "does_not_exist.json")
-    config = ProteusConfig.from_json("known.txt", override={"max_permutation_words": 50})
+    config = ProteusConfig.from_json("known.txt", override={"max_permutation_words": 50, "scope": SCOPE})
     assert config.max_permutation_words == 50
 
 
 def test_missing_default_json_falls_back_to_defaults(tmp_path, monkeypatch):
     # point the default config path at a file that doesn't exist, so the real proteus_config.json can't affect this test
     monkeypatch.setattr(config_module, "PROTEUS_CONFIG", tmp_path / "does_not_exist.json")
-    config = ProteusConfig.from_json("known.txt")
+    config = ProteusConfig.from_json("known.txt", override={"scope": SCOPE})
     assert config.max_permutation_words == 500
 
 
@@ -529,7 +543,7 @@ def test_default_json_is_used_when_no_path_given(tmp_path, monkeypatch):
 # match= checks that the error names the setting, so a test can't pass because a different check fired
 
 def resolver_config(**settings):
-    return ProteusConfig(known_path="unused", **settings)
+    return ProteusConfig(known_path="unused", scope=SCOPE, **settings)
 
 
 @pytest.mark.parametrize("setting, bad_value", [
@@ -753,3 +767,113 @@ def test_configs_do_not_share_their_record_type_list():
     second = resolver_config()
     first.resolver_rtypes.append("MX")
     assert second.resolver_rtypes == ["A", "AAAA"]
+
+
+# --- scope settings checks (part of enforce_consistency) ---
+
+def scope_config(**settings):
+    return ProteusConfig(known_path="unused", **settings)
+
+
+def test_resolving_without_a_scope_raises_and_says_what_to_do():
+    with pytest.raises(ValueError, match="scope is required") as error:
+        scope_config()
+    assert "--scope" in str(error.value)
+    assert "--no-resolve" in str(error.value)
+
+
+def test_no_scope_is_fine_when_not_resolving():
+    assert scope_config(resolve=False).scope is None
+
+
+@pytest.mark.parametrize("entries, cleaned", [
+    (["example.com"], ["example.com"]),
+    (["*.example.com"], ["example.com"]),
+    ([" *.Example.COM. "], ["example.com"]),
+    (["example.com", "shop.example.org"], ["example.com", "shop.example.org"]),
+    (["teapot491.messwithdns.com"], ["teapot491.messwithdns.com"]),
+    (["example.com", "*.example.com", "EXAMPLE.com"], ["example.com"]),   # the same entry after cleaning, kept once
+])
+def test_scope_entries_are_cleaned(entries, cleaned):
+    assert scope_config(scope=entries).scope == cleaned
+
+
+@pytest.mark.parametrize("bad", ["com", "co.uk", "localhost", "not a domain", "", "*.", "api.*.example.com", 5])
+def test_invalid_scope_entries_raise_and_are_named(bad):
+    with pytest.raises(ValueError, match="scope") as error:
+        scope_config(scope=["example.com", bad])
+    assert repr(bad) in str(error.value)
+
+
+def test_empty_scope_raises():
+    with pytest.raises(ValueError, match="at least one domain"):
+        scope_config(scope=[])
+
+
+@pytest.mark.parametrize("not_a_list", ["example.com", ("example.com",), {"example.com"}])
+def test_scope_that_is_not_a_list_raises(not_a_list):
+    with pytest.raises(ValueError, match="must be a list"):
+        scope_config(scope=not_a_list)
+
+
+def test_scope_is_checked_even_when_not_resolving():
+    with pytest.raises(ValueError, match="scope"):
+        scope_config(resolve=False, scope=["com"])
+
+
+def test_exclusions_are_cleaned():
+    config = scope_config(scope=["example.com"], scope_exclude=["*.Corp.example.com."])
+    assert config.scope_exclude == ["corp.example.com"]
+
+
+@pytest.mark.parametrize("exclude", [["corp.example.com"], ["a.b.example.com", "vpn.example.com"]])
+def test_exclusions_inside_the_scope_are_accepted(exclude):
+    assert scope_config(scope=["example.com"], scope_exclude=exclude).scope_exclude == exclude
+
+
+def test_exclusion_covering_a_narrower_entry_inside_a_broader_one_is_accepted():
+    # shop.example.com is a scope entry, but example.com still covers everything else
+    config = scope_config(scope=["example.com", "shop.example.com"], scope_exclude=["shop.example.com"])
+    assert config.scope_exclude == ["shop.example.com"]
+
+
+@pytest.mark.parametrize("exclude", ["example.com", "*.example.com", "Example.com."])
+def test_exclusion_equal_to_a_scope_entry_raises(exclude):
+    with pytest.raises(ValueError, match="entirely"):
+        scope_config(scope=["example.com"], scope_exclude=[exclude])
+
+
+def test_exclusion_above_a_scope_entry_raises():
+    with pytest.raises(ValueError, match="entirely"):
+        scope_config(scope=["shop.example.com"], scope_exclude=["example.com"])
+
+
+@pytest.mark.parametrize("exclude", ["example.net", "sandbox.messwithdns.com"])
+def test_exclusion_outside_every_scope_entry_raises(exclude):
+    with pytest.raises(ValueError, match="not inside any scope entry"):
+        scope_config(scope=["example.com", "teapot491.messwithdns.com"], scope_exclude=[exclude])
+
+
+@pytest.mark.parametrize("bad", ["com", "not a domain"])
+def test_invalid_exclusions_raise(bad):
+    with pytest.raises(ValueError, match="scope_exclude"):
+        scope_config(scope=["example.com"], scope_exclude=[bad])
+
+
+def test_exclusions_without_a_scope_are_accepted_when_not_resolving():
+    # generating without a scope still respects exclusions; there is no scope to check them against
+    assert scope_config(resolve=False, scope_exclude=["corp.example.com"]).scope_exclude == ["corp.example.com"]
+
+
+def test_json_sets_scope_settings(tmp_path):
+    path = write_json(tmp_path, {"scope": ["*.example.com", "shop.example.org"], "scope_exclude": ["corp.example.com"]})
+    config = ProteusConfig.from_json("known.txt", path)
+    assert config.scope == ["example.com", "shop.example.org"]
+    assert config.scope_exclude == ["corp.example.com"]
+
+
+def test_json_without_scope_raises_when_resolving(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text("{}")
+    with pytest.raises(ValueError, match="scope is required"):
+        ProteusConfig.from_json("known.txt", path)

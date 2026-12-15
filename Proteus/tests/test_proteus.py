@@ -75,6 +75,8 @@ def make_config(tmp_path, known_lines, common_lines=(), **settings):
     # every path is inside tmp_path, so a test can never write into the real Proteus/outputs folder
     settings.setdefault("gen_domains_path", tmp_path / "out.txt")
     settings.setdefault("resolved_path", tmp_path / "resolved.json")
+    # resolving needs a scope; every known domain in these tests is under example.com
+    settings.setdefault("scope", ["example.com"])
     return ProteusConfig(
         known_path=write_lines(tmp_path / "known.txt", known_lines),
         common_path=write_lines(tmp_path / "common.txt", common_lines),
@@ -325,6 +327,81 @@ def test_run_probes_parents_when_wildcard_detection_is_on(tmp_path, fake_dns):
     assert {probe.partition(".")[2] for probe in probes} == {"example.com", "api.example.com"}
 
 
+# --- run: scope ---
+
+# an offline copy of my messwithdns test zone, the input that showed the scope problem
+MESSWITHDNS_KNOWN = ["alias.teapot491.messwithdns.com", "real.wild.teapot491.messwithdns.com",
+                     "sub1.teapot491.messwithdns.com", "sub2.teapot491.messwithdns.com"]
+TEAPOT = "teapot491.messwithdns.com"
+
+
+def test_run_with_a_subdomain_scope_generates_nothing_outside_it(tmp_path, fake_dns):
+    # default strategies (replace and insert included), the settings that leaked into other zones
+    config = make_config(tmp_path, MESSWITHDNS_KNOWN, ["dev", "sandbox", "api"], scope=[TEAPOT])
+    Proteus.run(config)
+    generated = read_output(tmp_path / "out.txt")
+    assert generated
+    assert all(name.endswith("." + TEAPOT) for name in generated)
+
+
+def test_run_with_a_subdomain_scope_asks_nothing_outside_it(tmp_path, fake_dns):
+    config = make_config(tmp_path, MESSWITHDNS_KNOWN, ["dev", "sandbox", "api"], scope=[TEAPOT])
+    Proteus.run(config)
+    assert fake_dns.asked
+    # probes included: nothing above the scope entry, so never messwithdns.com or another user's zone
+    assert all(name == TEAPOT or name.endswith("." + TEAPOT) for name, _ in fake_dns.asked)
+
+
+def test_run_with_a_subdomain_scope_resolves_the_scope_entry_as_inferred(tmp_path, fake_dns):
+    fake_dns.hits[TEAPOT] = "192.0.2.1"
+    fake_dns.hits["sub1." + TEAPOT] = "192.0.2.2"
+    config = make_config(tmp_path, MESSWITHDNS_KNOWN, [], scope=[TEAPOT], **ONLY_PREPEND)
+    Proteus.run(config)
+    assert resolved_names(read_resolved(tmp_path)) == {TEAPOT: "inferred", "sub1." + TEAPOT: "input"}
+
+
+def test_run_skips_and_reports_known_domains_outside_the_scope(tmp_path, fake_dns, capsys):
+    known = MESSWITHDNS_KNOWN + ["sub1.sandbox.messwithdns.com", "messwithdns.com", "co.uk"]
+    config = make_config(tmp_path, known, ["dev"], scope=[TEAPOT], **ONLY_PREPEND)
+    Proteus.run(config)
+    asked = {name for name, _ in fake_dns.asked}
+    assert not asked & {"sub1.sandbox.messwithdns.com", "messwithdns.com", "co.uk"}
+    assert "Skipped 3 known domains" in capsys.readouterr().err
+
+
+def test_run_reports_nothing_when_every_known_domain_is_in_scope(tmp_path, fake_dns, capsys):
+    config = make_config(tmp_path, MESSWITHDNS_KNOWN, ["dev"], scope=[TEAPOT], **ONLY_PREPEND)
+    Proteus.run(config)
+    assert "Skipped" not in capsys.readouterr().err
+
+
+def test_run_respects_exclusions_everywhere(tmp_path, fake_dns, capsys):
+    # corp.example.com is known, would be inferred from vpn.corp.example.com, and insert/prepend would generate under it
+    known = ["api.example.com", "corp.example.com", "vpn.corp.example.com"]
+    config = make_config(tmp_path, known, ["corp", "dev"], scope=["example.com"], scope_exclude=["corp.example.com"])
+    Proteus.run(config)
+    excluded = [name for name in read_output(tmp_path / "out.txt") if name == "corp.example.com" or name.endswith(".corp.example.com")]
+    assert excluded == []
+    assert not any(name == "corp.example.com" or name.endswith(".corp.example.com") for name, _ in fake_dns.asked)
+    assert "Skipped 2 known domains" in capsys.readouterr().err
+
+
+def test_run_without_resolving_works_without_a_scope(tmp_path, fake_dns):
+    config = make_config(tmp_path, ["api.example.com"], ["dev"], resolve=False, scope=None, **ONLY_PREPEND)
+    Proteus.run(config)
+    assert set(read_output(tmp_path / "out.txt")) == API_EXAMPLE_PREPENDED
+
+
+def test_main_without_scope_stops_before_anything_is_written_or_sent(tmp_path, monkeypatch, fake_dns):
+    known = write_lines(tmp_path / "known.txt", ["api.example.com"])
+    monkeypatch.setattr(sys, "argv", ["Proteus.py", str(known), "--gen-domains-path", str(tmp_path / "out.txt"),
+                                      "--resolved-path", str(tmp_path / "resolved.json")])
+    with pytest.raises(ValueError, match="scope is required"):
+        Proteus.main()
+    assert fake_dns.asked == []
+    assert not (tmp_path / "out.txt").exists()
+
+
 # --- main: from command line arguments to an output file ---
 
 def write_config_json(tmp_path, data):
@@ -339,7 +416,7 @@ def set_command_line(monkeypatch, tmp_path, *extra):
     known = write_lines(tmp_path / "known.txt", ["api.example.com"])
     common = write_lines(tmp_path / "common.txt", ["dev"])
     argv = ["Proteus.py", str(known), "--common-path", str(common), "--gen-domains-path", str(tmp_path / "out.txt"),
-            "--resolved-path", str(tmp_path / "resolved.json")]
+            "--resolved-path", str(tmp_path / "resolved.json"), "--scope", "example.com"]
     monkeypatch.setattr(sys, "argv", argv + [str(item) for item in extra])
 
 

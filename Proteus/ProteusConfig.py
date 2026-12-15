@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from ProteusConstants import LABEL_CHAR_LIMIT
+import ProteusHelpers
 from collections import Counter
 import dns.rdatatype
 import pathlib
@@ -15,6 +16,10 @@ class ProteusConfig:
     max_common_words: int | None                = None  # Maximum amount of common words used in the word list for the permutator. None means limit is set equal to max permutation words.
     gen_domains_path: str | pathlib.Path | None = pathlib.Path(__file__).parent / "outputs/gen_domains.txt" # default file name for generated domains. None means generated domains are not outputted to a file
     resolved_path   : str | pathlib.Path | None = pathlib.Path(__file__).parent / "outputs/resolved.json"
+
+    # Scope settings: each entry covers itself and everything below it ("*.example.com" is accepted and means example.com)
+    scope           : list[str] | None = None   # required when resolve is on. None means no scope: the apex comes from the public suffix list
+    scope_exclude   : list[str] | None = None   # out of scope, even inside a scope entry
 
     # Harvester settings
     harvest_split_hyphens: bool = True
@@ -118,8 +123,27 @@ class ProteusConfig:
         if self.numbers_zero_padding_depth <= 0:
             raise ValueError(f"numbers_zero_padding_depth ({self.numbers_zero_padding_depth}) can't be smaller than 1. To turn padding off, set numbers_zero_padding to False")
 
+        # scope checks
+        if self.scope is not None:
+            self.scope = self._clean_scope_entries("scope", self.scope)
+        if self.scope_exclude is not None:
+            self.scope_exclude = self._clean_scope_entries("scope_exclude", self.scope_exclude)
+        if self.scope is not None and self.scope_exclude is not None:
+            for entry in self.scope_exclude:
+                # strictly inside a scope entry: anything else is a typo or excludes a whole scope entry
+                inside = [scope_entry for scope_entry in self.scope if entry != scope_entry and ProteusHelpers.covers(scope_entry, entry)]
+                if inside:
+                    continue
+                covered = [scope_entry for scope_entry in self.scope if ProteusHelpers.covers(entry, scope_entry)]
+                if covered:
+                    raise ValueError(f"scope_exclude entry {entry!r} removes the scope entries {covered} entirely; remove them from scope instead")
+                raise ValueError(f"scope_exclude entry {entry!r} is not inside any scope entry ({self.scope})")
+
         # resolver setting checks
         if self.resolve:
+            if self.scope is None:
+                raise ValueError("scope is required when resolve is enabled, so no DNS traffic goes outside the target. Set it with --scope DOMAIN, or turn resolving off with --no-resolve")
+
             if self.resolved_path is not None:
                 test_path = pathlib.Path(self.resolved_path)
                 if test_path.is_dir():
@@ -163,3 +187,25 @@ class ProteusConfig:
 
                 if self.wildcard_probe_length < 1 or self.wildcard_probe_length > LABEL_CHAR_LIMIT:
                     raise ValueError(f"wildcard_probe_length ({self.wildcard_probe_length}) needs to be between 1 and {LABEL_CHAR_LIMIT}")
+
+    @staticmethod
+    def _clean_scope_entries(setting: str, entries: list[str]) -> list[str]:
+        if not isinstance(entries, list):
+            raise ValueError(f"{setting} ({entries!r}) must be a list")
+        if not entries:
+            raise ValueError(f"{setting} must contain at least one domain")
+        cleaned = []
+        rejected = []
+        for entry in entries:
+            if not isinstance(entry, str):
+                rejected.append(entry)
+                continue
+            clean = ProteusHelpers.clean_scope_entry(entry)
+            # parse_domain without a scope is None for a bare public suffix like "com" or "co.uk"
+            if not ProteusHelpers.is_valid_domain(clean) or ProteusHelpers.parse_domain(clean) is None:
+                rejected.append(entry)
+            elif clean not in cleaned:
+                cleaned.append(clean)
+        if rejected:
+            raise ValueError(f"{setting} ({entries}) contains entries that are not a domain with a registrable part (a bare public suffix like 'com' is not allowed): {rejected}")
+        return cleaned

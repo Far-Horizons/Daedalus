@@ -6,6 +6,8 @@ from ProteusHarvester import ProteusHarvester
 from ProteusHelpers import is_valid_domain, parse_domain
 from ProteusPermutator import ProteusPermutator
 
+# Configs in this file use resolve=False: resolving needs a scope, and nothing here resolves.
+
 
 # every strategy generate() can run; each one has an enable_<name> toggle in the config
 ALL_STRATEGIES = ("prepend", "insert", "hyphenate", "concat", "replace", "add_numbers", "replace_numbers")
@@ -22,7 +24,7 @@ def make_permutator(common_words=None, harvested_words=None, max_words=None, pri
 
     # known_path is required by the config, but the permutator never reads it
     config = ProteusConfig(
-        known_path="unused",
+        resolve=False, known_path="unused",
         max_permutation_words=max_words,
         common_word_priority=priority,
         min_word_occurrence=min_occurrence,
@@ -168,7 +170,7 @@ def test_building_twice_does_not_go_over_the_cap():
 
 def test_common_words_have_priority_by_default():
     # no common_word_priority passed at all, so this is the config's own default
-    config = ProteusConfig(known_path="unused", max_permutation_words=1)
+    config = ProteusConfig(resolve=False, known_path="unused", max_permutation_words=1)
     p = ProteusPermutator(config, harvested_domains=set(), common_words=["www"], harvested_words=Counter({"staging": 5}))
     p.build_wordlist()
     assert p.wordlist == {"www"}
@@ -398,7 +400,7 @@ def test_hyphenate_uses_every_word():
 
 def test_hyphenate_follows_deep_all_when_not_set():
     # deep_hyphenate left unset, so deep_all=False should make hyphenate shallow
-    config = ProteusConfig(known_path="unused", deep_all=False)
+    config = ProteusConfig(resolve=False, known_path="unused", deep_all=False)
     p = ProteusPermutator(config, harvested_domains={"api.main.example.com"})
     p.wordlist = {"dev"}
     p.hyphenate()
@@ -459,7 +461,7 @@ def test_concat_uses_its_own_depth_setting():
 
 
 def test_concat_follows_deep_all_when_not_set():
-    config = ProteusConfig(known_path="unused", deep_all=False)
+    config = ProteusConfig(resolve=False, known_path="unused", deep_all=False)
     p = ProteusPermutator(config, harvested_domains={"api.main.example.com"})
     p.wordlist = {"dev"}
     p.concat()
@@ -642,7 +644,7 @@ def test_add_numbers_does_not_need_a_wordlist():
 
 
 def test_add_numbers_follows_deep_all_when_not_set():
-    config = ProteusConfig(known_path="unused", deep_all=False, numbers_floor=1, numbers_ceiling=1,
+    config = ProteusConfig(resolve=False, known_path="unused", deep_all=False, numbers_floor=1, numbers_ceiling=1,
                            numbers_zero_padding=False)
     p = ProteusPermutator(config, harvested_domains={"api.main.example.com"})
     p.add_numbers()
@@ -820,7 +822,7 @@ def test_generate_combines_all_enabled_strategies():
 
 def test_generate_with_defaults_matches_design_table():
     # only config defaults: every strategy enabled and deep_all=True, so this is the whole design table
-    config = ProteusConfig(known_path="unused")
+    config = ProteusConfig(resolve=False, known_path="unused")
     p = ProteusPermutator(config, harvested_domains={"api1.main.example.com"})
     p.wordlist = {"dev"}
     p.generate()
@@ -856,7 +858,7 @@ def test_generate_twice_gives_the_same_result():
 
 def harvested_permutator():
     # the real route: known domains go through the harvester, and its results feed a permutator with default settings
-    config = ProteusConfig(known_path="unused")
+    config = ProteusConfig(resolve=False, known_path="unused")
     harvester = ProteusHarvester(config)
     harvester.harvest([
         "api1.main.example.com",
@@ -902,3 +904,73 @@ def test_generate_with_no_words_only_runs_number_strategies():
                         deep_add_numbers=True)
     p.generate()
     assert p.generated_domains == DESIGN_TABLE["add_numbers"] | DESIGN_TABLE["replace_numbers"]
+
+
+# --- scope and exclusions ---
+
+from ProteusHelpers import in_scope
+
+MESSWITHDNS_KNOWN = {"alias.teapot491.messwithdns.com", "real.wild.teapot491.messwithdns.com",
+                     "sub1.teapot491.messwithdns.com", "sub2.teapot491.messwithdns.com",
+                     "wild.teapot491.messwithdns.com", "teapot491.messwithdns.com"}
+
+
+def scoped_permutator(harvested_domains, words, scope=None, exclude=None, **settings):
+    config = ProteusConfig(resolve=False, known_path="unused", scope=scope, scope_exclude=exclude, **settings)
+    return ProteusPermutator(config, set(harvested_domains), common_words=list(words))
+
+
+def test_without_a_scope_messwithdns_names_leak_into_other_zones():
+    # the problem scope solves: teapot491 is just a label, so replace and insert leave the zone
+    p = scoped_permutator(MESSWITHDNS_KNOWN | {"messwithdns.com"}, ["dev", "sandbox"])
+    p.generate()
+    assert any(not name.endswith(".teapot491.messwithdns.com") for name in p.generated_domains)
+
+
+def test_with_a_scope_every_strategy_stays_inside_it():
+    p = scoped_permutator(MESSWITHDNS_KNOWN, ["dev", "sandbox", "api"], scope=["teapot491.messwithdns.com"])
+    p.generate()
+    assert p.generated_domains
+    assert all(name.endswith(".teapot491.messwithdns.com") for name in p.generated_domains)
+
+
+def test_with_a_scope_the_scope_entry_itself_is_never_changed():
+    p = scoped_permutator(MESSWITHDNS_KNOWN, ["dev"], scope=["teapot491.messwithdns.com"])
+    p.generate()
+    # without a scope, replace_numbers would turn teapot491 into teapot000..teapot009 and replace would swap it for dev
+    assert {name.split(".")[-3] for name in p.generated_domains} == {"teapot491"}
+    assert "sub1.dev.teapot491.messwithdns.com" in p.generated_domains   # insert below the apex still works
+
+
+def test_harvested_domains_outside_the_scope_are_ignored():
+    p = scoped_permutator({"api.example.com", "api.example.net"}, ["dev"], scope=["example.com"])
+    p.generate()
+    assert all(name.endswith(".example.com") for name in p.generated_domains)
+
+
+@pytest.mark.parametrize("strategy_name, candidate", [
+    ("insert", "api.corp.example.com"),     # insert puts the word between api and the apex
+    ("prepend", "corp.example.com"),        # prepend on the apex example.com
+    ("prepend", "corp.api.example.com"),    # not under corp.example.com: allowed
+])
+def test_exclusions_drop_generated_candidates(strategy_name, candidate):
+    toggles = {f"enable_{name}": name == strategy_name for name in ALL_STRATEGIES}
+    p = scoped_permutator({"api.example.com", "example.com"}, ["corp"], scope=["example.com"], exclude=["corp.example.com"], **toggles)
+    p.generate()
+    expected = in_scope(candidate, ["example.com"], ["corp.example.com"])
+    assert (candidate in p.generated_domains) is expected
+
+
+def test_no_candidate_is_ever_excluded():
+    p = scoped_permutator({"api.example.com", "vpn.example.com", "example.com"}, ["corp", "dev", "vpn"],
+                          scope=["example.com"], exclude=["corp.example.com", "dev.vpn.example.com"])
+    p.generate()
+    assert p.generated_domains
+    assert all(in_scope(name, ["example.com"], ["corp.example.com", "dev.vpn.example.com"]) for name in p.generated_domains)
+
+
+def test_with_a_scope_the_scope_entry_is_the_apex_of_every_harvested_domain():
+    # the candidate check alone would also keep the output in scope; this checks that the permutator
+    # doesn't build (and then throw away) out-of-scope candidates in the first place
+    p = scoped_permutator(MESSWITHDNS_KNOWN, ["dev"], scope=["teapot491.messwithdns.com"])
+    assert {domain.apex for domain in p.harvested_domains} == {"teapot491.messwithdns.com"}

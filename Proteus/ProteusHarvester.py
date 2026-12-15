@@ -18,19 +18,23 @@ class ProteusHarvester:
             if not ProteusHelpers.is_valid_domain(domain) or domain in self.seen_domains:
                 continue
             self.seen_domains.add(domain)
-            parsed = ProteusHelpers.parse_domain(domain)
+            # None for names outside the scope, excluded names, and names without a registrable domain
+            parsed = ProteusHelpers.parse_domain(domain, scope=self.config.scope, exclude=self.config.scope_exclude)
             if parsed is None:
                 continue
             
-            # Add the (sub)domain words to the counter
-            for sw in parsed.labels:
+            # Add the (sub)domain words to the counter. Words come from the name as the public suffix list splits it,
+            # so they are the same with or without a scope: with scope teapot491.messwithdns.com, "messwithdns" is still a word.
+            # That is safe: words only end up below the apex, so a word from above the scope can't take a name out of it.
+            registrable = ProteusHelpers.parse_domain(domain)
+            for sw in registrable.labels:
                 self.harvested_words[sw] += 1
                 if self.config.harvest_split_hyphens and "-" in sw and not sw.startswith(PUNYCODE_PREFIX): # harvest individual words in a word with hyphens
                     split_words = sw.split("-")
                     for split_word in split_words:
                         if split_word:
                             self.harvested_words[split_word] += 1
-            self.harvested_words[parsed.domain] += 1
+            self.harvested_words[registrable.domain] += 1
 
             # Add the (sub)domains to the set
             self.harvested_domains.add(parsed.apex)

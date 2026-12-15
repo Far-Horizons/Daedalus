@@ -4,11 +4,16 @@ from ProteusIO import ProteusIO
 from ProteusPermutator import ProteusPermutator
 from ProteusResolver import ProteusResolver, ResolverResult
 import ProteusCLI
+import sys
 
 def run(config: ProteusConfig) -> ResolverResult | None:
     io = ProteusIO(config=config)
     harvester = ProteusHarvester(config=config)
     harvester.harvest(io.load_known())
+    # seen_domains holds every valid known domain; the ones the harvester didn't keep are outside the scope, excluded, or have no registrable domain
+    skipped = harvester.seen_domains - harvester.harvested_domains
+    if skipped:
+        print(f"Skipped {len(skipped)} known domains outside the scope (or without a registrable domain)", file=sys.stderr)
     permutator = ProteusPermutator(config=config, harvested_domains=harvester.harvested_domains, common_words=io.load_common(), harvested_words=harvester.harvested_words)
     permutator.generate()
     # written before resolving, so a crash or Ctrl-C during a long resolve doesn't lose the list
@@ -16,8 +21,7 @@ def run(config: ProteusConfig) -> ResolverResult | None:
 
     if not config.resolve:
         return None
-    # seen_domains also holds names without a registrable domain (like "co.uk"), which the harvester skipped;
-    # only the ones that made it into harvested_domains are in scope
+    # seen_domains also holds the skipped names above; only the ones that made it into harvested_domains are in scope
     input_names = harvester.harvested_domains & harvester.seen_domains
     # parents the harvester added, like main.example.com for api.main.example.com
     inferred_names = harvester.harvested_domains - harvester.seen_domains

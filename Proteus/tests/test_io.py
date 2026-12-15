@@ -7,6 +7,8 @@ from ProteusConfig import ProteusConfig
 from ProteusIO import ProteusIO
 from ProteusResolver import ResolverResult, ResolvedDomain, FailedQuery, WildcardParent, DNSRecord, NameSource
 
+# Configs in this file use resolve=False: resolving needs a scope, and nothing here resolves.
+
 
 def make_io(tmp_path, known_lines=None, common_lines=None, max_common_words=None, max_permutation_words=500):
     # tmp_path is a fresh, empty folder that pytest creates for each test
@@ -16,7 +18,7 @@ def make_io(tmp_path, known_lines=None, common_lines=None, max_common_words=None
     common_file.write_text("\n".join(common_lines or []) + "\n")
 
     config = ProteusConfig(
-        known_path=known_file,
+        resolve=False, known_path=known_file,
         common_path=common_file,
         max_common_words=max_common_words,
         # passed explicitly: with a max set, enforce_consistency turns an unset max_common_words into that max
@@ -121,7 +123,7 @@ def test_common_limit_keeps_top_of_file(tmp_path):
 def test_shipped_common_word_list_loads_completely():
     # the real common_words/most_common.txt: every line must be a usable word.
     # A line that is not a valid label, or a repeated word, would be dropped without any warning.
-    config = ProteusConfig(known_path="unused", max_permutation_words=None)
+    config = ProteusConfig(resolve=False, known_path="unused", max_permutation_words=None)
     words = ProteusIO(config).load_common()
     with open(config.common_path) as f:
         lines_in_file = [line for line in f if line.strip()]
@@ -151,13 +153,13 @@ def test_windows_line_endings_are_stripped(tmp_path):
 # --- errors ---
 
 def test_missing_file_raises(tmp_path):
-    config = ProteusConfig(known_path=tmp_path / "does_not_exist.txt")
+    config = ProteusConfig(resolve=False, known_path=tmp_path / "does_not_exist.txt")
     with pytest.raises(FileNotFoundError):
         ProteusIO(config).load_known()
 
 
 def test_missing_common_file_raises(tmp_path):
-    config = ProteusConfig(known_path=tmp_path / "known.txt", common_path=tmp_path / "does_not_exist.txt")
+    config = ProteusConfig(resolve=False, known_path=tmp_path / "known.txt", common_path=tmp_path / "does_not_exist.txt")
     with pytest.raises(FileNotFoundError):
         ProteusIO(config).load_common()
 
@@ -234,7 +236,7 @@ def test_write_lines_output_can_be_read_back(tmp_path):
 
 def make_write_io(gen_domains_path):
     # always given an explicit path, so these tests can never write into the real Proteus/outputs folder
-    return ProteusIO(ProteusConfig(known_path="unused", gen_domains_path=gen_domains_path))
+    return ProteusIO(ProteusConfig(resolve=False, known_path="unused", gen_domains_path=gen_domains_path))
 
 
 def test_generated_domains_are_all_written(tmp_path):
@@ -295,7 +297,7 @@ CNAME = dns.rdatatype.RdataType.CNAME
 
 def make_result_io(resolved_path):
     # always given an explicit path, so these tests can never write into the real Proteus/outputs folder
-    return ProteusIO(ProteusConfig(known_path="unused", resolved_path=resolved_path))
+    return ProteusIO(ProteusConfig(resolve=False, known_path="unused", resolved_path=resolved_path))
 
 
 def domain(name, source=NameSource.GENERATED, records=None):

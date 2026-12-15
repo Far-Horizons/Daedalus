@@ -49,6 +49,8 @@ FLOAT_FLAGS = [
 # Every setting that takes one or more values.
 LIST_FLAGS = [
     ("--resolver-rtypes", "resolver_rtypes"),
+    ("--scope", "scope"),
+    ("--scope-exclude", "scope_exclude"),
 ]
 
 # Every setting that takes a path.
@@ -76,8 +78,9 @@ def write_json(tmp_path, data):
 
 
 def config_from(argv):
-    # the same two steps main() does
-    return build_config(parse_args(argv))
+    # the same two steps main() does. Resolving (on by default) needs a scope, so one is added at the end;
+    # --scope is a flag, so it also ends a list flag like --resolver-rtypes that comes before it
+    return build_config(parse_args(argv + ["--scope", "example.com"]))
 
 
 # --- parse_args: the two arguments that are not settings ---
@@ -205,7 +208,7 @@ def test_path_flag_is_read(flag, setting):
 # --- build_config: where the values come from ---
 
 def test_no_flags_gives_the_default_config():
-    assert config_from(["known.txt"]) == ProteusConfig(known_path="known.txt")
+    assert config_from(["known.txt"]) == ProteusConfig(known_path="known.txt", scope=["example.com"])
 
 
 def test_known_path_ends_up_in_the_config():
@@ -492,3 +495,41 @@ def test_resolved_path_flag_pointing_at_a_folder_raises(tmp_path):
 def test_no_resolve_flag_beats_json(tmp_path):
     path = write_json(tmp_path, {"resolve": True})
     assert config_from(["known.txt", "--config", str(path), "--no-resolve"]).resolve is False
+
+
+# --- scope flags ---
+# these build the config themselves: config_from adds its own --scope at the end
+
+def test_scope_flag_reads_several_values():
+    assert parse_args(["known.txt", "--scope", "example.com", "*.shop.example.org"]).scope == ["example.com", "*.shop.example.org"]
+
+
+def test_scope_exclude_flag_reads_several_values():
+    args = parse_args(["known.txt", "--scope-exclude", "corp.example.com", "vpn.example.com"])
+    assert args.scope_exclude == ["corp.example.com", "vpn.example.com"]
+
+
+def test_scope_flags_end_up_cleaned_in_the_config():
+    config = build_config(parse_args(["known.txt", "--scope", "*.Example.com", "--scope-exclude", "*.corp.example.com"]))
+    assert config.scope == ["example.com"]
+    assert config.scope_exclude == ["corp.example.com"]
+
+
+def test_no_scope_flag_raises_when_resolving():
+    with pytest.raises(ValueError, match="scope is required"):
+        build_config(parse_args(["known.txt"]))
+
+
+def test_no_scope_flag_is_fine_with_no_resolve():
+    assert build_config(parse_args(["known.txt", "--no-resolve"])).scope is None
+
+
+def test_scope_flag_beats_json(tmp_path):
+    path = write_json(tmp_path, {"scope": ["example.org"]})
+    config = build_config(parse_args(["known.txt", "--config", str(path), "--scope", "example.com"]))
+    assert config.scope == ["example.com"]
+
+
+def test_scope_from_json_stays_when_the_flag_is_not_given(tmp_path):
+    path = write_json(tmp_path, {"scope": ["example.org"]})
+    assert build_config(parse_args(["known.txt", "--config", str(path)])).scope == ["example.org"]
