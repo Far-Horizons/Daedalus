@@ -908,7 +908,7 @@ def test_generate_with_no_words_only_runs_number_strategies():
 
 # --- scope and exclusions ---
 
-from ProteusHelpers import in_scope
+from ProteusScope import in_scope
 
 MESSWITHDNS_KNOWN = {"alias.teapot491.messwithdns.com", "real.wild.teapot491.messwithdns.com",
                      "sub1.teapot491.messwithdns.com", "sub2.teapot491.messwithdns.com",

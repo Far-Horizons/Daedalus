@@ -19,6 +19,7 @@ SCOPE = ["example.com"]
 # the values here are what __post_init__ turns them into.
 EXPECTED_DEFAULTS = {
     "max_common_words": 500,
+    "silent": False,
     "harvest_split_hyphens": True,
     "max_permutation_words": 500,
     "common_word_priority": True,

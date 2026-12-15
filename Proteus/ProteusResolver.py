@@ -1,90 +1,40 @@
 from dataclasses import dataclass
-from enum import Enum
 from ProteusConfig import ProteusConfig
+from ProteusPacer import Pacer
+from ProteusResults import NameSource, DNSRecord, FailedQuery, ResolvedDomain, WildcardParent, ResolverResult
 from collections.abc import Iterable
+import ProteusConsole
 import ProteusHelpers
+import ProteusScope
 import random
 import string
 import asyncio
-import sys
 import time
 import dns.asyncresolver, dns.rdatatype, dns.resolver, dns.exception, dns.message
 
-# Pacing (AIMD: additive increase, multiplicative decrease). Every PACE_WINDOW finished lookups, the pacer looks at how many got no answer
-PACE_WINDOW = 100           # lookups per decision
-SLOW_DOWN_SHARE = 0.20      # this share or more got no answer: halve the rate
-SPEED_UP_SHARE = 0.05       # this share or less got no answer: raise the rate
-SPEED_UP_STEP = 0.10        # raise it by this share of the maximum rate
+PROGRESS_INTERVAL = 5.0     # seconds between status lines
 
 
-def report_info(message: str) -> None:
-    # informational output goes to stderr, so stdout stays clean for piping
-    print(message, file=sys.stderr)
+class Progress:
+    """How far one phase (probing parents, or resolving names) is, for the status line."""
 
+    def __init__(self, total: int, pacer: Pacer, clock=time.monotonic):
+        self.total = total
+        self.done = 0       # parents probed, or names finished (found, gone, or given up)
+        self.pacer = pacer
+        self.clock = clock
+        self.last_time = clock()
+        self.last_lookups = pacer.lookups
 
-class Pacer:
-    """Lets at most `rate` lookups start per second, and adapts the rate to how many recent lookups got no answer:
-    halve it when many did (a quick, strong reaction), raise it by a small step when (almost) none did (a slow recovery).
-    One Pacer per run, so the resolver object itself keeps no per-run state."""
-
-    def __init__(self, max_rate: float, min_rate: float, report=report_info, clock=time.monotonic, sleep=asyncio.sleep):
-        self.max_rate = max_rate
-        self.min_rate = min_rate
-        self.rate = max_rate
-        self.report = report
-        self.clock = clock          # clock and sleep can be replaced, so tests don't have to wait in real time
-        self.sleep = sleep
-        self.next_start = 0.0       # the earliest moment the next lookup may start
-        self.window: list[bool] = []    # one entry per finished lookup: did it get an answer?
-
-    async def wait_turn(self) -> None:
-        # claim the next free start time, then wait for it. There is no await between reading and updating
-        # next_start, so two workers can never claim the same start time
+    def lookups_per_second(self) -> float:
+        # measured since the previous status line, so it shows what is happening now, not an average of the whole run
         now = self.clock()
-        start = max(now, self.next_start)
-        self.next_start = start + 1 / self.rate
-        if start > now:
-            await self.sleep(start - now)
+        elapsed = now - self.last_time
+        rate = (self.pacer.lookups - self.last_lookups) / elapsed if elapsed > 0 else 0.0
+        self.last_time = now
+        self.last_lookups = self.pacer.lookups
+        return rate
 
-    def record(self, got_answer: bool) -> None:
-        self.window.append(got_answer)
-        if len(self.window) < PACE_WINDOW:
-            return
-        no_answer_share = self.window.count(False) / len(self.window)
-        self.window = []    # the next decision only looks at lookups made after this one
-        if no_answer_share >= SLOW_DOWN_SHARE and self.rate > self.min_rate:
-            self._change_rate(max(self.min_rate, self.rate / 2), "slowing down", no_answer_share)
-        elif no_answer_share <= SPEED_UP_SHARE and self.rate < self.max_rate:
-            self._change_rate(min(self.max_rate, self.rate + SPEED_UP_STEP * self.max_rate), "speeding up", no_answer_share)
-
-    def _change_rate(self, new_rate: float, what: str, no_answer_share: float) -> None:
-        self.report(f"{what}: {self.rate:.3g} -> {new_rate:.3g} lookups/s ({no_answer_share:.0%} of the last {PACE_WINDOW} lookups got no answer)")
-        self.rate = new_rate
-
-
-class NameSource(Enum):
-    INPUT = "input"            # in the known domains file
-    INFERRED = "inferred"      # a parent of a known domain, added by the harvester
-    GENERATED = "generated"    # made by the permutator; the only source a wildcard can reject
-
-@dataclass(frozen=True)
-class DNSRecord:
-    owner: str
-    rtype: dns.rdatatype.RdataType
-    value: str   # an IP for A/AAAA, a target name for CNAME/DNAME
-
-@dataclass
-class FailedQuery:
-    name: str
-    source: NameSource
-    rtype: dns.rdatatype.RdataType
-    fails: int
-
-@dataclass
-class ResolvedDomain:
-    name: str
-    source: NameSource
-    records: list[DNSRecord]
 
 @dataclass
 class LookupResult:
@@ -92,19 +42,6 @@ class LookupResult:
     records: list[DNSRecord]
     answered_types: list[dns.rdatatype.RdataType]
     failed_types: list[dns.rdatatype.RdataType]
-
-@dataclass
-class WildcardParent:
-    name: str        
-    ips: set[str]   # every IP seen across all probes
-    rejected: int   # how many candidates were dropped because of it
-
-@dataclass
-class ResolverResult:
-    resolved: list[ResolvedDomain]
-    exist_without_ip: list[ResolvedDomain]
-    wildcards: dict[str, WildcardParent]
-    failed: list[FailedQuery]
 
 @dataclass
 class PendingName:
@@ -124,9 +61,6 @@ class ProteusResolver:
         self.resolver.lifetime = self.config.resolver_lifetime
         self.rtypes = [dns.rdatatype.from_text(rtype_string) for rtype_string in self.config.resolver_rtypes]
 
-    def _report(self, message: str) -> None:
-        report_info(message)
-
     def resolve_all(self, generated: Iterable[str], input_names: Iterable[str] = (), inferred_names: Iterable[str] = ()) -> ResolverResult:
         return asyncio.run(self._resolve_all_async(generated, input_names, inferred_names))
 
@@ -141,8 +75,14 @@ class ProteusResolver:
         for name in input_names:
             sources[name] = NameSource.INPUT
         self._check_scope(sources)
+        console = ProteusConsole.Console(silent=self.config.silent)
+        started = time.monotonic()
+
+        def elapsed() -> str:
+            return ProteusConsole.format_duration(time.monotonic() - started)
+
         # one pacer for the whole run: probes and names share the same rate
-        pacer = Pacer(max_rate=self.config.resolver_rate, min_rate=self.config.resolver_min_rate, report=self._report)
+        pacer = Pacer(max_rate=self.config.resolver_rate, min_rate=self.config.resolver_min_rate, report=console.info)
         if self.config.wildcard_detection:
             parents: set[str] = set()
             for name in sources:
@@ -155,24 +95,61 @@ class ProteusResolver:
             probe_queue = asyncio.Queue()
             for parent in parents:
                 probe_queue.put_nowait(parent)
-            await self._run_workers(probe_queue, self._probe_worker, results, pacer)
+            probe_progress = Progress(total=len(parents), pacer=pacer)
+
+            def describe_probing() -> str:
+                return (f"probing parents: {probe_progress.done:,}/{probe_progress.total:,}, wildcards: {len(results.wildcards):,}, "
+                        f"{probe_progress.lookups_per_second():.1f} lookups/s, {elapsed()}")
+
+            await self._run_phase(probe_queue, self._probe_worker, describe_probing, console, results, pacer, probe_progress, console)
         
         name_queue = asyncio.Queue()
         for name, source in sources.items():
             name_queue.put_nowait(PendingName(name=name, remaining_types=dict.fromkeys(self.rtypes, 0), records=[], given_up={}, source=source))
-        await self._run_workers(name_queue, self._worker, results, pacer)
+        name_progress = Progress(total=len(sources), pacer=pacer)
+
+        def describe_resolving() -> str:
+            return (f"resolving names: {name_progress.done:,}/{name_progress.total:,}, resolved: {len(results.resolved):,}, "
+                    f"without IP: {len(results.exist_without_ip):,}, failed: {self._failed_names(results):,}, "
+                    f"{name_progress.lookups_per_second():.1f} lookups/s, {elapsed()}")
+
+        await self._run_phase(name_queue, self._worker, describe_resolving, console, results, pacer, name_progress, console)
+        rejected = sum(wildcard.rejected for wildcard in results.wildcards.values())
+        console.info(f"done in {elapsed()}: {len(results.resolved):,} of {len(sources):,} names resolved, "
+                     f"{len(results.exist_without_ip):,} without IP, {self._failed_names(results):,} failed; "
+                     f"{len(results.wildcards):,} wildcards ({rejected:,} names rejected)")
         return results
+
+    @staticmethod
+    def _failed_names(results: ResolverResult) -> int:
+        # failed holds one entry per record type that was given up, so count names, not entries
+        return len({failed.name for failed in results.failed})
+
+    async def _run_phase(self, queue: asyncio.Queue, worker, describe, console: ProteusConsole.Console, *worker_args) -> None:
+        reporter = asyncio.create_task(self._report_progress(describe, console))
+        try:
+            await self._run_workers(queue, worker, *worker_args)
+        finally:
+            reporter.cancel()
+        # the final state of the phase stays on screen
+        console.status(describe())
+        console.end_status()
+
+    async def _report_progress(self, describe, console: ProteusConsole.Console) -> None:
+        while True:
+            await asyncio.sleep(PROGRESS_INTERVAL)
+            console.status(describe())
 
     def _check_scope(self, names: Iterable[str]) -> None:
         # The last line of defence: with the scope entry as apex, no name outside the scope should get this far.
         # Reaching it means a bug upstream or a caller passing such names, and raising before the first query means nothing was sent.
         if self.config.scope is None:
             raise ValueError("the resolver needs a scope (config.scope), so no DNS traffic goes outside the target")
-        outside = sorted(name for name in names if not ProteusHelpers.in_scope(name, self.config.scope, self.config.scope_exclude))
+        outside = sorted(name for name in names if not ProteusScope.in_scope(name, self.config.scope, self.config.scope_exclude))
         if outside:
             raise ValueError(f"refusing to resolve {len(outside)} names outside the scope {self.config.scope} (excluded: {self.config.scope_exclude}), for example {outside[:5]}")
 
-    async def _worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer) -> None:
+    async def _worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer, progress: Progress, console: ProteusConsole.Console) -> None:
         while True:
             item = await queue.get()
             try:
@@ -180,8 +157,10 @@ class ProteusResolver:
                 result = await self._lookup(name=item.name, rtypes=rtypes, pacer=pacer)
                 if result.nxdomain:
                     if not item.answered:
+                        progress.done += 1
                         continue
                     self._finalize(item=item, results=results)
+                    progress.done += 1
                     continue
                 for record in result.records:
                     if record not in item.records:
@@ -201,12 +180,14 @@ class ProteusResolver:
                     queue.put_nowait(item=item)
                 else:
                     self._finalize(item=item, results=results)
+                    progress.done += 1
             except Exception as e:
-                print(f"worker failed on {item.name}: {e!r}")
+                progress.done += 1      # the name is lost, but the count has to reach the total
+                console.error(f"worker failed on {item.name}: {e!r}")
             finally:
                 queue.task_done()
 
-    async def _probe_worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer) -> None:
+    async def _probe_worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer, progress: Progress, console: ProteusConsole.Console) -> None:
         while True:
             parent = await queue.get()
             try:
@@ -214,8 +195,9 @@ class ProteusResolver:
                 if wildcard is not None:
                     results.wildcards[parent] = wildcard
             except Exception as e:
-                print(f"probe worker failed on {parent}: {e!r}")
+                console.error(f"probe worker failed on {parent}: {e!r}")
             finally:
+                progress.done += 1
                 queue.task_done()
 
     async def _run_workers(self, queue: asyncio.Queue, worker, *args) -> None:

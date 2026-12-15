@@ -5,7 +5,7 @@ import dns.rdatatype
 import pytest
 from ProteusConfig import ProteusConfig
 from ProteusIO import ProteusIO
-from ProteusResolver import ResolverResult, ResolvedDomain, FailedQuery, WildcardParent, DNSRecord, NameSource
+from ProteusResults import ResolverResult, ResolvedDomain, FailedQuery, WildcardParent, DNSRecord, NameSource
 
 # Configs in this file use resolve=False: resolving needs a scope, and nothing here resolves.
 

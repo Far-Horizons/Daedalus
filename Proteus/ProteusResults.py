@@ -1,0 +1,41 @@
+from dataclasses import dataclass
+from enum import Enum
+import dns.rdatatype
+
+
+class NameSource(Enum):
+    INPUT = "input"            # in the known domains file
+    INFERRED = "inferred"      # a parent of a known domain, added by the harvester
+    GENERATED = "generated"    # made by the permutator; the only source a wildcard can reject
+
+@dataclass(frozen=True)
+class DNSRecord:
+    owner: str
+    rtype: dns.rdatatype.RdataType
+    value: str   # an IP for A/AAAA, a target name for CNAME/DNAME
+
+@dataclass
+class FailedQuery:
+    name: str
+    source: NameSource
+    rtype: dns.rdatatype.RdataType
+    fails: int
+
+@dataclass
+class ResolvedDomain:
+    name: str
+    source: NameSource
+    records: list[DNSRecord]
+
+@dataclass
+class WildcardParent:
+    name: str        
+    ips: set[str]   # every IP seen across all probes
+    rejected: int   # how many candidates were dropped because of it
+
+@dataclass
+class ResolverResult:
+    resolved: list[ResolvedDomain]
+    exist_without_ip: list[ResolvedDomain]
+    wildcards: dict[str, WildcardParent]
+    failed: list[FailedQuery]

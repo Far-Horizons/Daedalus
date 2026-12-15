@@ -1,6 +1,6 @@
 from ProteusConfig import ProteusConfig
 from ProteusConstants import LABEL_RE
-from ProteusResolver import ResolverResult, ResolvedDomain
+from ProteusResults import ResolverResult, ResolvedDomain
 from collections.abc import Iterable
 from datetime import datetime, timezone
 import dns.rdatatype

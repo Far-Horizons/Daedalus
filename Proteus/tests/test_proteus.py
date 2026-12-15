@@ -8,7 +8,8 @@ import pytest
 import Proteus
 import ProteusConfig as config_module
 from ProteusConfig import ProteusConfig
-from ProteusResolver import ProteusResolver, ResolverResult, LookupResult, DNSRecord, NameSource
+from ProteusResolver import ProteusResolver, LookupResult
+from ProteusResults import ResolverResult, DNSRecord, NameSource
 
 # Importing Proteus above is a test of its own: if Proteus.py called main() at the bottom
 # without the `if __name__ == "__main__":` guard, the import would already run the tool.
@@ -503,3 +504,27 @@ def test_script_help_explains_the_arguments(tmp_path):
     assert result.returncode == 0
     assert "known_path" in result.stdout
     assert "--config" in result.stdout
+
+
+# --- output: summary and silent ---
+
+def test_run_prints_progress_and_a_summary_on_stderr(tmp_path, fake_dns, capsys):
+    fake_dns.hits["dev.example.com"] = "192.0.2.1"
+    Proteus.run(make_config(tmp_path, ["api.example.com"], ["dev"], **ONLY_PREPEND))
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "resolving names: 7/7" in captured.err
+    assert "1 of 7 names resolved" in captured.err
+
+
+def test_run_silent_prints_nothing(tmp_path, fake_dns, capsys):
+    known = ["api.example.com", "co.uk"]     # co.uk would normally give the "Skipped" message
+    Proteus.run(make_config(tmp_path, known, ["dev"], silent=True, **ONLY_PREPEND))
+    assert capsys.readouterr().err == ""
+
+
+def test_main_short_silent_flag(tmp_path, monkeypatch, fake_dns, capsys):
+    set_command_line(monkeypatch, tmp_path, "-s")
+    Proteus.main()
+    assert capsys.readouterr().err == ""
+    assert (tmp_path / "resolved.json").exists()

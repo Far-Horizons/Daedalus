@@ -7,7 +7,8 @@ import dns.resolver
 import dns.exception
 import dns.rrset
 from ProteusConfig import ProteusConfig
-from ProteusResolver import ProteusResolver, DNSRecord, PendingName, ResolverResult, WildcardParent, NameSource
+from ProteusResolver import ProteusResolver, PendingName
+from ProteusResults import DNSRecord, ResolverResult, WildcardParent, NameSource
 
 # These tests never send DNS traffic: every ProteusResolver gets a FakeResolver instead of
 # the real dns.asyncresolver.Resolver. The fake builds the same objects dnspython would
@@ -783,7 +784,7 @@ def test_one_broken_name_does_not_stop_the_run(capsys):
     plan["broken.example.com"] = {"A": "bug"}
     result = resolve_with_deadline(make_resolver(plan), list(plan))
     assert len(result.resolved) == len(plan) - 1
-    assert "broken.example.com" in capsys.readouterr().out
+    assert "broken.example.com" in capsys.readouterr().err
 
 
 def test_a_bug_on_every_name_still_finishes(capsys):
@@ -792,7 +793,7 @@ def test_a_bug_on_every_name_still_finishes(capsys):
     plan = {name: {"A": "bug"} for name in names}
     result = resolve_with_deadline(make_resolver(plan), names)
     assert result.resolved == []
-    lines = capsys.readouterr().out.splitlines()
+    lines = capsys.readouterr().err.splitlines()
     assert sum(line.startswith("worker failed") for line in lines) == len(names)
 
 
@@ -1137,7 +1138,7 @@ def test_a_broken_probe_is_reported_and_the_run_goes_on(capsys):
     result = resolve_with_deadline(resolver, list(plan))
     assert [d.name for d in result.resolved] == ["a.example.com"]
     assert result.wildcards == {}
-    assert "probe worker failed on example.com" in capsys.readouterr().out
+    assert "probe worker failed on example.com" in capsys.readouterr().err
 
 
 def test_a_bug_on_every_probe_still_finishes(capsys):
@@ -1146,7 +1147,7 @@ def test_a_bug_on_every_probe_still_finishes(capsys):
     wildcards = {f"p{i}.example.com": {"A": "bug"} for i in range(WORKERS * 2)}
     result = resolve_with_deadline(make_resolver(all_hit(names), wildcards=wildcards), names)
     assert len(result.resolved) == len(names)
-    lines = capsys.readouterr().out.splitlines()
+    lines = capsys.readouterr().err.splitlines()
     assert sum(line.startswith("probe worker failed") for line in lines) == len(names)
 
 
@@ -1452,182 +1453,10 @@ def test_the_probe_guard_stops_a_parent_outside_the_scope(monkeypatch):
     assert resolver.resolver.asked == []
 
 
-# --- pacing: the Pacer on its own ---
-
-import time
-import ProteusResolver as resolver_module
-from ProteusResolver import Pacer, PACE_WINDOW, SLOW_DOWN_SHARE, SPEED_UP_SHARE, SPEED_UP_STEP
-
-
-class FakeClock:
-    """A clock that only moves when the pacer sleeps, so tests never wait in real time."""
-
-    def __init__(self):
-        self.now = 100.0
-        self.sleeps = []
-
-    def __call__(self):
-        return self.now
-
-    async def sleep(self, seconds):
-        self.sleeps.append(seconds)
-        self.now += seconds
-
-
-def make_pacer(max_rate=50, min_rate=1, messages=None):
-    clock = FakeClock()
-    report = messages.append if messages is not None else (lambda message: None)
-    return Pacer(max_rate, min_rate, report=report, clock=clock, sleep=clock.sleep), clock
-
-
-def start_times(pacer, clock, count):
-    async def run():
-        times = []
-        for _ in range(count):
-            await pacer.wait_turn()
-            times.append(clock.now)
-        return times
-    return asyncio.run(run())
-
-
-def feed(pacer, answered, unanswered):
-    for _ in range(answered):
-        pacer.record(True)
-    for _ in range(unanswered):
-        pacer.record(False)
-
-
-def test_the_first_lookup_starts_straight_away():
-    pacer, clock = make_pacer(max_rate=10)
-    assert start_times(pacer, clock, 1) == [100.0]
-    assert clock.sleeps == []
-
-
-def test_lookups_are_spaced_by_one_over_the_rate():
-    pacer, clock = make_pacer(max_rate=10)
-    times = start_times(pacer, clock, 5)
-    assert [round(b - a, 9) for a, b in zip(times, times[1:])] == [0.1] * 4
-
-
-def test_an_idle_pacer_does_not_save_up_turns():
-    # after a quiet spell the next lookup starts at once, but the one after it still waits its turn
-    pacer, clock = make_pacer(max_rate=10)
-    start_times(pacer, clock, 1)
-    clock.now += 60
-    times = start_times(pacer, clock, 2)
-    assert times == [160.0, 160.1]
-
-
-def test_concurrent_lookups_get_different_start_times():
-    # 20 workers asking at the same moment each claim their own slot
-    pacer, clock = make_pacer(max_rate=10)
-
-    async def worker():
-        await pacer.wait_turn()
-        return clock.now
-
-    async def run():
-        return await asyncio.gather(*(worker() for _ in range(20)))
-
-    starts = asyncio.run(run())
-    assert sorted(round(s, 9) for s in starts) == [round(100 + 0.1 * i, 9) for i in range(20)]
-
-
-def test_the_rate_holds_in_real_time():
-    # the one test with a real clock: 20 workers, 11 lookups at 100/s take at least 0.1 s
-    pacer = Pacer(100, 1, report=lambda message: None)
-
-    async def run():
-        begin = time.monotonic()
-        await asyncio.gather(*(pacer.wait_turn() for _ in range(11)))
-        return time.monotonic() - begin
-
-    assert asyncio.run(run()) >= 0.095
-
-
-def test_nothing_changes_before_a_full_window():
-    pacer, _ = make_pacer(max_rate=50)
-    feed(pacer, 0, PACE_WINDOW - 1)
-    assert pacer.rate == 50
-
-
-def test_many_unanswered_lookups_halve_the_rate():
-    messages = []
-    pacer, _ = make_pacer(max_rate=50, messages=messages)
-    unanswered = int(PACE_WINDOW * SLOW_DOWN_SHARE)
-    feed(pacer, PACE_WINDOW - unanswered, unanswered)
-    assert pacer.rate == 25
-    assert messages == ["slowing down: 50 -> 25 lookups/s (20% of the last 100 lookups got no answer)"]
-
-
-def test_just_below_the_slow_down_share_changes_nothing():
-    pacer, _ = make_pacer(max_rate=50)
-    unanswered = int(PACE_WINDOW * SLOW_DOWN_SHARE) - 1
-    pacer.rate = 25
-    feed(pacer, PACE_WINDOW - unanswered, unanswered)
-    assert pacer.rate == 25
-
-
-def test_the_rate_is_halved_again_and_again_but_not_below_the_minimum():
-    pacer, _ = make_pacer(max_rate=50, min_rate=4)
-    rates = []
-    for _ in range(6):
-        feed(pacer, 0, PACE_WINDOW)
-        rates.append(pacer.rate)
-    assert rates == [25, 12.5, 6.25, 4, 4, 4]
-
-
-def test_at_the_minimum_no_more_slow_down_messages():
-    messages = []
-    pacer, _ = make_pacer(max_rate=2, min_rate=1, messages=messages)
-    for _ in range(3):
-        feed(pacer, 0, PACE_WINDOW)
-    assert len(messages) == 1
-
-
-def test_healthy_lookups_raise_the_rate_by_a_step_of_the_maximum():
-    messages = []
-    pacer, _ = make_pacer(max_rate=50, messages=messages)
-    pacer.rate = 12.5
-    unanswered = int(PACE_WINDOW * SPEED_UP_SHARE)
-    feed(pacer, PACE_WINDOW - unanswered, unanswered)
-    assert pacer.rate == 12.5 + SPEED_UP_STEP * 50
-    assert messages == ["speeding up: 12.5 -> 17.5 lookups/s (5% of the last 100 lookups got no answer)"]
-
-
-def test_the_rate_never_rises_above_the_maximum():
-    pacer, _ = make_pacer(max_rate=50)
-    pacer.rate = 48
-    feed(pacer, PACE_WINDOW, 0)
-    assert pacer.rate == 50
-    feed(pacer, PACE_WINDOW, 0)
-    assert pacer.rate == 50
-
-
-def test_between_the_two_shares_nothing_changes():
-    pacer, _ = make_pacer(max_rate=50)
-    pacer.rate = 25
-    feed(pacer, PACE_WINDOW - 10, 10)
-    assert pacer.rate == 25
-
-
-def test_each_decision_starts_a_new_window():
-    # 100 bad lookups halve the rate; the next 99 good ones are not judged together with them
-    pacer, _ = make_pacer(max_rate=50)
-    feed(pacer, 0, PACE_WINDOW)
-    feed(pacer, PACE_WINDOW - 1, 0)
-    assert pacer.rate == 25
-    assert len(pacer.window) == PACE_WINDOW - 1
-
-
-def test_a_lower_rate_spaces_lookups_further_apart():
-    pacer, clock = make_pacer(max_rate=10)
-    feed(pacer, 0, PACE_WINDOW)     # 10 -> 5 per second
-    times = start_times(pacer, clock, 3)
-    assert round(times[2] - times[1], 9) == 0.2
-
-
 # --- pacing: inside a resolver run ---
+
+import ProteusResolver as resolver_module
+from ProteusPacer import Pacer, PACE_WINDOW
 
 class RecordingPacer(Pacer):
     """A real Pacer that also remembers every call, to check how the resolver uses it."""
@@ -1700,3 +1529,130 @@ def test_a_lookup_outside_a_run_is_not_paced():
     result, asked = lookup({"A": "hit", "AAAA": "noanswer"})
     assert asked == ["A", "AAAA"]
     assert result.answered_types == [A, AAAA]
+
+
+# --- progress, summary and silent ---
+
+from types import SimpleNamespace
+from ProteusResolver import Progress
+
+
+def err_lines(capsys):
+    return capsys.readouterr().err.splitlines()
+
+
+def test_each_phase_ends_with_its_final_status_line(capsys):
+    plan = {"a.example.com": {"A": "hit", "AAAA": "noanswer"}, "b.example.com": {"A": "nxdomain"},
+            "c.x.example.com": {"A": "noanswer", "AAAA": "noanswer"}}
+    make_resolver(plan).resolve_all(list(plan))
+    lines = err_lines(capsys)
+    probing = [line for line in lines if line.startswith("probing parents:")]
+    resolving = [line for line in lines if line.startswith("resolving names:")]
+    assert probing[-1].startswith("probing parents: 2/2, wildcards: 0, ")
+    assert resolving[-1].startswith("resolving names: 3/3, resolved: 1, without IP: 1, failed: 0, ")
+    assert lines.index(probing[-1]) < lines.index(resolving[-1])
+
+
+def test_the_run_ends_with_a_summary(capsys):
+    plan = dict(ZONE_PLAN)
+    resolver = make_resolver(plan, wildcards=ZONE_WILDCARDS)
+    resolver.resolve_all(list(plan) + ["guess.wild.example.com"])
+    summary = err_lines(capsys)[-1]
+    assert summary.startswith("done in 0m00s: ")
+    # real.wild, alias and sub1 resolve; same.wild and guess.wild only got the wildcard IP; gone does not exist
+    assert summary.endswith("3 of 7 names resolved, 1 without IP, 0 failed; 1 wildcards (2 names rejected)")
+
+
+def test_without_wildcard_detection_there_is_no_probing_line(capsys):
+    make_resolver(all_hit(["a.example.com"]), wildcard_detection=False).resolve_all(["a.example.com"])
+    assert not any(line.startswith("probing parents:") for line in err_lines(capsys))
+
+
+def test_a_status_line_appears_every_interval(capsys, monkeypatch):
+    # a slow fake resolver and one worker, so the run lasts several intervals
+    monkeypatch.setattr(resolver_module, "PROGRESS_INTERVAL", 0.02)
+    names = [f"n{i}.example.com" for i in range(10)]
+    resolver = make_resolver(all_hit(names), delay=0.01, resolver_workers=1, wildcard_detection=False)
+    resolver.resolve_all(names)
+    resolving = [line for line in err_lines(capsys) if line.startswith("resolving names:")]
+    assert len(resolving) >= 3                       # several on the way, plus the final one
+    counts = [int(line.split()[2].split("/")[0]) for line in resolving]
+    assert counts == sorted(counts)                 # the count only goes up
+    assert resolving[-1].startswith("resolving names: 10/10")
+
+
+def test_done_reaches_the_total_whatever_happens_to_the_names(capsys):
+    plan = {
+        "hit.example.com": {"A": "hit", "AAAA": "noanswer"},
+        "gone.example.com": {"A": "nxdomain"},
+        "dead.example.com": {"A": "timeout", "AAAA": "timeout"},
+        "broken.example.com": {"A": "bug"},
+        "late.example.com": {"A": "noanswer", "AAAA": "nxdomain"},
+    }
+    make_resolver(plan, wildcard_detection=False).resolve_all(list(plan))
+    resolving = [line for line in err_lines(capsys) if line.startswith("resolving names:")]
+    assert resolving[-1].startswith("resolving names: 5/5, ")
+
+
+def test_failed_counts_names_not_record_types(capsys):
+    # both types of one name are given up: one failed name, two FailedQuery entries
+    plan = {"dead.example.com": {"A": "noanswer", "AAAA": "timeout", "MX": "timeout"}}
+    result = make_resolver(plan, resolver_rtypes=["A", "AAAA", "MX"], wildcard_detection=False).resolve_all(list(plan))
+    assert len(result.failed) == 2
+    assert "failed: 1," in [line for line in err_lines(capsys) if line.startswith("resolving names:")][-1]
+
+
+def test_the_probe_count_includes_broken_probes(capsys):
+    names = ["a.p1.example.com", "a.p2.example.com"]
+    resolver = make_resolver(all_hit(names), wildcards={"p1.example.com": {"A": "bug"}})
+    resolver.resolve_all(names)
+    assert any(line.startswith("probing parents: 2/2,") for line in err_lines(capsys))
+
+
+class StepClock:
+    def __init__(self):
+        self.now = 100.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_progress_measures_lookups_per_second_since_the_last_line():
+    # Progress only reads pacer.lookups, so a stand-in object is enough
+    clock = StepClock()
+    pacer = SimpleNamespace(lookups=0)
+    progress = Progress(total=10, pacer=pacer, clock=clock)
+    clock.now += 2
+    pacer.lookups += 30
+    assert progress.lookups_per_second() == 15
+    clock.now += 5
+    pacer.lookups += 10
+    assert progress.lookups_per_second() == 2
+
+
+def test_progress_rate_without_time_passing_is_zero():
+    assert Progress(total=1, pacer=SimpleNamespace(lookups=0), clock=StepClock()).lookups_per_second() == 0.0
+
+
+def test_silent_prints_nothing_for_a_normal_run(capsys):
+    plan = dict(ZONE_PLAN)
+    make_resolver(plan, wildcards=ZONE_WILDCARDS, silent=True).resolve_all(list(plan))
+    assert capsys.readouterr().err == ""
+
+
+def test_silent_hides_slow_down_messages(capsys):
+    names = [f"n{i}.example.com" for i in range(PACE_WINDOW)]
+    resolver = make_resolver({name: {"A": "timeout", "AAAA": "timeout"} for name in names}, wildcard_detection=False, silent=True)
+    resolver.resolve_all(names)
+    assert capsys.readouterr().err == ""
+
+
+def test_silent_still_shows_errors(capsys):
+    make_resolver({"broken.example.com": {"A": "bug"}}, silent=True).resolve_all(["broken.example.com"])
+    assert err_lines(capsys) == ["worker failed on broken.example.com: ValueError('simulated bug')"]
+
+
+def test_nothing_is_printed_on_stdout(capsys):
+    plan = dict(ZONE_PLAN)
+    make_resolver(plan, wildcards=ZONE_WILDCARDS).resolve_all(list(plan))
+    assert capsys.readouterr().out == ""

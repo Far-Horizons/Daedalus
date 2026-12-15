@@ -27,6 +27,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     scope.add_argument("--scope", nargs="+", metavar="DOMAIN", help="in-scope domains, each including everything below it (*.example.com is accepted); required when resolving. Put known_path before this flag")
     scope.add_argument("--scope-exclude", nargs="+", metavar="DOMAIN", help="out-of-scope domains, each including everything below it, even inside a scope entry. Put known_path before this flag")
 
+    output = parser.add_argument_group("Output settings")
+    output.add_argument("-s", "--silent", action=argparse.BooleanOptionalAction, help="no progress, summary or other information on stderr; errors still show")
+
     harvester = parser.add_argument_group("Harvester settings")
     harvester.add_argument("--harvest-split-hyphens", action=argparse.BooleanOptionalAction, help="also harvest the separate words of a hyphenated label")
 

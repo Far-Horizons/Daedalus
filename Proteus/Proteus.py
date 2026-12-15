@@ -2,9 +2,10 @@ from ProteusConfig import ProteusConfig
 from ProteusHarvester import ProteusHarvester
 from ProteusIO import ProteusIO
 from ProteusPermutator import ProteusPermutator
-from ProteusResolver import ProteusResolver, ResolverResult
+from ProteusResolver import ProteusResolver
+from ProteusResults import ResolverResult
 import ProteusCLI
-import sys
+import ProteusConsole
 
 def run(config: ProteusConfig) -> ResolverResult | None:
     io = ProteusIO(config=config)
@@ -13,7 +14,7 @@ def run(config: ProteusConfig) -> ResolverResult | None:
     # seen_domains holds every valid known domain; the ones the harvester didn't keep are outside the scope, excluded, or have no registrable domain
     skipped = harvester.seen_domains - harvester.harvested_domains
     if skipped:
-        print(f"Skipped {len(skipped)} known domains outside the scope (or without a registrable domain)", file=sys.stderr)
+        ProteusConsole.Console(silent=config.silent).info(f"Skipped {len(skipped)} known domains outside the scope (or without a registrable domain)")
     permutator = ProteusPermutator(config=config, harvested_domains=harvester.harvested_domains, common_words=io.load_common(), harvested_words=harvester.harvested_words)
     permutator.generate()
     # written before resolving, so a crash or Ctrl-C during a long resolve doesn't lose the list

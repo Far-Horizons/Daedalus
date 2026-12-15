@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from ProteusConstants import LABEL_CHAR_LIMIT
 import ProteusHelpers
+import ProteusScope
 from collections import Counter
 import dns.rdatatype
 import pathlib
@@ -20,6 +21,9 @@ class ProteusConfig:
     # Scope settings: each entry covers itself and everything below it ("*.example.com" is accepted and means example.com)
     scope           : list[str] | None = None   # required when resolve is on. None means no scope: the apex comes from the public suffix list
     scope_exclude   : list[str] | None = None   # out of scope, even inside a scope entry
+
+    # Output settings
+    silent          : bool = False   # no progress, summary or other information on stderr; errors still show
 
     # Harvester settings
     harvest_split_hyphens: bool = True
@@ -133,10 +137,10 @@ class ProteusConfig:
         if self.scope is not None and self.scope_exclude is not None:
             for entry in self.scope_exclude:
                 # strictly inside a scope entry: anything else is a typo or excludes a whole scope entry
-                inside = [scope_entry for scope_entry in self.scope if entry != scope_entry and ProteusHelpers.covers(scope_entry, entry)]
+                inside = [scope_entry for scope_entry in self.scope if entry != scope_entry and ProteusScope.covers(scope_entry, entry)]
                 if inside:
                     continue
-                covered = [scope_entry for scope_entry in self.scope if ProteusHelpers.covers(entry, scope_entry)]
+                covered = [scope_entry for scope_entry in self.scope if ProteusScope.covers(entry, scope_entry)]
                 if covered:
                     raise ValueError(f"scope_exclude entry {entry!r} removes the scope entries {covered} entirely; remove them from scope instead")
                 raise ValueError(f"scope_exclude entry {entry!r} is not inside any scope entry ({self.scope})")
@@ -211,7 +215,7 @@ class ProteusConfig:
             if not isinstance(entry, str):
                 rejected.append(entry)
                 continue
-            clean = ProteusHelpers.clean_scope_entry(entry)
+            clean = ProteusScope.clean_scope_entry(entry)
             # parse_domain without a scope is None for a bare public suffix like "com" or "co.uk"
             if not ProteusHelpers.is_valid_domain(clean) or ProteusHelpers.parse_domain(clean) is None:
                 rejected.append(entry)

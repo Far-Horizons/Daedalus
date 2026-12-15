@@ -8,6 +8,7 @@ from ProteusCLI import parse_args, build_config
 
 # Every on/off setting, as (flag, name of the setting). Each one also has a --no- form.
 BOOL_FLAGS = [
+    ("--silent", "silent"),
     ("--harvest-split-hyphens", "harvest_split_hyphens"),
     ("--common-word-priority", "common_word_priority"),
     ("--enable-prepend", "enable_prepend"),
@@ -548,3 +549,20 @@ def test_rate_flag_below_min_rate_from_json_raises(tmp_path):
     path = write_json(tmp_path, {"resolver_min_rate": 20})
     with pytest.raises(ValueError, match="resolver_min_rate"):
         config_from(["known.txt", "--config", str(path), "--resolver-rate", "10"])
+
+
+# --- silent flag ---
+
+@pytest.mark.parametrize("argv, expected", [([], None), (["-s"], True), (["--silent"], True), (["--no-silent"], False)])
+def test_silent_flag(argv, expected):
+    assert parse_args(["known.txt"] + argv).silent is expected
+
+
+def test_silent_flag_ends_up_in_the_config():
+    assert config_from(["known.txt", "-s"]).silent is True
+
+
+def test_help_shows_the_short_silent_flag(capsys):
+    with pytest.raises(SystemExit):
+        parse_args(["--help"])
+    assert "-s, --silent" in capsys.readouterr().out

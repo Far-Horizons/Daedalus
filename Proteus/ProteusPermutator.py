@@ -1,5 +1,6 @@
 from ProteusConfig import ProteusConfig
 import ProteusHelpers
+import ProteusScope
 from collections import Counter
 import dataclasses
 import re
@@ -46,7 +47,7 @@ class ProteusPermutator:
     def _add_candidate(self, domain: ProteusHelpers.Domain) -> None:
         fqdn = domain.fqdn
         # the apex keeps candidates inside the scope, but an exclusion can sit below the apex (insert can build api.corp.example.com)
-        if domain not in self.harvested_domains and ProteusHelpers.is_valid_domain(fqdn) and ProteusHelpers.in_scope(fqdn, self.config.scope, self.config.scope_exclude):
+        if domain not in self.harvested_domains and ProteusHelpers.is_valid_domain(fqdn) and ProteusScope.in_scope(fqdn, self.config.scope, self.config.scope_exclude):
             self.generated_domains.add(fqdn)
 
     def _attach_to_label(self, *, deep: bool, separator: str) -> None:
