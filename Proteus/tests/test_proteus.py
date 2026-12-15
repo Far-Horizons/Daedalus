@@ -52,7 +52,7 @@ def fake_dns(monkeypatch):
     # fake_dns.asked records every (name, record types) that was looked up, wildcard probes included.
     fake = SimpleNamespace(hits={}, wildcards={}, asked=[])
 
-    async def fake_lookup(self, name, rtypes):
+    async def fake_lookup(self, name, rtypes, pacer=None):
         fake.asked.append((name, [dns.rdatatype.to_text(rtype) for rtype in rtypes]))
         ip = fake.hits.get(name)
         if ip is None:
@@ -77,6 +77,8 @@ def make_config(tmp_path, known_lines, common_lines=(), **settings):
     settings.setdefault("resolved_path", tmp_path / "resolved.json")
     # resolving needs a scope; every known domain in these tests is under example.com
     settings.setdefault("scope", ["example.com"])
+    # the fake DNS answers instantly, so pacing would only slow the tests down
+    settings.setdefault("resolver_rate", 1_000_000)
     return ProteusConfig(
         known_path=write_lines(tmp_path / "known.txt", known_lines),
         common_path=write_lines(tmp_path / "common.txt", common_lines),
@@ -294,7 +296,7 @@ def test_run_writes_the_generated_domains_before_resolving(tmp_path, fake_dns, m
     out = tmp_path / "out.txt"
     file_there = []
 
-    async def checking_lookup(self, name, rtypes):
+    async def checking_lookup(self, name, rtypes, pacer=None):
         file_there.append(out.exists() and set(read_output(out)) == API_EXAMPLE_PREPENDED)
         return LookupResult(nxdomain=True, records=[], answered_types=[], failed_types=[])
 
@@ -416,7 +418,7 @@ def set_command_line(monkeypatch, tmp_path, *extra):
     known = write_lines(tmp_path / "known.txt", ["api.example.com"])
     common = write_lines(tmp_path / "common.txt", ["dev"])
     argv = ["Proteus.py", str(known), "--common-path", str(common), "--gen-domains-path", str(tmp_path / "out.txt"),
-            "--resolved-path", str(tmp_path / "resolved.json"), "--scope", "example.com"]
+            "--resolved-path", str(tmp_path / "resolved.json"), "--scope", "example.com", "--resolver-rate", "1000000"]
     monkeypatch.setattr(sys, "argv", argv + [str(item) for item in extra])
 
 

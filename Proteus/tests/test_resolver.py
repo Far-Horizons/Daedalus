@@ -20,6 +20,8 @@ MX = dns.rdatatype.RdataType.MX
 
 # Resolving needs a scope: this one covers every name these tests resolve.
 TEST_SCOPE = ["example.com", "example.net", "example.co.uk"]
+# a rate so high the pacer never waits: one lookup per microsecond
+FAST = 1_000_000
 
 # Every test uses the default settings, unless it passes its own to make_resolver / resolve.
 DEFAULTS = ProteusConfig(known_path="unused", scope=TEST_SCOPE)
@@ -146,6 +148,8 @@ def make_resolver(plan=None, default=None, delay=0.0, wildcards=None, **settings
     # settings are ProteusConfig fields, e.g. resolver_workers=1.
     # known_path is required by the config, but the resolver never reads it.
     settings.setdefault("scope", TEST_SCOPE)
+    # so the pacer never makes a test wait in real time; tests about pacing pass their own rate
+    settings.setdefault("resolver_rate", FAST)
     resolver = ProteusResolver(ProteusConfig(known_path="unused", **settings))
     resolver.resolver = FakeResolver(plan, default, delay, wildcards)
     return resolver
@@ -1446,3 +1450,253 @@ def test_the_probe_guard_stops_a_parent_outside_the_scope(monkeypatch):
         resolver.resolve_all(["teapot491.messwithdns.com"])
     assert "messwithdns.com" in str(error.value)
     assert resolver.resolver.asked == []
+
+
+# --- pacing: the Pacer on its own ---
+
+import time
+import ProteusResolver as resolver_module
+from ProteusResolver import Pacer, PACE_WINDOW, SLOW_DOWN_SHARE, SPEED_UP_SHARE, SPEED_UP_STEP
+
+
+class FakeClock:
+    """A clock that only moves when the pacer sleeps, so tests never wait in real time."""
+
+    def __init__(self):
+        self.now = 100.0
+        self.sleeps = []
+
+    def __call__(self):
+        return self.now
+
+    async def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def make_pacer(max_rate=50, min_rate=1, messages=None):
+    clock = FakeClock()
+    report = messages.append if messages is not None else (lambda message: None)
+    return Pacer(max_rate, min_rate, report=report, clock=clock, sleep=clock.sleep), clock
+
+
+def start_times(pacer, clock, count):
+    async def run():
+        times = []
+        for _ in range(count):
+            await pacer.wait_turn()
+            times.append(clock.now)
+        return times
+    return asyncio.run(run())
+
+
+def feed(pacer, answered, unanswered):
+    for _ in range(answered):
+        pacer.record(True)
+    for _ in range(unanswered):
+        pacer.record(False)
+
+
+def test_the_first_lookup_starts_straight_away():
+    pacer, clock = make_pacer(max_rate=10)
+    assert start_times(pacer, clock, 1) == [100.0]
+    assert clock.sleeps == []
+
+
+def test_lookups_are_spaced_by_one_over_the_rate():
+    pacer, clock = make_pacer(max_rate=10)
+    times = start_times(pacer, clock, 5)
+    assert [round(b - a, 9) for a, b in zip(times, times[1:])] == [0.1] * 4
+
+
+def test_an_idle_pacer_does_not_save_up_turns():
+    # after a quiet spell the next lookup starts at once, but the one after it still waits its turn
+    pacer, clock = make_pacer(max_rate=10)
+    start_times(pacer, clock, 1)
+    clock.now += 60
+    times = start_times(pacer, clock, 2)
+    assert times == [160.0, 160.1]
+
+
+def test_concurrent_lookups_get_different_start_times():
+    # 20 workers asking at the same moment each claim their own slot
+    pacer, clock = make_pacer(max_rate=10)
+
+    async def worker():
+        await pacer.wait_turn()
+        return clock.now
+
+    async def run():
+        return await asyncio.gather(*(worker() for _ in range(20)))
+
+    starts = asyncio.run(run())
+    assert sorted(round(s, 9) for s in starts) == [round(100 + 0.1 * i, 9) for i in range(20)]
+
+
+def test_the_rate_holds_in_real_time():
+    # the one test with a real clock: 20 workers, 11 lookups at 100/s take at least 0.1 s
+    pacer = Pacer(100, 1, report=lambda message: None)
+
+    async def run():
+        begin = time.monotonic()
+        await asyncio.gather(*(pacer.wait_turn() for _ in range(11)))
+        return time.monotonic() - begin
+
+    assert asyncio.run(run()) >= 0.095
+
+
+def test_nothing_changes_before_a_full_window():
+    pacer, _ = make_pacer(max_rate=50)
+    feed(pacer, 0, PACE_WINDOW - 1)
+    assert pacer.rate == 50
+
+
+def test_many_unanswered_lookups_halve_the_rate():
+    messages = []
+    pacer, _ = make_pacer(max_rate=50, messages=messages)
+    unanswered = int(PACE_WINDOW * SLOW_DOWN_SHARE)
+    feed(pacer, PACE_WINDOW - unanswered, unanswered)
+    assert pacer.rate == 25
+    assert messages == ["slowing down: 50 -> 25 lookups/s (20% of the last 100 lookups got no answer)"]
+
+
+def test_just_below_the_slow_down_share_changes_nothing():
+    pacer, _ = make_pacer(max_rate=50)
+    unanswered = int(PACE_WINDOW * SLOW_DOWN_SHARE) - 1
+    pacer.rate = 25
+    feed(pacer, PACE_WINDOW - unanswered, unanswered)
+    assert pacer.rate == 25
+
+
+def test_the_rate_is_halved_again_and_again_but_not_below_the_minimum():
+    pacer, _ = make_pacer(max_rate=50, min_rate=4)
+    rates = []
+    for _ in range(6):
+        feed(pacer, 0, PACE_WINDOW)
+        rates.append(pacer.rate)
+    assert rates == [25, 12.5, 6.25, 4, 4, 4]
+
+
+def test_at_the_minimum_no_more_slow_down_messages():
+    messages = []
+    pacer, _ = make_pacer(max_rate=2, min_rate=1, messages=messages)
+    for _ in range(3):
+        feed(pacer, 0, PACE_WINDOW)
+    assert len(messages) == 1
+
+
+def test_healthy_lookups_raise_the_rate_by_a_step_of_the_maximum():
+    messages = []
+    pacer, _ = make_pacer(max_rate=50, messages=messages)
+    pacer.rate = 12.5
+    unanswered = int(PACE_WINDOW * SPEED_UP_SHARE)
+    feed(pacer, PACE_WINDOW - unanswered, unanswered)
+    assert pacer.rate == 12.5 + SPEED_UP_STEP * 50
+    assert messages == ["speeding up: 12.5 -> 17.5 lookups/s (5% of the last 100 lookups got no answer)"]
+
+
+def test_the_rate_never_rises_above_the_maximum():
+    pacer, _ = make_pacer(max_rate=50)
+    pacer.rate = 48
+    feed(pacer, PACE_WINDOW, 0)
+    assert pacer.rate == 50
+    feed(pacer, PACE_WINDOW, 0)
+    assert pacer.rate == 50
+
+
+def test_between_the_two_shares_nothing_changes():
+    pacer, _ = make_pacer(max_rate=50)
+    pacer.rate = 25
+    feed(pacer, PACE_WINDOW - 10, 10)
+    assert pacer.rate == 25
+
+
+def test_each_decision_starts_a_new_window():
+    # 100 bad lookups halve the rate; the next 99 good ones are not judged together with them
+    pacer, _ = make_pacer(max_rate=50)
+    feed(pacer, 0, PACE_WINDOW)
+    feed(pacer, PACE_WINDOW - 1, 0)
+    assert pacer.rate == 25
+    assert len(pacer.window) == PACE_WINDOW - 1
+
+
+def test_a_lower_rate_spaces_lookups_further_apart():
+    pacer, clock = make_pacer(max_rate=10)
+    feed(pacer, 0, PACE_WINDOW)     # 10 -> 5 per second
+    times = start_times(pacer, clock, 3)
+    assert round(times[2] - times[1], 9) == 0.2
+
+
+# --- pacing: inside a resolver run ---
+
+class RecordingPacer(Pacer):
+    """A real Pacer that also remembers every call, to check how the resolver uses it."""
+    instances = []
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.turns = 0
+        self.outcomes = []
+        RecordingPacer.instances.append(self)
+
+    async def wait_turn(self):
+        self.turns += 1
+        await super().wait_turn()
+
+    def record(self, got_answer):
+        self.outcomes.append(got_answer)
+        super().record(got_answer)
+
+
+@pytest.fixture
+def recording_pacer(monkeypatch):
+    RecordingPacer.instances = []
+    monkeypatch.setattr(resolver_module, "Pacer", RecordingPacer)
+    return RecordingPacer.instances
+
+
+def test_every_query_waits_for_its_turn_probes_included(recording_pacer):
+    plan = {"a.example.com": {"A": "hit", "AAAA": "noanswer"}, "b.example.com": {"A": "nxdomain"}}
+    resolver = make_resolver(plan)
+    resolver.resolve_all(list(plan))
+    [pacer] = recording_pacer        # one pacer for the whole run
+    assert pacer.turns == len(resolver.resolver.asked)
+    assert len(pacer.outcomes) == len(resolver.resolver.asked)
+    assert probes_asked(resolver.resolver, plan)      # the probes were among them
+
+
+@pytest.mark.parametrize("kind, got_answer", [
+    ("hit", True), ("noanswer", True), ("nxdomain", True),
+    ("timeout", False), ("lifetime_timeout", False), ("servfail", False),
+])
+def test_only_timeouts_and_servfail_count_as_no_answer(recording_pacer, kind, got_answer):
+    resolver = make_resolver({"a.example.com": {"A": kind}}, resolver_rtypes=["A"], wildcard_detection=False, resolver_max_attempts=1)
+    resolver.resolve_all(["a.example.com"])
+    assert recording_pacer[0].outcomes == [got_answer]
+
+
+def test_the_pacer_uses_the_configured_rates(recording_pacer):
+    resolver = make_resolver(all_hit(["a.example.com"]), resolver_rate=40, resolver_min_rate=5)
+    resolver.resolve_all(["a.example.com"])
+    assert (recording_pacer[0].max_rate, recording_pacer[0].min_rate, recording_pacer[0].rate) == (40, 5, 40)
+
+
+def test_each_run_gets_a_fresh_pacer(recording_pacer):
+    resolver = make_resolver(all_hit(["a.example.com"]))
+    resolver.resolve_all(["a.example.com"])
+    resolver.resolve_all(["a.example.com"])
+    assert len(recording_pacer) == 2
+
+
+def test_a_run_full_of_timeouts_slows_down_and_says_so(capsys):
+    names = [f"n{i}.example.com" for i in range(PACE_WINDOW)]
+    resolver = make_resolver({name: {"A": "timeout", "AAAA": "timeout"} for name in names}, wildcard_detection=False)
+    resolver.resolve_all(names)
+    assert "slowing down: 1e+06 -> 5e+05 lookups/s" in capsys.readouterr().err
+
+
+def test_a_lookup_outside_a_run_is_not_paced():
+    # _lookup without a pacer (as tests and the probe helper may call it) just asks
+    result, asked = lookup({"A": "hit", "AAAA": "noanswer"})
+    assert asked == ["A", "AAAA"]
+    assert result.answered_types == [A, AAAA]

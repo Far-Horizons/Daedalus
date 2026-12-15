@@ -43,6 +43,8 @@ EXPECTED_DEFAULTS = {
     "resolver_timeout": 2.0,
     "resolver_lifetime": 5.0,
     "resolver_max_attempts": 3,
+    "resolver_rate": 50,
+    "resolver_min_rate": 1,
     "resolver_rtypes": ["A", "AAAA"],
     "wildcard_detection": True,
     "wildcard_probes": 3,
@@ -877,3 +879,40 @@ def test_json_without_scope_raises_when_resolving(tmp_path):
     path.write_text("{}")
     with pytest.raises(ValueError, match="scope is required"):
         ProteusConfig.from_json("known.txt", path)
+
+
+# --- pacing settings checks ---
+
+@pytest.mark.parametrize("rate", [0, -5])
+def test_rate_below_one_raises(rate):
+    # anchored: the min > max message mentions resolver_rate too, so this makes sure the rate check itself fired
+    with pytest.raises(ValueError, match=r"^resolver_rate \("):
+        resolver_config(resolver_rate=rate, resolver_min_rate=1)
+
+
+@pytest.mark.parametrize("min_rate", [0, -1])
+def test_min_rate_below_one_raises(min_rate):
+    with pytest.raises(ValueError, match=r"^resolver_min_rate \(-?\d+\) needs to be at least 1"):
+        resolver_config(resolver_min_rate=min_rate)
+
+
+def test_min_rate_above_rate_raises():
+    with pytest.raises(ValueError, match="can't be larger than resolver_rate"):
+        resolver_config(resolver_rate=10, resolver_min_rate=11)
+
+
+@pytest.mark.parametrize("rate, min_rate", [(1, 1), (10, 10), (10, 1), (1000, 50)])
+def test_valid_rates_are_accepted(rate, min_rate):
+    config = resolver_config(resolver_rate=rate, resolver_min_rate=min_rate)
+    assert (config.resolver_rate, config.resolver_min_rate) == (rate, min_rate)
+
+
+def test_rate_checks_are_skipped_when_not_resolving():
+    config = ProteusConfig(known_path="unused", resolve=False, resolver_rate=0, resolver_min_rate=5)
+    assert config.resolver_rate == 0
+
+
+def test_json_sets_the_rates(tmp_path):
+    path = write_json(tmp_path, {"resolver_rate": 10, "resolver_min_rate": 2})
+    config = ProteusConfig.from_json("known.txt", path)
+    assert (config.resolver_rate, config.resolver_min_rate) == (10, 2)

@@ -36,6 +36,8 @@ INT_FLAGS = [
     ("--numbers-zero-padding-depth", "numbers_zero_padding_depth"),
     ("--resolver-workers", "resolver_workers"),
     ("--resolver-max-attempts", "resolver_max_attempts"),
+    ("--resolver-rate", "resolver_rate"),
+    ("--resolver-min-rate", "resolver_min_rate"),
     ("--wildcard-probes", "wildcard_probes"),
     ("--wildcard-probe-length", "wildcard_probe_length"),
 ]
@@ -533,3 +535,16 @@ def test_scope_flag_beats_json(tmp_path):
 def test_scope_from_json_stays_when_the_flag_is_not_given(tmp_path):
     path = write_json(tmp_path, {"scope": ["example.org"]})
     assert build_config(parse_args(["known.txt", "--config", str(path)])).scope == ["example.org"]
+
+
+# --- rate flags ---
+
+def test_rate_flags_end_up_in_the_config():
+    config = config_from(["known.txt", "--resolver-rate", "10", "--resolver-min-rate", "2"])
+    assert (config.resolver_rate, config.resolver_min_rate) == (10, 2)
+
+
+def test_rate_flag_below_min_rate_from_json_raises(tmp_path):
+    path = write_json(tmp_path, {"resolver_min_rate": 20})
+    with pytest.raises(ValueError, match="resolver_min_rate"):
+        config_from(["known.txt", "--config", str(path), "--resolver-rate", "10"])

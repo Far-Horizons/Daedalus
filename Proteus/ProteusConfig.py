@@ -58,6 +58,8 @@ class ProteusConfig:
     resolver_timeout        : float     = 2.0
     resolver_lifetime       : float     = 5.0
     resolver_max_attempts   : int       = 3
+    resolver_rate           : int       = 50    # lookups per second at the start, and the most it will speed up to
+    resolver_min_rate       : int       = 1     # the least it will slow down to when lookups get no answer
     resolver_rtypes         : list[str] = field(default_factory=lambda: ["A", "AAAA"])
     wildcard_detection      : bool      = True
     wildcard_probes         : int       = 3
@@ -160,6 +162,15 @@ class ProteusConfig:
 
             if self.resolver_max_attempts < 1:
                 raise ValueError(f"resolver_max_attempts ({self.resolver_max_attempts}) needs to be at least 1 when resolve is enabled. To turn off the resolve, set resolve to False")
+
+            if self.resolver_rate < 1:
+                raise ValueError(f"resolver_rate ({self.resolver_rate}) needs to be at least 1 lookup per second when resolve is enabled. To turn off the resolve, set resolve to False")
+
+            if self.resolver_min_rate < 1:
+                raise ValueError(f"resolver_min_rate ({self.resolver_min_rate}) needs to be at least 1 lookup per second")
+
+            if self.resolver_min_rate > self.resolver_rate:
+                raise ValueError(f"resolver_min_rate ({self.resolver_min_rate}) can't be larger than resolver_rate ({self.resolver_rate}), the rate it starts at and never goes above")
 
             if not self.resolver_rtypes:
                 raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) needs to contain at least 1 record type when resolve is enabled. To turn off the resolve, set resolve to False")
