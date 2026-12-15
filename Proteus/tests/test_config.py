@@ -579,7 +579,7 @@ def resolver_config(**settings):
 
 
 EVERY_BAD_RESOLVER_SETTING = {
-    "resolver_workers": 0, "resolver_timeout": 0, "resolver_lifetime": -1, "resolver_max_attempts": 0,
+    "resolver_workers": 0, "resolver_timeout": 0, "resolver_max_attempts": 0,
     "resolver_rtypes": ["MX", "FOO"], "wildcard_probes": 0, "wildcard_probe_length": 0, "resolver_rate": 0,
 }
 

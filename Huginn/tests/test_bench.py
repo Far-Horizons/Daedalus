@@ -69,7 +69,7 @@ def test_the_stub_answers_and_counts():
         assert [r.to_text() for r in ask(stub.port, f"{HIT_PREFIX}1.example.com")] == ["192.0.2.1"]
         with pytest.raises(dns.resolver.NXDOMAIN):
             ask(stub.port, "nope.example.com")
-    assert stub.counts == {"received": 2, "answered": 2, "dropped": 0}
+    assert stub.counts == {"received": 2, "answered": 2, "dropped": 0, "tcp": 0}
 
 
 def test_a_stub_with_full_loss_answers_nothing():
@@ -102,11 +102,10 @@ def test_bench_names_are_the_same_every_time():
 
 # --- point_at_stub ---
 
-def test_point_at_stub_asks_only_the_stub_with_the_configs_timeouts():
-    resolver = HuginnResolver(HuginnConfig(scope=["example.com"], resolver_timeout=1.5, resolver_lifetime=4.0))
+def test_point_at_stub_asks_only_the_stub_with_the_configs_timeout():
+    resolver = HuginnResolver(HuginnConfig(scope=["example.com"], resolver_timeout=1.5))
     point_at_stub(resolver, 5300)
-    assert (resolver.resolver.nameservers, resolver.resolver.port) == (["127.0.0.1"], 5300)
-    assert (resolver.resolver.timeout, resolver.resolver.lifetime) == (1.5, 4.0)
+    assert (resolver.engine.servers, resolver.engine.port, resolver.engine.timeout) == (["127.0.0.1"], 5300, 1.5)
 
 
 def test_point_at_stub_refuses_port_53():
@@ -137,9 +136,9 @@ def test_bench_dnspython_finds_every_hit(small_names):
 
 
 def test_bench_huginn_reports_failures_under_full_loss():
-    # short timeouts, or every lookup would wait out the full 5-second lifetime
+    # short timeouts, or every lookup would wait the full 2 seconds
     names, expected = bench_names(5, 0.0)
-    result = bench_huginn(names, expected, workers=5, loss=1.0, wildcard_detection=False, resolver_timeout=0.05, resolver_lifetime=0.05)
+    result = bench_huginn(names, expected, workers=5, loss=1.0, wildcard_detection=False, resolver_timeout=0.05, retry_cooldown=0)
     assert (result.found, result.failed) == (0, 5)
     # every name: A asked resolver_max_attempts (3) times, then the last round gives AAAA one try
     assert result.queries == 5 * (3 + 1)

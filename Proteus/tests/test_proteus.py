@@ -54,7 +54,7 @@ def fake_dns(monkeypatch):
     # fake_dns.asked records every (name, record types) that was looked up, wildcard probes included.
     fake = SimpleNamespace(hits={}, wildcards={}, asked=[])
 
-    async def fake_lookup(self, name, rtypes, pacer=None):
+    async def fake_lookup(self, name, rtypes, pacer=None, attempt=0):
         fake.asked.append((name, [dns.rdatatype.to_text(rtype) for rtype in rtypes]))
         ip = fake.hits.get(name)
         if ip is None:
@@ -81,6 +81,7 @@ def make_config(tmp_path, known_lines, common_lines=(), **settings):
     settings.setdefault("scope", ["example.com"])
     # the fake DNS answers instantly, so pacing would only slow the tests down
     settings.setdefault("resolver_rate", 1_000_000)
+    settings.setdefault("resolver_workers", 20)      # a fixed number, not worked out from that rate (rate x timeout)
     # build() takes the settings as one flat list, like the JSON file: resolver_rate and friends go to Huginn
     return ProteusConfig.build(
         known_path=write_lines(tmp_path / "known.txt", known_lines),
@@ -301,7 +302,7 @@ def test_run_writes_the_generated_domains_before_resolving(tmp_path, fake_dns, m
     out = tmp_path / "out.txt"
     file_there = []
 
-    async def checking_lookup(self, name, rtypes, pacer=None):
+    async def checking_lookup(self, name, rtypes, pacer=None, attempt=0):
         file_there.append(out.exists() and set(read_output(out)) == API_EXAMPLE_PREPENDED)
         return LookupResult(nxdomain=True, records=[], answered_types=[], failed_types=[])
 
@@ -423,7 +424,7 @@ def set_command_line(monkeypatch, tmp_path, *extra):
     known = write_lines(tmp_path / "known.txt", ["api.example.com"])
     common = write_lines(tmp_path / "common.txt", ["dev"])
     argv = ["Proteus.py", str(known), "--common-path", str(common), "--gen-domains-path", str(tmp_path / "out.txt"),
-            "--resolved-path", str(tmp_path / "resolved.json"), "--scope", "example.com", "--resolver-rate", "1000000"]
+            "--resolved-path", str(tmp_path / "resolved.json"), "--scope", "example.com", "--resolver-rate", "1000000", "--resolver-workers", "20"]
     monkeypatch.setattr(sys, "argv", argv + [str(item) for item in extra])
 
 
@@ -582,7 +583,7 @@ def test_main_killed_mid_run_writes_what_it_found_and_exits_130(tmp_path, monkey
     fake_dns.hits["dev.example.com"] = "192.0.2.1"
     calls = []
 
-    async def lookup_then_kill(self, name, rtypes, pacer=None):
+    async def lookup_then_kill(self, name, rtypes, pacer=None, attempt=0):
         calls.append(name)
         if len(calls) == 3:
             os.kill(os.getpid(), signal.SIGTERM)

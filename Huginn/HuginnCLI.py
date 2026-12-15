@@ -9,10 +9,9 @@ from Huginn.HuginnConfig import HuginnConfig
 def add_resolver_arguments(parser: argparse.ArgumentParser) -> None:
     # the resolver settings, on Huginn's own command line and on Proteus's (Proteus passes them on to Huginn)
     resolver = parser.add_argument_group("Resolver settings (Huginn)")
-    resolver.add_argument("--resolver-workers", type=int, metavar="N", help="maximum amount of DNS lookups running at the same time")
-    resolver.add_argument("--resolver-timeout", type=float, metavar="SECONDS", help="how long to wait for one DNS server to answer")
-    resolver.add_argument("--resolver-lifetime", type=float, metavar="SECONDS", help="how long one lookup may take in total, across all DNS servers")
-    resolver.add_argument("--resolver-max-attempts", type=int, metavar="N", help="how often a record type is tried before giving up on it")
+    resolver.add_argument("--resolver-workers", type=int, metavar="N", help="maximum amount of DNS lookups waiting for an answer at the same time (default: worked out from the rate, rate x timeout, at least 20)")
+    resolver.add_argument("--resolver-timeout", type=float, metavar="SECONDS", help="how long one sent query waits for its answer")
+    resolver.add_argument("--resolver-max-attempts", type=int, metavar="N", help="how often a record type is sent before giving up on it")
     resolver.add_argument("--resolver-rate", type=int, metavar="N", help="lookups per second at the start, and the most it speeds up to; it slows down when lookups get no answer")
     resolver.add_argument("--resolver-min-rate", type=int, metavar="N", help="the least it slows down to, in lookups per second")
     # nargs="+" takes every following argument that isn't a flag, so a positional argument has to come before this flag

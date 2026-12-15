@@ -101,5 +101,10 @@ def test_resolved_path_flag(tmp_path):
 
 
 def test_bad_flag_value_is_rejected_by_the_config():
-    with pytest.raises(ValueError, match="resolver_lifetime"):
-        config_from(["--resolver-timeout", "3", "--resolver-lifetime", "2"])
+    with pytest.raises(ValueError, match="resolver_min_rate"):
+        config_from(["--resolver-rate", "3", "--resolver-min-rate", "5"])
+
+
+def test_there_is_no_lifetime_flag_anymore():
+    with pytest.raises(SystemExit):
+        parse_args(["--known", "k.txt", "--resolver-lifetime", "5"])

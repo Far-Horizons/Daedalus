@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from Huginn.HuginnConfig import HuginnConfig
+from Huginn.HuginnEngine import HuginnEngine, Outcome
 from Huginn.HuginnPacer import Pacer
 from Huginn.HuginnResults import NameSource, DNSRecord, FailedQuery, ResolvedDomain, DanglingDomain, WildcardParent, ResolverResult, StopReason
 from collections.abc import Iterable
@@ -11,9 +12,10 @@ import string
 import asyncio
 import signal
 import time
-import dns.asyncresolver, dns.rdatatype, dns.resolver, dns.exception, dns.message
+import dns.rdatatype, dns.message
 
 PROGRESS_INTERVAL = 5.0     # seconds between status lines
+RETRY_COOLDOWN = 2.0        # a name (or probe parent) that failed waits this long before its next attempt, doubled after each failure
 
 
 class RunStop:
@@ -144,6 +146,7 @@ class PendingParent:
     name: str
     failed_rounds: int = 0      # rounds in which every probe failed (timeout, SERVFAIL)
     finished: bool = False      # has an outcome: wildcard, no wildcard, or unknown
+    retry_at: float = 0.0       # not before this time (the resolver's clock): the cool-down after a failed round
 
 
 @dataclass
@@ -156,15 +159,16 @@ class PendingName:
     answered: bool = False
     dangling_target: str | None = None
     last_round: bool = False # if the first type repeatedly fails (NoNameservers, Timeout) the other types all get 1 try if they have not been tried yet
+    retry_at: float = 0.0       # not before this time (the resolver's clock): the cool-down after a failed attempt
 
 class HuginnResolver:
     def __init__(self, config: HuginnConfig):
         self.config = config
-        self.resolver = dns.asyncresolver.Resolver()
-        self.resolver.timeout = self.config.resolver_timeout
-        self.resolver.lifetime = self.config.resolver_lifetime
+        # the engine sends the queries; without a resolver list it asks this machine's DNS servers, in their order
+        self.engine = HuginnEngine.from_system(timeout=self.config.resolver_timeout)
         self.rtypes = [dns.rdatatype.from_text(rtype_string) for rtype_string in self.config.resolver_rtypes]
-        self.clock = time.monotonic     # for the run's timers; tests swap it for a fake clock
+        self.clock = time.monotonic     # for the run's timers and the retry cool-downs; tests swap it for a fake clock
+        self.retry_cooldown = RETRY_COOLDOWN    # tests set it to 0, so a retry doesn't make them wait
 
     def resolve_all(self, generated: Iterable[str], input_names: Iterable[str] = (), inferred_names: Iterable[str] = ()) -> ResolverResult:
         return asyncio.run(self._resolve_all_async(generated, input_names, inferred_names))
@@ -199,6 +203,7 @@ class HuginnResolver:
             return await self._run_phases(sources, results, pacer, stop, console, elapsed)
         finally:
             restore_signals()
+            await self.engine.close()
 
     def _catch_stop_signals(self, stop: RunStop, console: Console):
         # Ctrl-C (SIGINT) and kill (SIGTERM) stop the run cleanly instead of killing it, so what was found is kept.
@@ -356,8 +361,10 @@ class HuginnResolver:
         while True:
             item = await queue.get()
             try:
+                await self._wait_until(item.retry_at)
                 rtypes = list(item.remaining_types)
-                result = await self._lookup(name=item.name, rtypes=rtypes, pacer=pacer)
+                attempt = max(item.remaining_types.values())     # how many times this name failed so far: a retry goes to the next server
+                result = await self._lookup(name=item.name, rtypes=rtypes, pacer=pacer, attempt=attempt)
                 if result.dangling_target is not None:
                     # the rest of the types would get the same NXDOMAIN, so the name is done
                     for record in result.records:
@@ -389,6 +396,8 @@ class HuginnResolver:
                 if rtypes[0] in item.given_up:
                     item.last_round = True
                 if item.remaining_types:
+                    if result.failed_types:
+                        item.retry_at = self._cooldown_until(max(item.remaining_types.values(), default=1))
                     queue.put_nowait(item=item)
                 else:
                     self._finalize(item=item, results=results, wildcard_for=wildcard_for, held=held)
@@ -403,7 +412,8 @@ class HuginnResolver:
         while True:
             item = await queue.get()
             try:
-                probe_round = await self._probe_parent(item.name, pacer)
+                await self._wait_until(item.retry_at)
+                probe_round = await self._probe_parent(item.name, pacer, attempt=item.failed_rounds)
                 if probe_round.ips or probe_round.dangling_targets:
                     results.wildcards[item.name] = WildcardParent(name=item.name, ips=probe_round.ips, rejected=0,
                                                                   dangling_targets=probe_round.dangling_targets)
@@ -417,6 +427,7 @@ class HuginnResolver:
                         results.unknown_parents.add(item.name)
                         item.finished = True
                     else:
+                        item.retry_at = self._cooldown_until(item.failed_rounds)
                         queue.put_nowait(item)
             except Exception as e:
                 # a bug won't go away by waiting, so no retry: the parent is unknown
@@ -428,9 +439,21 @@ class HuginnResolver:
                     progress.done += 1
                 queue.task_done()
 
+    def _cooldown_until(self, failures: int) -> float:
+        # after the first failure retry_cooldown, after the second twice that, and so on. Only matters at the end of a
+        # phase, where the failing names pile up: anywhere else the rest of the queue takes longer than this anyway
+        return self.clock() + self.retry_cooldown * 2 ** (failures - 1)
+
+    async def _wait_until(self, moment: float) -> None:
+        # a worker that picks up a name still cooling down waits for it; the other workers carry on with the rest
+        wait = moment - self.clock()
+        if wait > 0:
+            await asyncio.sleep(wait)
+
     async def _run_workers(self, queue: asyncio.Queue, worker, stop: RunStop, *args) -> None:
         tasks = []
-        for _ in range(self.config.resolver_workers):
+        # as many workers as lookups may be in flight: resolver_workers, or worked out from the rate (see HuginnConfig)
+        for _ in range(self.config.lookups_in_flight()):
             tasks.append(asyncio.create_task(worker(queue, *args)))
         # the phase ends when the queue is empty, or earlier when the run has to stop
         all_done = asyncio.create_task(queue.join())
@@ -449,8 +472,9 @@ class HuginnResolver:
                 if record not in records:
                     records.append(record)
 
-    async def _lookup(self, name: str, rtypes: list[dns.rdatatype.RdataType], pacer: Pacer | None = None) -> LookupResult:
-        # pacer None means no pacing, for calls outside a run
+    async def _lookup(self, name: str, rtypes: list[dns.rdatatype.RdataType], pacer: Pacer | None = None, attempt: int = 0) -> LookupResult:
+        # asks the types in order through the engine. pacer None means no pacing, for calls outside a run.
+        # attempt: how many times this name failed before, so the engine can send a retry to the next server
         records: list[DNSRecord] = []
         answered_types: list[dns.rdatatype.RdataType] = []
         failed_types: list[dns.rdatatype.RdataType] = []
@@ -460,31 +484,29 @@ class HuginnResolver:
                 await pacer.wait_turn()
             got_answer = None   # stays None if the lookup is cancelled (the run stopped) or hits a bug: that says nothing about the target
             try:
-                answer = await self.resolver.resolve(name, rtype)
-                got_answer = True
-                self._add_records(response=answer.response, records=records)
-                answered_types.append(rtype)
-            except dns.resolver.NoAnswer as e:
-                got_answer = True
-                self._add_records(response=e.response(), records=records)
-                answered_types.append(rtype)
-            except dns.resolver.NXDOMAIN as e:
-                got_answer = True
-                if not answered_types:
-                    # NXDOMAIN is about the end of the chain: with a CNAME in the answer, the name exists and points at nothing
-                    # dnspython fills in kwargs["responses"]; an NXDOMAIN raised without them (e.g. by a test fake) has none
-                    for response in e.kwargs.get("responses", {}).values():
-                        self._add_records(response=response, records=records)
-                    target = self._chain_end(name, records)
-                    if target is not None:
-                        return LookupResult(nxdomain=False, records=records, answered_types=[], failed_types=[], dangling_target=target)
-                    return LookupResult(nxdomain=True, records=[], answered_types=[], failed_types=[])
-                answered_types.append(rtype)
-            except (dns.resolver.NoNameservers, dns.exception.Timeout):
-                got_answer = False
-                failed_types.append(rtype)
-                if i == 0:
-                    break
+                result = await self.engine.query(name, rtype, attempt)
+                if result.outcome == Outcome.NOERROR:
+                    # the name exists: with records of this type, or without (a CNAME elsewhere, or "no such record")
+                    got_answer = True
+                    self._add_records(response=result.message, records=records)
+                    answered_types.append(rtype)
+                elif result.outcome == Outcome.NXDOMAIN:
+                    got_answer = True
+                    if not answered_types:
+                        # NXDOMAIN is about the end of the chain: with a CNAME in the answer, the name exists and points at nothing
+                        if result.message is not None:
+                            self._add_records(response=result.message, records=records)
+                        target = self._chain_end(name, records)
+                        if target is not None:
+                            return LookupResult(nxdomain=False, records=records, answered_types=[], failed_types=[], dangling_target=target)
+                        return LookupResult(nxdomain=True, records=[], answered_types=[], failed_types=[])
+                    answered_types.append(rtype)
+                else:
+                    # FAILED or TIMEOUT: no information about the name
+                    got_answer = False
+                    failed_types.append(rtype)
+                    if i == 0:
+                        break
             finally:
                 # runs on every way out of the try, the early NXDOMAIN return included. NXDOMAIN is an answer too
                 if pacer is not None and got_answer is not None:
@@ -547,7 +569,7 @@ class HuginnResolver:
             probe_names.append(f"{''.join(random.choices(chars, k=self.config.wildcard_probe_length))}.{parent}")
         return probe_names
 
-    async def _probe_parent(self, parent: str, pacer: Pacer | None = None) -> ProbeRound:
+    async def _probe_parent(self, parent: str, pacer: Pacer | None = None, attempt: int = 0) -> ProbeRound:
         # one round: fresh random names, every IP collected, and whether any probe got a clean answer
         probe_names = self._create_wildcard_probe_names(parent)
         ips: set[str] = set()
@@ -555,7 +577,7 @@ class HuginnResolver:
         answered = False
         probe_types = [probe_type for probe_type in self.rtypes if probe_type in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA)]
         for probe_name in probe_names:
-            result = await self._lookup(probe_name, probe_types, pacer)
+            result = await self._lookup(probe_name, probe_types, pacer, attempt=attempt)
             for record in result.records:
                 if record.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA):
                     ips.add(record.value)

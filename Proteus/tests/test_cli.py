@@ -47,7 +47,6 @@ INT_FLAGS = [
 # Every setting that takes a number with a fraction (seconds).
 FLOAT_FLAGS = [
     ("--resolver-timeout", "resolver_timeout"),
-    ("--resolver-lifetime", "resolver_lifetime"),
 ]
 
 # Every setting that takes one or more values.
@@ -405,7 +404,7 @@ def test_gen_domains_path_flag_pointing_at_a_folder_raises(tmp_path):
 
 @pytest.mark.parametrize("flag, setting", FLOAT_FLAGS)
 def test_float_flag_is_read_as_a_number(flag, setting):
-    # without type=float, "2.5" would stay text and lifetime < timeout would compare two strings
+    # without type=float, "2.5" would stay text, and timeout > 0 would compare text with a number
     args = parse_args(["known.txt", flag, "2.5"])
     assert getattr(args, setting) == 2.5
     assert isinstance(getattr(args, setting), float)
@@ -430,7 +429,7 @@ def test_float_flag_needs_a_value(flag, setting):
 
 @pytest.mark.parametrize("flag, setting", FLOAT_FLAGS)
 def test_every_float_setting_can_be_set_from_the_command_line(flag, setting):
-    # 2.5 is above the default timeout and below the default lifetime, so both accept it on their own
+    # 2.5 is a value the timeout accepts on its own
     assert setting_value(config_from(["known.txt", flag, "2.5"]), setting) == 2.5
 
 
@@ -488,17 +487,6 @@ def test_no_resolve_lets_resolver_settings_be_anything():
 def test_no_wildcard_detection_lets_probe_settings_be_anything():
     config = config_from(["known.txt", "--no-wildcard-detection", "--wildcard-probes", "0"])
     assert config.huginn.wildcard_detection is False
-
-
-def test_lifetime_flag_below_timeout_flag_raises():
-    with pytest.raises(ValueError, match="resolver_lifetime"):
-        config_from(["known.txt", "--resolver-timeout", "3", "--resolver-lifetime", "2"])
-
-
-def test_lifetime_flag_below_json_timeout_raises(tmp_path):
-    path = write_json(tmp_path, {"resolver_timeout": 4.0})
-    with pytest.raises(ValueError, match="resolver_lifetime"):
-        config_from(["known.txt", "--config", str(path), "--resolver-lifetime", "3"])
 
 
 def test_resolved_path_flag_pointing_at_a_folder_raises(tmp_path):

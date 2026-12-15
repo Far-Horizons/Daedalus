@@ -20,7 +20,7 @@ def fake_dns(monkeypatch):
     # Every name is NXDOMAIN unless a test puts it in fake_dns.hits (name -> IP); fake_dns.asked records the lookups
     fake = SimpleNamespace(hits={}, asked=[])
 
-    async def fake_lookup(self, name, rtypes, pacer=None):
+    async def fake_lookup(self, name, rtypes, pacer=None, attempt=0):
         fake.asked.append(name)
         ip = fake.hits.get(name)
         if ip is None:
@@ -41,6 +41,7 @@ def make_config(tmp_path, **settings):
     settings.setdefault("scope", ["example.com"])
     settings.setdefault("resolved_path", tmp_path / "resolved.json")
     settings.setdefault("resolver_rate", 1_000_000)     # the fake answers instantly; pacing would only slow the tests
+    settings.setdefault("resolver_workers", 20)          # and a fixed number of workers, not rate x timeout (2 million)
     return HuginnConfig(**settings)
 
 

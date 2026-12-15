@@ -2,18 +2,23 @@
 # Not part of a run; for development: `python -m Huginn.HuginnBench --help`.
 #
 # Nothing here leaves the machine: the stub listens on 127.0.0.1, every resolver in a benchmark is pointed at it,
-# and point_at_stub() refuses to go on if a resolver would ask anything else.
+# and point_at_stub() refuses port 53, where a forwarder to the internet may listen.
 #
-# The stub answers like a zone where (almost) nothing exists, which is what a real scan looks like:
-#   - a name whose first label starts with "hit-" has an A record (192.0.2.1) and no AAAA;
-#   - every other name is NXDOMAIN.
-# It can also drop a share of the queries (loss) and wait before answering (delay), to imitate a real network.
+# The stub answers like a zone where (almost) nothing exists, which is what a real scan looks like. By the first label:
+#   - "hit-...": an A record (192.0.2.1), no AAAA;
+#   - "fail-...": SERVFAIL;
+#   - "dangle-...": a CNAME to gone.test, which doesn't exist (NXDOMAIN with the chain: a dangling CNAME);
+#   - "big-...": over UDP an empty answer with TC (truncated) set, over TCP the A record, like an answer too big for UDP;
+#   - "forge-...": first a forged answer (the right ID, another question), then the real NXDOMAIN 50 ms later;
+#   - everything else: NXDOMAIN.
+# It can also drop a share of the UDP queries (loss) and wait before answering (delay), to imitate a real network.
+# It listens on UDP and TCP, on the same port number.
 from dataclasses import dataclass
 from Huginn.HuginnConfig import HuginnConfig
+from Huginn.HuginnEngine import HuginnEngine
 from Huginn.HuginnResolver import HuginnResolver
 import argparse
 import asyncio
-import ipaddress
 import multiprocessing
 import os
 import platform
@@ -23,19 +28,28 @@ import struct
 import time
 import dns.asyncresolver, dns.exception, dns.resolver
 
-HIT_PREFIX = "hit-"         # the wildcard probes use only letters and digits, so a probe never looks like a hit
+HIT_PREFIX = "hit-"         # the wildcard probes use only letters and digits, so a probe never looks like any of these
 HIT_IP = bytes([192, 0, 2, 1])
+DANGLING_TARGET = "gone.test"
 BENCH_PARENT = "bench.example.com"      # every benchmark name is directly under this; example.com is reserved for examples
 
 TYPE_A = 1
+TYPE_CNAME = 5
 FLAGS_ANSWER = 0x8180       # QR (this is a response), RD (copied from the query), RA; rcode 0 (NOERROR)
+FLAG_TC = 0x0200
+RCODE_SERVFAIL = 2
 RCODE_NXDOMAIN = 3
+FORGE_GAP = 0.05            # how long after the forged answer the real one follows
 
 
 # --- the stub server ---
 
-def build_response(query: bytes) -> bytes | None:
-    # the answer to one query, built by hand: header + the question copied back (+ one A record for a hit). None for junk
+def _name_bytes(name: str) -> bytes:
+    return b"".join(bytes([len(label)]) + label.encode() for label in name.split(".")) + b"\x00"
+
+
+def _split_query(query: bytes) -> tuple[int, int, bytes, bytes, int] | None:
+    # (ID, flags, first label, the question as bytes, the type asked), or None for junk
     if len(query) < 12:
         return None
     query_id, flags = struct.unpack("!HH", query[:4])
@@ -48,16 +62,52 @@ def build_response(query: bytes) -> bytes | None:
     question_end = position + 5     # the 0 byte, then 2 bytes type and 2 bytes class
     if question_end > len(query) or not labels:
         return None
-    question = query[12:question_end]
     query_type = struct.unpack("!H", query[position + 1:position + 3])[0]
+    return query_id, flags, labels[0], query[12:question_end], query_type
+
+
+def build_response(query: bytes, over_tcp: bool = False) -> bytes | None:
+    # the answer to one query, built by hand: header + the question copied back (+ records). None for junk
+    split = _split_query(query)
+    if split is None:
+        return None
+    query_id, flags, first_label, question, query_type = split
     response_flags = FLAGS_ANSWER | (flags & 0x0100)
-    if labels[0].startswith(HIT_PREFIX.encode()):
+
+    def header(rcode=0, answers=0, extra_flags=0):
+        return struct.pack("!HHHHHH", query_id, response_flags | extra_flags | rcode, 1, answers, 0, 0)
+
+    def a_record():
+        # 0xC00C: a pointer to the name at byte 12 (in the question), so the name isn't written twice
+        return b"\xc0\x0c" + struct.pack("!HHIH", TYPE_A, 1, 60, len(HIT_IP)) + HIT_IP
+
+    if first_label.startswith(HIT_PREFIX.encode()):
         if query_type == TYPE_A:
-            # 0xC00C: a pointer to the name at byte 12 (in the question), so the name isn't written twice
-            answer = b"\xc0\x0c" + struct.pack("!HHIH", TYPE_A, 1, 60, len(HIT_IP)) + HIT_IP
-            return struct.pack("!HHHHHH", query_id, response_flags, 1, 1, 0, 0) + question + answer
-        return struct.pack("!HHHHHH", query_id, response_flags, 1, 0, 0, 0) + question     # exists, but no such record
-    return struct.pack("!HHHHHH", query_id, response_flags | RCODE_NXDOMAIN, 1, 0, 0, 0) + question
+            return header(answers=1) + question + a_record()
+        return header() + question      # exists, but no such record
+    if first_label.startswith(b"fail-"):
+        return header(rcode=RCODE_SERVFAIL) + question
+    if first_label.startswith(b"dangle-"):
+        target = _name_bytes(DANGLING_TARGET)
+        cname = b"\xc0\x0c" + struct.pack("!HHIH", TYPE_CNAME, 1, 60, len(target)) + target
+        return header(rcode=RCODE_NXDOMAIN, answers=1) + question + cname
+    if first_label.startswith(b"big-"):
+        if not over_tcp:
+            return header(extra_flags=FLAG_TC) + question       # "doesn't fit, ask again over TCP"
+        return header(answers=1) + question + a_record()
+    return header(rcode=RCODE_NXDOMAIN) + question
+
+
+def build_forgery(query: bytes) -> bytes | None:
+    # for a "forge-" name: a response with the query's ID but a different question, as an attacker guessing the ID would send.
+    # It claims other.example.com has an IP: an engine that only checked the ID would accept it
+    split = _split_query(query)
+    if split is None or not split[2].startswith(b"forge-"):
+        return None
+    query_id, flags, _, question, query_type = split
+    other = _name_bytes("other.example.com") + question[-4:]
+    answer = b"\xc0\x0c" + struct.pack("!HHIH", TYPE_A, 1, 60, len(HIT_IP)) + HIT_IP
+    return struct.pack("!HHHHHH", query_id, FLAGS_ANSWER | (flags & 0x0100), 1, 1, 0, 0) + other + answer
 
 
 class _StubProtocol(asyncio.DatagramProtocol):
@@ -65,7 +115,7 @@ class _StubProtocol(asyncio.DatagramProtocol):
         self.loss = loss
         self.delay = delay
         self.random = random.Random(seed)
-        self.counts = {"received": 0, "answered": 0, "dropped": 0}
+        self.counts = {"received": 0, "answered": 0, "dropped": 0, "tcp": 0}
         self.transport = None
 
     def connection_made(self, transport):
@@ -78,41 +128,71 @@ class _StubProtocol(asyncio.DatagramProtocol):
             self.counts["dropped"] += 1
             return
         self.counts["answered"] += 1
-        if self.delay > 0:
-            asyncio.get_running_loop().call_later(self.delay, self.transport.sendto, response, addr)
+        forgery = build_forgery(data)
+        delay = self.delay
+        if forgery is not None:
+            self.transport.sendto(forgery, addr)
+            delay += FORGE_GAP
+        if delay > 0:
+            asyncio.get_running_loop().call_later(delay, self.transport.sendto, response, addr)
         else:
             self.transport.sendto(response, addr)
 
+    async def handle_tcp(self, reader, writer):
+        # over TCP every message is preceded by its length in 2 bytes
+        try:
+            length = struct.unpack("!H", await reader.readexactly(2))[0]
+            query = await reader.readexactly(length)
+            self.counts["tcp"] += 1
+            response = build_response(query, over_tcp=True)
+            if response is not None:
+                writer.write(struct.pack("!H", len(response)) + response)
+                await writer.drain()
+        except asyncio.IncompleteReadError:
+            pass
+        finally:
+            writer.close()
 
-def _serve(ready, stop, counts_out, loss: float, delay: float, seed: int) -> None:
+
+def _serve(ready, stop, counts_out, loss: float, delay: float, seed: int, host: str, wanted_port: int) -> None:
     # runs in its own process, so the stub never competes with the code being measured for the same CPU core
     async def main():
         loop = asyncio.get_running_loop()
-        transport, protocol = await loop.create_datagram_endpoint(lambda: _StubProtocol(loss, delay, seed), local_addr=("127.0.0.1", 0))
+        # a free port for UDP (or the one asked for), then TCP on the same port number (UDP and TCP ports are separate)
+        for _ in range(20):
+            transport, protocol = await loop.create_datagram_endpoint(lambda: _StubProtocol(loss, delay, seed), local_addr=(host, wanted_port))
+            port = transport.get_extra_info("sockname")[1]
+            try:
+                tcp_server = await asyncio.start_server(protocol.handle_tcp, host, port)
+                break
+            except OSError:
+                transport.close()
         # a bigger receive buffer (8 MB), so a burst of queries isn't dropped by the operating system before the stub reads it
         transport.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
-        ready.put(transport.get_extra_info("sockname")[1])
+        ready.put(port)
         while not stop.is_set():
             await asyncio.sleep(0.05)
-        await asyncio.sleep(delay)      # let delayed answers go out
+        await asyncio.sleep(delay + FORGE_GAP)      # let delayed answers go out
         counts_out.put(protocol.counts)
         transport.close()
+        tcp_server.close()
     asyncio.run(main())
 
 
 class StubServer:
     """A DNS server on 127.0.0.1 in its own process. Use it with `with StubServer() as stub:`; stub.port is where it listens,
-    and after the with-block stub.counts says how many queries it received, answered and dropped."""
+    and after the with-block stub.counts says how many UDP queries it received, answered and dropped, and how many came over TCP."""
 
-    def __init__(self, loss: float = 0.0, delay: float = 0.0, seed: int = 0):
+    def __init__(self, loss: float = 0.0, delay: float = 0.0, seed: int = 0, host: str = "127.0.0.1", port: int = 0):
+        # host: any 127.x.x.x address (all of them are this machine); port 0 means a free one, chosen by the system
         self.loss, self.delay, self.seed = loss, delay, seed
-        self.port = None
+        self.host, self.port = host, port
         self.counts = None
 
     def __enter__(self) -> "StubServer":
         context = multiprocessing.get_context("spawn")     # a fresh Python process, no state copied from this one
         self._ready, self._counts, self._stop = context.Queue(), context.Queue(), context.Event()
-        self._process = context.Process(target=_serve, args=(self._ready, self._stop, self._counts, self.loss, self.delay, self.seed), daemon=True)
+        self._process = context.Process(target=_serve, args=(self._ready, self._stop, self._counts, self.loss, self.delay, self.seed, self.host, self.port), daemon=True)
         self._process.start()
         self.port = self._ready.get(timeout=30)
         return self
@@ -125,24 +205,12 @@ class StubServer:
 
 # --- pointing resolvers at the stub ---
 
-def is_loopback(address: str) -> bool:
-    try:
-        return ipaddress.ip_address(address).is_loopback
-    except ValueError:
-        return False
-
-
 def point_at_stub(resolver: HuginnResolver, port: int) -> None:
-    # replaces the resolver's dnspython resolver by one that only knows the stub (configure=False: /etc/resolv.conf is not read)
-    stub_resolver = dns.asyncresolver.Resolver(configure=False)
-    stub_resolver.nameservers = ["127.0.0.1"]
-    stub_resolver.port = port
-    stub_resolver.timeout = resolver.resolver.timeout
-    stub_resolver.lifetime = resolver.resolver.lifetime
+    # gives the resolver an engine that only knows the stub, with the timeout from the resolver's config
     # the same rule as the test guard (conftest.py): this machine only, and not port 53, where a forwarder to the internet may listen
-    if port == 53 or not all(is_loopback(address) for address in stub_resolver.nameservers):
+    if port == 53:
         raise RuntimeError("a benchmark resolver must only ask the stub on 127.0.0.1, on a port other than 53")
-    resolver.resolver = stub_resolver
+    resolver.engine = HuginnEngine(["127.0.0.1"], timeout=resolver.config.resolver_timeout, port=port)
 
 
 # --- the benchmarks ---
@@ -180,7 +248,7 @@ def bench_names(count: int, hit_share: float, seed: int = 0) -> tuple[list[str],
 
 
 def bench_huginn(names: list[str], expected: set[str], workers: int, delay: float = 0.0, loss: float = 0.0,
-                 **settings) -> BenchResult:
+                 retry_cooldown: float | None = None, **settings) -> BenchResult:
     # the whole resolver as a run uses it: probes, queue, workers, retries. The rate is set out of the way, so this
     # measures how fast the code can go; in a real run resolver_rate is the limit. settings are more HuginnConfig
     # settings, e.g. resolver_timeout=0.1
@@ -188,6 +256,8 @@ def bench_huginn(names: list[str], expected: set[str], workers: int, delay: floa
     config = HuginnConfig(scope=["example.com"], silent=True, resolved_path=None, resolver_workers=workers, **settings)
     with StubServer(loss=loss, delay=delay) as stub:
         resolver = HuginnResolver(config)
+        if retry_cooldown is not None:
+            resolver.retry_cooldown = retry_cooldown    # the wait before a retry; None keeps the real one (RETRY_COOLDOWN)
         point_at_stub(resolver, stub.port)
         start = time.perf_counter()
         result = resolver.resolve_all(names)
@@ -205,7 +275,7 @@ def bench_dnspython(names: list[str], expected: set[str], concurrency: int, dela
         resolver = dns.asyncresolver.Resolver(configure=False)
         resolver.nameservers = ["127.0.0.1"]
         resolver.port = port
-        resolver.timeout = resolver.lifetime = timeout
+        resolver.timeout = resolver.lifetime = timeout     # one try per lookup, like the engine
         queue = asyncio.Queue()
         for name in names:
             queue.put_nowait(name)

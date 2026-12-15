@@ -5,8 +5,11 @@ from collections import Counter
 import dns.rdatatype
 import pathlib
 import json
+import math
 
 HUGINN_CONFIG = pathlib.Path(__file__).parent / "huginn_config.json"
+MIN_IN_FLIGHT = 20          # the fewest lookups in flight when it's worked out from the rate
+MAX_IN_FLIGHT = 50_000      # and the most: a safety ceiling, so an extreme rate can't start millions of workers
 
 
 @dataclass # defaults are determined here
@@ -20,10 +23,9 @@ class HuginnConfig:
     silent          : bool = False   # no progress, summary or other information on stderr; errors still show
 
     # Resolver settings
-    resolver_workers        : int       = 20
-    resolver_timeout        : float     = 2.0
-    resolver_lifetime       : float     = 5.0
-    resolver_max_attempts   : int       = 3
+    resolver_workers        : int | None = None  # the most lookups in flight at once. None: worked out from the rate (see lookups_in_flight)
+    resolver_timeout        : float     = 2.0   # how long one sent query waits for its answer
+    resolver_max_attempts   : int       = 3     # how often a record type is sent before giving up on it
     resolver_rate           : int       = 50    # lookups per second at the start, and the most it will speed up to
     resolver_min_rate       : int       = 1     # the least it will slow down to when lookups get no answer
     resolver_rtypes         : list[str] = field(default_factory=lambda: ["A", "AAAA"])
@@ -64,14 +66,11 @@ class HuginnConfig:
             if test_path.is_dir():
                 raise ValueError(f"resolved_path ({self.resolved_path!r}) is a directory, this output should be a file")
 
-        if self.resolver_workers < 1:
-            raise ValueError(f"resolver_workers ({self.resolver_workers}) needs to be at least 1")
+        if self.resolver_workers is not None and self.resolver_workers < 1:
+            raise ValueError(f"resolver_workers ({self.resolver_workers}) needs to be at least 1, or None to work it out from the rate")
 
         if self.resolver_timeout <= 0:
             raise ValueError(f"resolver_timeout ({self.resolver_timeout}) needs to be larger than 0, as 0 would instantaneously time out any attempt to resolve a domain")
-
-        if self.resolver_lifetime < self.resolver_timeout:
-            raise ValueError(f"resolver_lifetime ({self.resolver_lifetime}) needs to be equal to or larger than resolver_timeout ({self.resolver_timeout}), as the lifetime may otherwise cut short the resolver attempts")
 
         if self.resolver_max_attempts < 1:
             raise ValueError(f"resolver_max_attempts ({self.resolver_max_attempts}) needs to be at least 1")
@@ -111,6 +110,15 @@ class HuginnConfig:
 
             if self.wildcard_probe_length < 1 or self.wildcard_probe_length > LABEL_CHAR_LIMIT:
                 raise ValueError(f"wildcard_probe_length ({self.wildcard_probe_length}) needs to be between 1 and {LABEL_CHAR_LIMIT}")
+
+
+    def lookups_in_flight(self) -> int:
+        # How many lookups may wait for an answer at once. The rate says how many start per second, and in the worst case
+        # each one waits the full timeout, so rate x timeout keeps the rate reachable even when everything is slow.
+        # At least 20, as before, and at most MAX_IN_FLIGHT. resolver_workers, when set, is used as it is.
+        if self.resolver_workers is not None:
+            return self.resolver_workers
+        return min(MAX_IN_FLIGHT, max(MIN_IN_FLIGHT, math.ceil(self.resolver_rate * self.resolver_timeout)))
 
 
 # The settings a module that calls Huginn (Proteus) passes through as they are. The other four (scope, scope_exclude,

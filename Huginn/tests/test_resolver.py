@@ -1,4 +1,5 @@
 import asyncio
+import time
 import pytest
 import dns.message
 import dns.rdataclass
@@ -10,11 +11,12 @@ import dns.rcode
 import dns.name
 from Huginn.HuginnConfig import HuginnConfig
 from Huginn.HuginnResolver import HuginnResolver, PendingName, ProbeRound
+from Huginn.HuginnEngine import EngineResult, Outcome
 from Huginn.HuginnResults import DNSRecord, ResolverResult, WildcardParent, NameSource
 
-# These tests never send DNS traffic: every HuginnResolver gets a FakeResolver instead of
-# the real dns.asyncresolver.Resolver. The fake builds the same objects dnspython would
-# (a real dns.resolver.Answer, real exceptions carrying a real response).
+# These tests never send DNS traffic: every HuginnResolver gets a FakeEngine instead of the real HuginnEngine.
+# The fake builds real dnspython responses (outcome() below) and hands them over the way the engine does
+# (an EngineResult with the parsed message), so the resolver sees what it would see from a real server.
 
 A = dns.rdatatype.RdataType.A
 AAAA = dns.rdatatype.RdataType.AAAA
@@ -29,7 +31,7 @@ FAST = 1_000_000
 # Every test uses the default settings, unless it passes its own to make_resolver / resolve.
 DEFAULTS = HuginnConfig(scope=TEST_SCOPE)
 MAX = DEFAULTS.resolver_max_attempts
-WORKERS = DEFAULTS.resolver_workers
+WORKERS = 20       # the tests run with a fixed number of workers: with the fake's instant answers, a worked-out number (rate x timeout) would be huge
 PROBES = DEFAULTS.wildcard_probes
 TARGET = "target.example.net"   # where every CNAME in these tests points
 GONE = "gone.provider.test"     # where a dangling CNAME points: it doesn't exist
@@ -103,8 +105,25 @@ def outcome(kind, name, rtype):
     return dns.resolver.Answer(response.question[0].name, dns.rdatatype.from_text(rtype), dns.rdataclass.IN, response)
 
 
-class FakeResolver:
-    """Stands in for dns.asyncresolver.Resolver.
+def to_engine_result(result, server="fake"):
+    # what the engine would return for the outcome() above: an answer or "no such record" -> NOERROR with the message,
+    # NXDOMAIN -> NXDOMAIN (with the message if it carries a chain), timeout -> TIMEOUT, SERVFAIL -> FAILED; a bug is raised
+    if isinstance(result, dns.resolver.Answer):
+        return EngineResult(Outcome.NOERROR, result.response, server)
+    if isinstance(result, dns.resolver.NoAnswer):
+        return EngineResult(Outcome.NOERROR, result.response(), server)
+    if isinstance(result, dns.resolver.NXDOMAIN):
+        responses = list(result.kwargs.get("responses", {}).values())
+        return EngineResult(Outcome.NXDOMAIN, responses[0] if responses else None, server)
+    if isinstance(result, dns.exception.Timeout):
+        return EngineResult(Outcome.TIMEOUT, None, server)
+    if isinstance(result, dns.resolver.NoNameservers):
+        return EngineResult(Outcome.FAILED, None, server)
+    raise result
+
+
+class FakeEngine:
+    """Stands in for HuginnEngine.
 
     plan maps a name to {type: outcome}, e.g. {"A": "hit", "AAAA": ["timeout", "hit"]}.
     An outcome can be one kind (the same every time) or a list with one kind per attempt;
@@ -117,7 +136,8 @@ class FakeResolver:
     The default default is NXDOMAIN, so the random wildcard probe names find nothing unless a
     test sets up a wildcard (or a catch-all default, which is a wildcard by definition).
     A type missing from a name's plan fails the test if it is asked anyway.
-    Every call is recorded in asked as (name, type text), so tests can check what was sent.
+    Every call is recorded in asked as (name, type text), so tests can check what was sent, and the engine's
+    attempt hint in attempt_hints.
     """
 
     def __init__(self, plan=None, default=None, delay=0.0, wildcards=None):
@@ -134,10 +154,14 @@ class FakeResolver:
         self.attempts = {}
         self.in_flight = 0
         self.max_in_flight = 0
+        self.attempt_hints = []
+        self.asked_at = []
 
-    async def resolve(self, name, rtype):
+    async def query(self, name, rtype, attempt=0):
         rtype = dns.rdatatype.to_text(rtype) if isinstance(rtype, dns.rdatatype.RdataType) else rtype
         self.asked.append((name, rtype))
+        self.attempt_hints.append((name, rtype, attempt))
+        self.asked_at.append((name, rtype, time.monotonic()))
         attempt = self.attempts.get((name, rtype), 0)
         self.attempts[(name, rtype)] = attempt + 1
         self.in_flight += 1
@@ -154,9 +178,10 @@ class FakeResolver:
             result = outcome(kind, name, rtype)
         finally:
             self.in_flight -= 1
-        if isinstance(result, Exception):
-            raise result
-        return result
+        return to_engine_result(result)
+
+    async def close(self):
+        pass
 
     def kinds_for(self, name):
         if name in self.plan:
@@ -177,21 +202,23 @@ def make_resolver(plan=None, default=None, delay=0.0, wildcards=None, **settings
     settings.setdefault("scope", TEST_SCOPE)
     # so the pacer never makes a test wait in real time; tests about pacing pass their own rate
     settings.setdefault("resolver_rate", FAST)
+    settings.setdefault("resolver_workers", WORKERS)
     resolver = HuginnResolver(HuginnConfig(**settings))
-    resolver.resolver = FakeResolver(plan, default, delay, wildcards)
+    resolver.engine = FakeEngine(plan, default, delay, wildcards)
+    resolver.retry_cooldown = 0     # no waiting between retries; the tests about the cool-down set their own
     return resolver
 
 
 def lookup(kinds, rtypes=(A, AAAA), name="x.example.com"):
     resolver = make_resolver({name: kinds})
     result = asyncio.run(resolver._lookup(name, list(rtypes)))
-    return result, [rtype for _, rtype in resolver.resolver.asked]
+    return result, [rtype for _, rtype in resolver.engine.asked]
 
 
 def resolve(plan, default=None, wildcards=None, **settings):
     resolver = make_resolver(plan, default, wildcards=wildcards, **settings)
     result = resolver.resolve_all(list(plan))
-    return result, resolver.resolver
+    return result, resolver.engine
 
 
 def asked_for(fake, name):
@@ -244,20 +271,21 @@ def fixed_probe_names(resolver, monkeypatch):
 
 # --- Setting up ---
 
-# The limits on these settings (lifetime >= timeout, at least one attempt, ...) are checked
+# The limits on these settings (timeout above 0, at least one attempt, ...) are checked
 # by HuginnConfig, see test_config.py. These tests check that the resolver uses the values.
 
-def test_resolver_gets_the_default_timeout_settings():
-    resolver = HuginnResolver(DEFAULTS)
-    assert resolver.resolver.timeout == DEFAULTS.resolver_timeout
-    assert resolver.resolver.lifetime == DEFAULTS.resolver_lifetime
+def test_the_engine_gets_the_default_timeout():
+    assert HuginnResolver(DEFAULTS).engine.timeout == DEFAULTS.resolver_timeout
 
 
-def test_resolver_gets_the_configured_timeout_settings():
-    # no make_resolver here: it swaps resolver.resolver for the fake, which has no timeout
-    resolver = HuginnResolver(HuginnConfig(scope=TEST_SCOPE, resolver_timeout=1.5, resolver_lifetime=7.0))
-    assert resolver.resolver.timeout == 1.5
-    assert resolver.resolver.lifetime == 7.0
+def test_the_engine_gets_the_configured_timeout():
+    # no make_resolver here: it swaps the engine for the fake, which has no timeout
+    assert HuginnResolver(HuginnConfig(scope=TEST_SCOPE, resolver_timeout=1.5)).engine.timeout == 1.5
+
+
+def test_the_engine_asks_the_system_resolvers_in_their_order():
+    import dns.resolver as system
+    assert HuginnResolver(DEFAULTS).engine.servers == system.Resolver().nameservers
 
 
 def test_default_types_start_with_a_and_include_aaaa():
@@ -776,7 +804,7 @@ def test_every_name_is_looked_up_once():
     resolver = make_resolver(all_hit(names))
     result = resolver.resolve_all(names)
     assert sorted(d.name for d in result.resolved) == sorted(names)
-    asked_a = [name for name, rtype in resolver.resolver.asked if rtype == "A" and name in names]
+    asked_a = [name for name, rtype in resolver.engine.asked if rtype == "A" and name in names]
     assert sorted(asked_a) == sorted(names)
 
 
@@ -796,7 +824,7 @@ def test_lookups_run_concurrently_but_never_above_the_worker_count():
     names = [f"n{i}.example.com" for i in range(WORKERS * 3)]
     resolver = make_resolver(all_hit(names), delay=0.01)
     resolver.resolve_all(names)
-    assert resolver.resolver.max_in_flight == WORKERS
+    assert resolver.engine.max_in_flight == WORKERS
 
 
 def resolve_with_deadline(resolver, names, seconds=5):
@@ -853,7 +881,7 @@ def test_probe_names_differ_between_calls():
 def probe_run(names, plan=None):
     resolver = make_resolver(plan or {})
     resolver.resolve_all(names)
-    return resolver.resolver
+    return resolver.engine
 
 
 def test_only_the_direct_parent_is_probed():
@@ -872,7 +900,7 @@ def test_a_public_suffix_is_never_probed(name):
     # both are apexes (and here the scope entry); their parents gov.ph and co.uk are public suffixes (a whole registry, not a target)
     resolver = make_resolver({}, scope=[name])
     resolver.resolve_all([name])
-    assert probed_parents(resolver.resolver, [name]) == set()
+    assert probed_parents(resolver.engine, [name]) == set()
 
 
 @pytest.mark.parametrize("name", ["localhost", "gov.ph", "com", "not a domain"])
@@ -881,7 +909,7 @@ def test_names_that_are_not_valid_domains_are_refused_before_any_query(name):
     resolver = make_resolver({})
     with pytest.raises(ValueError, match="outside the scope"):
         resolver.resolve_all(["a.example.com", name])
-    assert resolver.resolver.asked == []
+    assert resolver.engine.asked == []
 
 
 def test_a_parent_shared_by_several_names_is_probed_once():
@@ -983,7 +1011,7 @@ def test_probes_use_the_default_types(monkeypatch):
     resolver = make_resolver(plan)
     fixed_probe_names(resolver, monkeypatch)
     asyncio.run(resolver._probe_parent("example.com"))
-    assert asked_for(resolver.resolver, "p0.example.com") == ["A", "AAAA"]
+    assert asked_for(resolver.engine, "p0.example.com") == ["A", "AAAA"]
 
 
 # --- wildcards: rejection in _finalize ---
@@ -1200,7 +1228,7 @@ def test_probing_never_runs_above_the_worker_count():
     names = [f"a.p{i}.example.com" for i in range(WORKERS * 3)]
     resolver = make_resolver({}, delay=0.01)
     resolver.resolve_all(names)
-    assert resolver.resolver.max_in_flight == WORKERS
+    assert resolver.engine.max_in_flight == WORKERS
 
 
 # --- settings: every config value reaches the resolver ---
@@ -1209,7 +1237,7 @@ def test_worker_count_comes_from_the_config():
     names = [f"n{i}.example.com" for i in range(12)]
     resolver = make_resolver(all_hit(names), delay=0.01, resolver_workers=3)
     resolver.resolve_all(names)
-    assert resolver.resolver.max_in_flight == 3
+    assert resolver.engine.max_in_flight == 3
 
 
 def test_a_single_worker_handles_everything():
@@ -1263,7 +1291,7 @@ def test_every_parent_gets_the_configured_amount_of_probes():
     names = ["a.example.com"]
     resolver = make_resolver(wildcard_probes=5)
     resolver.resolve_all(names)
-    assert len(set(probes_asked(resolver.resolver, names))) == 5
+    assert len(set(probes_asked(resolver.engine, names))) == 5
 
 
 # --- settings: wildcard_detection ---
@@ -1272,7 +1300,7 @@ def test_wildcard_detection_off_sends_no_probes():
     names = ["a.example.com", "b.sub.example.com"]
     resolver = make_resolver(all_hit(names), wildcard_detection=False)
     resolver.resolve_all(names)
-    assert probes_asked(resolver.resolver, names) == []
+    assert probes_asked(resolver.engine, names) == []
 
 
 def test_wildcard_detection_off_keeps_names_a_wildcard_would_reject():
@@ -1298,7 +1326,7 @@ def test_probes_skip_types_that_cannot_give_an_ip(monkeypatch):
     fixed_probe_names(resolver, monkeypatch)
     wildcard = asyncio.run(resolver._probe_parent("example.com"))
     assert wildcard.ips == {"192.0.2.1"}
-    assert [rtype for _, rtype in resolver.resolver.asked] == ["A", "AAAA"] * PROBES
+    assert [rtype for _, rtype in resolver.engine.asked] == ["A", "AAAA"] * PROBES
 
 
 def test_probes_skip_other_types_in_a_full_run():
@@ -1306,7 +1334,7 @@ def test_probes_skip_other_types_in_a_full_run():
     plan = {"a.example.com": {"A": "hit", "AAAA": "noanswer", "MX": "noanswer"}}
     resolver = make_resolver(plan, resolver_rtypes=["MX", "A", "AAAA"])
     resolver.resolve_all(names)
-    probe_types = {rtype for name, rtype in resolver.resolver.asked if name not in names}
+    probe_types = {rtype for name, rtype in resolver.engine.asked if name not in names}
     assert "MX" not in probe_types
 
 
@@ -1316,7 +1344,7 @@ def test_probes_ask_the_configured_ip_types_in_order(configured, probed, monkeyp
     resolver = make_resolver(plan, resolver_rtypes=configured)
     fixed_probe_names(resolver, monkeypatch)
     asyncio.run(resolver._probe_parent("example.com"))
-    assert asked_for(resolver.resolver, "p0.example.com") == probed
+    assert asked_for(resolver.engine, "p0.example.com") == probed
 
 
 def test_an_ipv6_only_config_still_finds_a_wildcard():
@@ -1409,14 +1437,14 @@ def test_a_name_in_several_groups_is_resolved_once_with_the_strongest_source(gro
         inferred_names=[name] if groups.get("inferred_names") else [],
     )
     assert [(d.name, d.source) for d in result.resolved] == [(name, expected)]
-    assert asked_for(resolver.resolver, name) == ["A", "AAAA"]
+    assert asked_for(resolver.engine, name) == ["A", "AAAA"]
 
 
 def test_parents_of_input_and_inferred_names_are_probed_too():
     plan = all_hit(["a.in.example.com", "b.inf.example.com", "c.gen.example.com"])
     resolver = make_resolver(plan)
     resolver.resolve_all(["c.gen.example.com"], input_names=["a.in.example.com"], inferred_names=["b.inf.example.com"])
-    assert probed_parents(resolver.resolver, plan) == {"in.example.com", "inf.example.com", "gen.example.com"}
+    assert probed_parents(resolver.engine, plan) == {"in.example.com", "inf.example.com", "gen.example.com"}
 
 
 def test_zone_keeps_a_known_name_with_the_wildcard_ip_and_rejects_a_generated_guess():
@@ -1440,7 +1468,7 @@ def test_a_name_outside_the_scope_is_refused_before_any_query(group):
     with pytest.raises(ValueError, match="outside the scope") as error:
         resolver.resolve_all(groups["generated"], input_names=groups["input_names"], inferred_names=groups["inferred_names"])
     assert "sub1.sandbox.messwithdns.com" in str(error.value)
-    assert resolver.resolver.asked == []
+    assert resolver.engine.asked == []
 
 
 @pytest.mark.parametrize("name", ["corp.example.com", "vpn.corp.example.com"])
@@ -1448,7 +1476,7 @@ def test_an_excluded_name_is_refused_before_any_query(name):
     resolver = make_resolver(all_hit(["a.example.com"]), scope=["example.com"], scope_exclude=["corp.example.com"])
     with pytest.raises(ValueError, match="outside the scope"):
         resolver.resolve_all(["a.example.com"], input_names=[name])
-    assert resolver.resolver.asked == []
+    assert resolver.engine.asked == []
 
 
 def test_the_error_counts_and_names_a_few_offenders():
@@ -1466,10 +1494,10 @@ def test_a_resolver_without_a_scope_refuses_to_run():
     config = HuginnConfig(scope=TEST_SCOPE)
     config.scope = None
     resolver = HuginnResolver(config)
-    resolver.resolver = FakeResolver(all_hit(["a.example.com"]))
+    resolver.engine = FakeEngine(all_hit(["a.example.com"]))
     with pytest.raises(ValueError, match="needs a scope"):
         resolver.resolve_all(["a.example.com"])
-    assert resolver.resolver.asked == []
+    assert resolver.engine.asked == []
 
 
 def test_names_inside_a_subdomain_scope_are_resolved():
@@ -1484,8 +1512,8 @@ def test_the_scope_entry_itself_is_resolved_but_its_parent_never_probed():
     names = ["teapot491.messwithdns.com", "sub1.teapot491.messwithdns.com"]
     resolver = make_resolver(all_hit(names), scope=scope)
     resolver.resolve_all(names)
-    assert probed_parents(resolver.resolver, names) == {"teapot491.messwithdns.com"}
-    assert all(name == "teapot491.messwithdns.com" or name.endswith(".teapot491.messwithdns.com") for name, _ in resolver.resolver.asked)
+    assert probed_parents(resolver.engine, names) == {"teapot491.messwithdns.com"}
+    assert all(name == "teapot491.messwithdns.com" or name.endswith(".teapot491.messwithdns.com") for name, _ in resolver.engine.asked)
 
 
 def test_the_probe_guard_stops_a_parent_outside_the_scope(monkeypatch):
@@ -1499,7 +1527,7 @@ def test_the_probe_guard_stops_a_parent_outside_the_scope(monkeypatch):
     with pytest.raises(ValueError, match="outside the scope") as error:
         resolver.resolve_all(["teapot491.messwithdns.com"])
     assert "messwithdns.com" in str(error.value)
-    assert resolver.resolver.asked == []
+    assert resolver.engine.asked == []
 
 
 # --- pacing: inside a resolver run ---
@@ -1538,9 +1566,9 @@ def test_every_query_waits_for_its_turn_probes_included(recording_pacer):
     resolver = make_resolver(plan)
     resolver.resolve_all(list(plan))
     [pacer] = recording_pacer        # one pacer for the whole run
-    assert pacer.turns == len(resolver.resolver.asked)
-    assert len(pacer.outcomes) == len(resolver.resolver.asked)
-    assert probes_asked(resolver.resolver, plan)      # the probes were among them
+    assert pacer.turns == len(resolver.engine.asked)
+    assert len(pacer.outcomes) == len(resolver.engine.asked)
+    assert probes_asked(resolver.engine, plan)      # the probes were among them
 
 
 @pytest.mark.parametrize("kind, got_answer", [
@@ -1619,7 +1647,7 @@ def test_without_wildcard_detection_there_is_no_probing_line(capsys):
     assert lines[-1].startswith("done in 0m00s (0m00s resolving): ")
 
 
-class ClockedResolver(FakeResolver):
+class ClockedResolver(FakeEngine):
     """Every query moves a fake clock on: a probe (any name not in the plan) by a minute, a name lookup by 5 seconds."""
 
     def __init__(self, *args, **kwargs):
@@ -1629,17 +1657,17 @@ class ClockedResolver(FakeResolver):
     def clock(self):
         return self.now
 
-    async def resolve(self, name, rtype):
+    async def query(self, name, rtype, attempt=0):
         self.now += 5 if name in self.plan else 60
-        return await super().resolve(name, rtype)
+        return await super().query(name, rtype, attempt)
 
 
 def test_each_phase_has_its_own_timer(capsys):
     # two parents with one A probe each (2 minutes), then two names with one A lookup each (10 seconds)
     names = ["a.p1.example.com", "a.p2.example.com"]
     resolver = make_resolver(all_hit(names), resolver_rtypes=["A"], wildcard_probes=1)
-    resolver.resolver = ClockedResolver(all_hit(names))
-    resolver.clock = resolver.resolver.clock
+    resolver.engine = ClockedResolver(all_hit(names))
+    resolver.clock = resolver.engine.clock
     resolver.resolve_all(names)
     lines = err_lines(capsys)
     probing = [line for line in lines if line.startswith("probing parents:")]
@@ -1811,18 +1839,18 @@ def instant_pacer(monkeypatch):
     monkeypatch.setattr(resolver_module, "Pacer", InstantPacer)
 
 
-class YieldingResolver(FakeResolver):
-    """A FakeResolver whose answers hand control back to the event loop first, like real network I/O does."""
+class YieldingResolver(FakeEngine):
+    """A FakeEngine whose answers hand control back to the event loop first, like real network I/O does."""
 
-    async def resolve(self, name, rtype):
+    async def query(self, name, rtype, attempt=0):
         await asyncio.sleep(0)
-        return await super().resolve(name, rtype)
+        return await super().query(name, rtype, attempt)
 
 
 def make_yielding_resolver(plan, **settings):
     resolver = make_resolver(plan, **settings)
-    old = resolver.resolver
-    resolver.resolver = YieldingResolver(old.plan, old.default, old.delay, old.wildcards)
+    old = resolver.engine
+    resolver.engine = YieldingResolver(old.plan, old.default, old.delay, old.wildcards)
     return resolver
 
 
@@ -1847,7 +1875,7 @@ def test_a_target_that_stops_answering_stops_the_run(instant_pacer, capsys):
     assert (result.complete, result.stop_reason) == (False, StopReason.STALLED)
     assert 200 <= checked < 300
     assert result.unchecked == len(names) - checked
-    assert len(resolver.resolver.asked) < len(names)      # the rest was never sent
+    assert len(resolver.engine.asked) < len(names)      # the rest was never sent
     err = capsys.readouterr().err
     assert "stalled: 100% of the last 100 lookups got no answer, even at the minimum rate of 1 lookups/s; stopping and saving what was found so far" in err
     assert f"stopped (stalled) after 0m00s (0m00s resolving): {checked} of 300 names checked, {300 - checked} not checked; 0 resolved" in err
@@ -1871,7 +1899,7 @@ def test_a_stall_while_probing_never_starts_on_the_names(instant_pacer, capsys):
     result = resolver.resolve_all(names)
     assert result.stop_reason == StopReason.STALLED
     assert result.unchecked == len(names)
-    assert not any(name in names for name, _ in resolver.resolver.asked)
+    assert not any(name in names for name, _ in resolver.engine.asked)
     # the summary only shows the phase that ran
     assert "stopped (stalled) after 0m00s (0m00s wildcard probing): 0 of 300 names checked, 300 not checked;" in capsys.readouterr().err
 
@@ -1906,15 +1934,15 @@ class SignallingResolver(YieldingResolver):
         self.send = send
         self.at = at
 
-    async def resolve(self, name, rtype):
+    async def query(self, name, rtype, attempt=0):
         if len(self.asked) == self.at:
             os.kill(os.getpid(), self.send)
-        return await super().resolve(name, rtype)
+        return await super().query(name, rtype, attempt)
 
 
 def make_signalling_resolver(plan, send, at=30, **settings):
     resolver = make_resolver(plan, **settings)
-    resolver.resolver = SignallingResolver(plan, send=send, at=at)
+    resolver.engine = SignallingResolver(plan, send=send, at=at)
     return resolver
 
 
@@ -1953,15 +1981,15 @@ def test_no_stop_requested_means_no_reason():
     assert stop.reason is None and not stop.event.is_set()
 
 
-class CancellingResolver:
-    async def resolve(self, name, rtype):
+class CancellingEngine:
+    async def query(self, name, rtype, attempt=0):
         raise asyncio.CancelledError()
 
 
 def test_a_cancelled_lookup_is_not_counted_by_the_pacer():
     # when a run stops, lookups in flight are cancelled; that says nothing about the target
     resolver = make_resolver({})
-    resolver.resolver = CancellingResolver()
+    resolver.engine = CancellingEngine()
     pacer = RecordingPacer(10, 1, report=lambda message: None)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(resolver._lookup("a.example.com", [A], pacer))
@@ -2081,21 +2109,21 @@ def test_a_run_does_not_merge_across_a_name_that_exists():
     assert [d.name for d in result.resolved] == ["real.y.wild.example.com"]
 
 
-class StopsWhileProbing(FakeResolver):
+class StopsWhileProbing(FakeEngine):
     """The probes under slow.example.com press Ctrl-C once every other parent has had time to be probed."""
 
-    async def resolve(self, name, rtype):
+    async def query(self, name, rtype, attempt=0):
         if name.endswith(".slow.example.com"):
             await asyncio.sleep(0.05)
             os.kill(os.getpid(), signal.SIGINT)
             await asyncio.sleep(10)     # cancelled when the run stops
-        return await super().resolve(name, rtype)
+        return await super().query(name, rtype, attempt)
 
 
 def test_a_run_stopped_while_probing_still_merges(signal_safety_net):
     names = ["guess.wild.example.com", "x.account.wild.example.com", "a.slow.example.com"]
     resolver = make_resolver({})
-    resolver.resolver = StopsWhileProbing({}, wildcards={"wild.example.com": {"A": "hit", "AAAA": "noanswer"}})
+    resolver.engine = StopsWhileProbing({}, wildcards={"wild.example.com": {"A": "hit", "AAAA": "noanswer"}})
     result = resolver.resolve_all(names)
     assert result.stop_reason == StopReason.INTERRUPTED
     assert result.wildcards == {"wild.example.com": wc("wild.example.com", 1)}
@@ -2103,7 +2131,7 @@ def test_a_run_stopped_while_probing_still_merges(signal_safety_net):
 
 # --- probe failures: failed rounds, the back of the queue, unknown parents ---
 
-class FlakyParents(FakeResolver):
+class FlakyParents(FakeEngine):
     """Probes directly under a parent in failing time out: the first n probe queries, or all of them (None).
     Names passed to the run (names) are never treated as probes."""
 
@@ -2113,22 +2141,25 @@ class FlakyParents(FakeResolver):
         self.failing = failing or {}
         self.probe_queries = {}
 
-    async def resolve(self, name, rtype):
+    async def query(self, name, rtype, attempt=0):
         parent = name.partition(".")[2]
         if name not in self.names and parent in self.failing:
             count = self.probe_queries.get(parent, 0)
             self.probe_queries[parent] = count + 1
             limit = self.failing[parent]
             if limit is None or count < limit:
+                rtype_text = dns.rdatatype.to_text(rtype) if isinstance(rtype, dns.rdatatype.RdataType) else rtype
                 self.asked.append((name, rtype))
-                raise dns.exception.Timeout()
-        return await super().resolve(name, rtype)
+                self.attempt_hints.append((name, rtype_text, attempt))
+                self.asked_at.append((name, rtype_text, time.monotonic()))
+                return to_engine_result(dns.exception.Timeout())
+        return await super().query(name, rtype, attempt)
 
 
 def run_flaky(names, failing, plan=None, wildcards=None, **settings):
     resolver = make_resolver(plan or {}, **settings)
-    resolver.resolver = FlakyParents(plan or {}, names=names, failing=failing, wildcards=wildcards)
-    return resolver.resolve_all(names), resolver.resolver
+    resolver.engine = FlakyParents(plan or {}, names=names, failing=failing, wildcards=wildcards)
+    return resolver.resolve_all(names), resolver.engine
 
 
 WILD = {"wild.example.com": {"A": "hit", "AAAA": "noanswer"}}
@@ -2168,7 +2199,7 @@ def test_a_bug_while_probing_makes_the_parent_unknown_without_a_retry(capsys):
     resolver = make_resolver(all_hit(names), wildcards={"p1.example.com": {"A": "bug"}})
     result = resolver.resolve_all(names)
     assert result.unknown_parents == {"p1.example.com"}
-    assert len(probes_asked(resolver.resolver, names)) == 2     # one round while probing, one in the re-probe
+    assert len(probes_asked(resolver.engine, names)) == 2     # one round while probing, one in the re-probe
     assert "probe worker failed on p1.example.com" in capsys.readouterr().err
 
 
@@ -2227,7 +2258,7 @@ def test_a_parent_still_unknown_after_the_re_probe_puts_its_names_in_unverified(
 def test_known_names_under_an_unknown_parent_are_placed_as_usual():
     plan = all_hit(["a.p1.example.com"])
     resolver = make_resolver(plan)
-    resolver.resolver = FlakyParents(plan, names=list(plan), failing={"p1.example.com": None})
+    resolver.engine = FlakyParents(plan, names=list(plan), failing={"p1.example.com": None})
     result = resolver.resolve_all([], input_names=["a.p1.example.com"])
     assert [d.name for d in result.resolved] == ["a.p1.example.com"]
     assert result.unverified == []
@@ -2266,13 +2297,13 @@ class StopsOnName(FlakyParents):
         super().__init__(*args, **kwargs)
         self.stop_name, self.stop_parent, self.stop_at = stop_name, stop_parent, stop_at
 
-    async def resolve(self, name, rtype):
+    async def query(self, name, rtype, attempt=0):
         parent = name.partition(".")[2]
         if name == self.stop_name or (name not in self.names and parent == self.stop_parent
                                       and self.probe_queries.get(parent, 0) == self.stop_at):
             os.kill(os.getpid(), signal.SIGINT)
             await asyncio.sleep(10)     # cancelled when the run stops
-        return await super().resolve(name, rtype)
+        return await super().query(name, rtype, attempt)
 
 
 def test_a_run_stopped_before_the_re_probe_puts_the_held_names_in_unverified(signal_safety_net, capsys):
@@ -2280,7 +2311,7 @@ def test_a_run_stopped_before_the_re_probe_puts_the_held_names_in_unverified(sig
     names = ["a.p1.example.com", "stop.example.com"]
     plan = all_hit(names)
     resolver = make_resolver(plan, resolver_workers=1)
-    resolver.resolver = StopsOnName(plan, names=names, failing={"p1.example.com": None}, stop_name="stop.example.com")
+    resolver.engine = StopsOnName(plan, names=names, failing={"p1.example.com": None}, stop_name="stop.example.com")
     result = resolver.resolve_all(names)
     assert result.stop_reason == StopReason.INTERRUPTED
     assert [d.name for d in result.unverified] == ["a.p1.example.com"]
@@ -2293,7 +2324,7 @@ def test_a_run_stopped_during_the_re_probe_keeps_unfinished_parents_unknown(sign
     names = ["a.p1.example.com"]
     plan = all_hit(names)
     resolver = make_resolver(plan)
-    resolver.resolver = StopsOnName(plan, names=names, failing={"p1.example.com": None},
+    resolver.engine = StopsOnName(plan, names=names, failing={"p1.example.com": None},
                                     stop_parent="p1.example.com", stop_at=UNKNOWN_WHILE_PROBING)
     result = resolver.resolve_all(names)
     assert result.stop_reason == StopReason.INTERRUPTED
@@ -2330,7 +2361,7 @@ def test_a_stopped_summary_reports_unknown_parents_too(signal_safety_net, capsys
     names = ["a.p1.example.com", "stop.example.com"]
     plan = all_hit(names)
     resolver = make_resolver(plan, resolver_workers=1)
-    resolver.resolver = StopsOnName(plan, names=names, failing={"p1.example.com": None}, stop_name="stop.example.com")
+    resolver.engine = StopsOnName(plan, names=names, failing={"p1.example.com": None}, stop_name="stop.example.com")
     resolver.resolve_all(names)
     summary = err_lines(capsys)[-1]
     assert summary.startswith("stopped (interrupted) after ")
@@ -2520,6 +2551,92 @@ def test_a_stopped_summary_counts_dangling_names(signal_safety_net, capsys):
     names = ["legacy.example.com", "stop.example.com"]
     plan = {"legacy.example.com": {"A": "dangling"}, "stop.example.com": {"A": "hit"}}
     resolver = make_resolver(plan, resolver_workers=1, wildcard_detection=False)
-    resolver.resolver = StopsOnName(plan, names=names, stop_name="stop.example.com")
+    resolver.engine = StopsOnName(plan, names=names, stop_name="stop.example.com")
     resolver.resolve_all(names)
     assert "; 0 resolved, 0 without IP, 1 dangling, 0 failed; " in err_lines(capsys)[-1]
+
+
+# --- the engine: attempts, the cool-down before a retry, lookups in flight ---
+
+def test_a_retry_tells_the_engine_it_is_a_retry():
+    # attempt 0 goes to the first server, a retry (attempt 1, 2) to the next one
+    plan = {"slow.example.com": {"A": ["timeout", "timeout", "hit"], "AAAA": "noanswer"}}
+    _, fake = resolve(plan, wildcard_detection=False)
+    assert [attempt for name, rtype, attempt in fake.attempt_hints if rtype == "A"] == [0, 1, 2]
+
+
+def test_a_failed_probe_round_tells_the_engine_too():
+    names = ["guess.wild.example.com"]
+    _, fake = run_flaky(names, failing={"wild.example.com": PROBES}, wildcards=WILD)
+    probe_attempts = [attempt for name, rtype, attempt in fake.attempt_hints if name not in names]
+    assert probe_attempts[:PROBES] == [0] * PROBES and set(probe_attempts[PROBES:]) == {1}
+
+
+def asked_times(fake, name, rtype="A"):
+    return [moment for asked, asked_type, moment in fake.asked_at if asked == name and asked_type == rtype]
+
+
+def test_a_failed_name_cools_down_before_each_retry():
+    # cool-down 0.1 s: the second try at least 0.1 s after the first, the third at least 0.2 s after the second
+    plan = {"slow.example.com": {"A": ["timeout", "timeout", "hit"], "AAAA": "noanswer"}}
+    resolver = make_resolver(plan, wildcard_detection=False)
+    resolver.retry_cooldown = 0.1
+    resolver.resolve_all(list(plan))
+    first, second, third = asked_times(resolver.engine, "slow.example.com")
+    assert second - first >= 0.1
+    assert third - second >= 0.2
+
+
+def test_a_failed_probe_parent_cools_down_too():
+    names = ["guess.wild.example.com"]
+    resolver = make_resolver({}, wildcards=WILD)
+    resolver.engine = FlakyParents({}, names=names, failing={"wild.example.com": PROBES}, wildcards=WILD)
+    resolver.retry_cooldown = 0.1
+    resolver.resolve_all(names)
+    probe_times = [moment for asked, rtype, moment in resolver.engine.asked_at if asked not in names]
+    assert probe_times[PROBES] - probe_times[PROBES - 1] >= 0.1     # the second round waited
+
+
+def test_a_name_that_answered_is_not_held_back():
+    # only a failed attempt sets a cool-down: answered and NXDOMAIN names never wait
+    plan = all_hit([f"n{i}.example.com" for i in range(30)])
+    resolver = make_resolver(plan, wildcard_detection=False)
+    resolver.retry_cooldown = 10     # would show as a 10-second test if anything waited
+    start = time.monotonic()
+    resolver.resolve_all(list(plan))
+    assert time.monotonic() - start < 2
+
+
+def test_cooldown_doubles_with_each_failure():
+    resolver = make_resolver({})
+    resolver.retry_cooldown = 2.0
+    resolver.clock = lambda: 100.0
+    assert [resolver._cooldown_until(failures) for failures in (1, 2, 3)] == [102.0, 104.0, 108.0]
+
+
+def test_without_resolver_workers_the_number_in_flight_follows_the_rate():
+    # rate 1000/s x timeout 0.1 s = 100 lookups in flight; the fake answers slowly, so they pile up to that number
+    names = [f"n{i}.example.com" for i in range(200)]
+    resolver = make_resolver(all_hit(names), delay=0.1, resolver_rate=1000, resolver_timeout=0.1, resolver_workers=None, wildcard_detection=False)
+    resolver.resolve_all(names)
+    assert resolver.engine.max_in_flight == 100
+
+
+# --- the real engine, end to end, against the stub on 127.0.0.1 ---
+
+def test_a_whole_run_on_the_real_engine():
+    from Huginn.HuginnBench import StubServer, point_at_stub, DANGLING_TARGET
+    names = ["hit-1.bench.example.com", "hit-2.bench.example.com", "nope.bench.example.com", "dangle-1.bench.example.com",
+             "big-1.bench.example.com", "fail-1.bench.example.com", "forge-1.bench.example.com"]
+    with StubServer() as stub:
+        resolver = HuginnResolver(HuginnConfig(scope=["example.com"], silent=True, resolver_rate=FAST, resolver_workers=WORKERS, resolver_timeout=0.5))
+        resolver.retry_cooldown = 0
+        point_at_stub(resolver, stub.port)
+        result = resolver.resolve_all(names)
+    assert {d.name for d in result.resolved} == {"hit-1.bench.example.com", "hit-2.bench.example.com", "big-1.bench.example.com"}
+    assert [(d.name, d.target) for d in result.dangling] == [("dangle-1.bench.example.com", DANGLING_TARGET)]
+    # SERVFAIL every time: given up on A after 3 sends, then AAAA gets its one last try
+    assert {(f.name, dns.rdatatype.to_text(f.rtype), f.fails) for f in result.failed} == \
+        {("fail-1.bench.example.com", "A", 3), ("fail-1.bench.example.com", "AAAA", 1)}
+    assert result.wildcards == {} and result.unknown_parents == set()
+    assert stub.counts["tcp"] == 2      # big-1: its A over TCP, and its AAAA too (both truncated over UDP)

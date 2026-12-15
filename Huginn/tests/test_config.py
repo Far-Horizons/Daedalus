@@ -19,9 +19,8 @@ SCOPE = ["example.com"]
 EXPECTED_DEFAULTS = {
     "scope_exclude": None,
     "silent": False,
-    "resolver_workers": 20,
+    "resolver_workers": None,       # worked out from the rate, see lookups_in_flight below
     "resolver_timeout": 2.0,
-    "resolver_lifetime": 5.0,
     "resolver_max_attempts": 3,
     "resolver_rate": 50,
     "resolver_min_rate": 1,
@@ -157,33 +156,35 @@ def test_resolver_number_at_its_limit_is_accepted(setting, edge_value):
     assert getattr(resolver_config(**{setting: edge_value}), setting) == edge_value
 
 
-def test_lifetime_below_timeout_raises():
-    # lifetime caps the whole resolve() call, so a lifetime below one timeout would cut every attempt short
-    with pytest.raises(ValueError, match="resolver_lifetime"):
-        resolver_config(resolver_timeout=3.0, resolver_lifetime=2.9)
-
-
-def test_lifetime_below_default_timeout_raises():
-    # only the lifetime is passed, so it is compared with the default timeout of 2.0
-    with pytest.raises(ValueError, match="resolver_lifetime"):
-        resolver_config(resolver_lifetime=1.0)
-
-
-def test_lifetime_equal_to_timeout_is_accepted():
-    config = resolver_config(resolver_timeout=3.0, resolver_lifetime=3.0)
-    assert (config.resolver_timeout, config.resolver_lifetime) == (3.0, 3.0)
-
-
-def test_timeout_is_checked_before_the_lifetime_comparison():
-    # both are 0: the message must be about the timeout, which is the actual problem
-    with pytest.raises(ValueError, match=r"^resolver_timeout"):
-        resolver_config(resolver_timeout=0, resolver_lifetime=0)
-
-
 def test_whole_numbers_are_accepted_as_timeouts():
     # JSON and Python users may write 3 instead of 3.0
-    config = resolver_config(resolver_timeout=3, resolver_lifetime=4)
-    assert (config.resolver_timeout, config.resolver_lifetime) == (3, 4)
+    assert resolver_config(resolver_timeout=3).resolver_timeout == 3
+
+
+def test_resolver_lifetime_is_gone():
+    # removed in checkpoint C: one send per attempt, waiting resolver_timeout; a config or JSON that still has it fails at startup
+    with pytest.raises(TypeError):
+        resolver_config(resolver_lifetime=5.0)
+
+
+# --- lookups in flight: worked out from the rate, or resolver_workers ---
+
+@pytest.mark.parametrize("rate, timeout, expected", [
+    (50, 2.0, 100),         # the defaults: 50 lookups/s that may each wait 2 s
+    (1000, 2.0, 2000),
+    (1000, 0.5, 500),
+    (5, 2.0, 20),           # never fewer than 20
+    (10, 1.0, 20),
+    (333, 1.5, 500),        # 499.5, rounded up
+    (100_000, 2.0, 50_000), # never more than the safety ceiling
+])
+def test_lookups_in_flight_is_rate_times_timeout(rate, timeout, expected):
+    assert resolver_config(resolver_rate=rate, resolver_timeout=timeout).lookups_in_flight() == expected
+
+
+def test_resolver_workers_caps_lookups_in_flight_as_it_is():
+    assert resolver_config(resolver_rate=1000, resolver_workers=7).lookups_in_flight() == 7
+    assert resolver_config(resolver_rate=5, resolver_workers=100_000).lookups_in_flight() == 100_000
 
 
 # --- resolver_rtypes checks ---
