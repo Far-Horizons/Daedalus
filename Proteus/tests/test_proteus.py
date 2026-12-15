@@ -1,3 +1,4 @@
+import asyncio
 import json
 import pathlib
 import subprocess
@@ -528,3 +529,70 @@ def test_main_short_silent_flag(tmp_path, monkeypatch, fake_dns, capsys):
     Proteus.main()
     assert capsys.readouterr().err == ""
     assert (tmp_path / "resolved.json").exists()
+
+
+# --- stopping: exit codes and a kill mid-run ---
+
+import os
+import signal
+from ProteusResults import StopReason
+
+
+def stopped_result(reason):
+    return ResolverResult(resolved=[], exist_without_ip=[], wildcards={}, failed=[], complete=reason is None, stop_reason=reason)
+
+
+@pytest.mark.parametrize("reason, code", [(StopReason.STALLED, 1), (StopReason.INTERRUPTED, 130)])
+def test_main_exit_code_after_a_stopped_run(tmp_path, monkeypatch, reason, code):
+    set_command_line(monkeypatch, tmp_path)
+    monkeypatch.setattr(Proteus, "run", lambda config: stopped_result(reason))
+    with pytest.raises(SystemExit) as exit_info:
+        Proteus.main()
+    assert exit_info.value.code == code
+
+
+@pytest.mark.parametrize("returned", [stopped_result(None), None])
+def test_main_returns_normally_after_a_complete_run_or_without_resolving(tmp_path, monkeypatch, returned):
+    set_command_line(monkeypatch, tmp_path)
+    monkeypatch.setattr(Proteus, "run", lambda config: returned)
+    Proteus.main()      # no SystemExit: exit code 0
+
+
+class SafetyNet(Exception):
+    pass
+
+
+@pytest.fixture
+def signal_safety_net():
+    # if Proteus failed to catch the signal, this turns it into a test failure instead of killing pytest
+    def catch(signum, frame):
+        raise SafetyNet(f"signal {signum} was not caught")
+    previous = signal.signal(signal.SIGTERM, catch)
+    yield
+    signal.signal(signal.SIGTERM, previous)
+
+
+def test_main_killed_mid_run_writes_what_it_found_and_exits_130(tmp_path, monkeypatch, fake_dns, signal_safety_net, capsys):
+    fake_dns.hits["dev.example.com"] = "192.0.2.1"
+    calls = []
+
+    async def lookup_then_kill(self, name, rtypes, pacer=None):
+        calls.append(name)
+        if len(calls) == 3:
+            os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.sleep(0)      # like real network I/O, give the event loop a turn
+        return LookupResult(nxdomain=name != "dev.example.com",
+                            records=[DNSRecord(owner=name, rtype=dns.rdatatype.RdataType.A, value="192.0.2.1")] if name == "dev.example.com" else [],
+                            answered_types=list(rtypes), failed_types=[])
+
+    monkeypatch.setattr(ProteusResolver, "_lookup", lookup_then_kill)
+    # lots of names, so the run is still busy when the kill arrives
+    set_command_line(monkeypatch, tmp_path, "--resolver-workers", "1")
+    with pytest.raises(SystemExit) as exit_info:
+        Proteus.main()
+    assert exit_info.value.code == 130
+    data = json.loads((tmp_path / "resolved.json").read_text())
+    assert (data["complete"], data["stop_reason"]) == (False, "interrupted")
+    assert data["unchecked"] > 0
+    assert (tmp_path / "out.txt").read_text()       # the generated names were written before resolving
+    assert "interrupted: stopping and saving what was found so far" in capsys.readouterr().err

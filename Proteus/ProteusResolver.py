@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from ProteusConfig import ProteusConfig
 from ProteusPacer import Pacer
-from ProteusResults import NameSource, DNSRecord, FailedQuery, ResolvedDomain, WildcardParent, ResolverResult
+from ProteusResults import NameSource, DNSRecord, FailedQuery, ResolvedDomain, WildcardParent, ResolverResult, StopReason
 from collections.abc import Iterable
 import ProteusConsole
 import ProteusHelpers
@@ -9,10 +9,24 @@ import ProteusScope
 import random
 import string
 import asyncio
+import signal
 import time
 import dns.asyncresolver, dns.rdatatype, dns.resolver, dns.exception, dns.message
 
 PROGRESS_INTERVAL = 5.0     # seconds between status lines
+
+
+class RunStop:
+    """Whether, and why, a run has to stop early. Set by Ctrl-C, SIGTERM or a stall; the first reason counts."""
+
+    def __init__(self):
+        self.reason: StopReason | None = None
+        self.event = asyncio.Event()
+
+    def request(self, reason: StopReason) -> None:
+        if self.reason is None:
+            self.reason = reason
+            self.event.set()
 
 
 class Progress:
@@ -81,8 +95,46 @@ class ProteusResolver:
         def elapsed() -> str:
             return ProteusConsole.format_duration(time.monotonic() - started)
 
+        stop = RunStop()
+
+        def on_stall(message: str) -> None:
+            console.error(message + "; stopping and saving what was found so far")
+            stop.request(StopReason.STALLED)
+
         # one pacer for the whole run: probes and names share the same rate
-        pacer = Pacer(max_rate=self.config.resolver_rate, min_rate=self.config.resolver_min_rate, report=console.info)
+        pacer = Pacer(max_rate=self.config.resolver_rate, min_rate=self.config.resolver_min_rate, report=console.info, on_stall=on_stall)
+        restore_signals = self._catch_stop_signals(stop, console)
+        try:
+            return await self._run_phases(sources, results, pacer, stop, console, elapsed)
+        finally:
+            restore_signals()
+
+    def _catch_stop_signals(self, stop: RunStop, console: ProteusConsole.Console):
+        # Ctrl-C (SIGINT) and kill (SIGTERM) stop the run cleanly instead of killing it, so what was found is kept.
+        # Returns a function that puts the previous handlers back.
+        loop = asyncio.get_running_loop()
+        previous = {}
+
+        def interrupted() -> None:
+            console.error("interrupted: stopping and saving what was found so far")
+            stop.request(StopReason.INTERRUPTED)
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                handler = signal.getsignal(sig)
+                loop.add_signal_handler(sig, interrupted)
+                previous[sig] = handler
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass    # signals can't be caught here (e.g. not in the main thread): Ctrl-C works as it normally does
+
+        def restore() -> None:
+            for sig, handler in previous.items():
+                loop.remove_signal_handler(sig)
+                signal.signal(sig, handler)
+        return restore
+
+    async def _run_phases(self, sources: dict[str, NameSource], results: ResolverResult, pacer: Pacer, stop: RunStop,
+                          console: ProteusConsole.Console, elapsed) -> ResolverResult:
         if self.config.wildcard_detection:
             parents: set[str] = set()
             for name in sources:
@@ -101,8 +153,8 @@ class ProteusResolver:
                 return (f"probing parents: {probe_progress.done:,}/{probe_progress.total:,}, wildcards: {len(results.wildcards):,}, "
                         f"{probe_progress.lookups_per_second():.1f} lookups/s, {elapsed()}")
 
-            await self._run_phase(probe_queue, self._probe_worker, describe_probing, console, results, pacer, probe_progress, console)
-        
+            await self._run_phase(probe_queue, self._probe_worker, describe_probing, console, stop, results, pacer, probe_progress, console)
+
         name_queue = asyncio.Queue()
         for name, source in sources.items():
             name_queue.put_nowait(PendingName(name=name, remaining_types=dict.fromkeys(self.rtypes, 0), records=[], given_up={}, source=source))
@@ -113,11 +165,21 @@ class ProteusResolver:
                     f"without IP: {len(results.exist_without_ip):,}, failed: {self._failed_names(results):,}, "
                     f"{name_progress.lookups_per_second():.1f} lookups/s, {elapsed()}")
 
-        await self._run_phase(name_queue, self._worker, describe_resolving, console, results, pacer, name_progress, console)
+        if stop.reason is None:     # a run stopped while probing never starts on the names
+            await self._run_phase(name_queue, self._worker, describe_resolving, console, stop, results, pacer, name_progress, console)
+
+        results.complete = stop.reason is None
+        results.stop_reason = stop.reason
+        results.unchecked = len(sources) - name_progress.done
         rejected = sum(wildcard.rejected for wildcard in results.wildcards.values())
-        console.info(f"done in {elapsed()}: {len(results.resolved):,} of {len(sources):,} names resolved, "
-                     f"{len(results.exist_without_ip):,} without IP, {self._failed_names(results):,} failed; "
-                     f"{len(results.wildcards):,} wildcards ({rejected:,} names rejected)")
+        if results.stop_reason is None:
+            console.info(f"done in {elapsed()}: {len(results.resolved):,} of {len(sources):,} names resolved, "
+                         f"{len(results.exist_without_ip):,} without IP, {self._failed_names(results):,} failed; "
+                         f"{len(results.wildcards):,} wildcards ({rejected:,} names rejected)")
+        else:
+            console.info(f"stopped ({results.stop_reason.value}) after {elapsed()}: {name_progress.done:,} of {len(sources):,} names checked, "
+                         f"{results.unchecked:,} not checked; {len(results.resolved):,} resolved, {len(results.exist_without_ip):,} without IP, "
+                         f"{self._failed_names(results):,} failed; {len(results.wildcards):,} wildcards ({rejected:,} names rejected)")
         return results
 
     @staticmethod
@@ -125,10 +187,10 @@ class ProteusResolver:
         # failed holds one entry per record type that was given up, so count names, not entries
         return len({failed.name for failed in results.failed})
 
-    async def _run_phase(self, queue: asyncio.Queue, worker, describe, console: ProteusConsole.Console, *worker_args) -> None:
+    async def _run_phase(self, queue: asyncio.Queue, worker, describe, console: ProteusConsole.Console, stop: RunStop, *worker_args) -> None:
         reporter = asyncio.create_task(self._report_progress(describe, console))
         try:
-            await self._run_workers(queue, worker, *worker_args)
+            await self._run_workers(queue, worker, stop, *worker_args)
         finally:
             reporter.cancel()
         # the final state of the phase stays on screen
@@ -200,13 +262,18 @@ class ProteusResolver:
                 progress.done += 1
                 queue.task_done()
 
-    async def _run_workers(self, queue: asyncio.Queue, worker, *args) -> None:
+    async def _run_workers(self, queue: asyncio.Queue, worker, stop: RunStop, *args) -> None:
         tasks = []
         for _ in range(self.config.resolver_workers):
             tasks.append(asyncio.create_task(worker(queue, *args)))
-        await queue.join()
-        for task in tasks:
+        # the phase ends when the queue is empty, or earlier when the run has to stop
+        all_done = asyncio.create_task(queue.join())
+        stopped = asyncio.create_task(stop.event.wait())
+        await asyncio.wait({all_done, stopped}, return_when=asyncio.FIRST_COMPLETED)
+        for task in tasks + [all_done, stopped]:
             task.cancel()
+        # wait until the cancelled workers have really stopped, so nothing is still running when the results are read
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def _add_records(self, response:dns.message.Message, records: list[DNSRecord]) -> None:
         for rrset in response.answer:
@@ -225,15 +292,18 @@ class ProteusResolver:
         for i, rtype in enumerate(rtypes):
             if pacer is not None:
                 await pacer.wait_turn()
-            got_answer = True
+            got_answer = None   # stays None if the lookup is cancelled (the run stopped) or hits a bug: that says nothing about the target
             try:
                 answer = await self.resolver.resolve(name, rtype)
+                got_answer = True
                 self._add_records(response=answer.response, records=records)
                 answered_types.append(rtype)
             except dns.resolver.NoAnswer as e:
+                got_answer = True
                 self._add_records(response=e.response(), records=records)
                 answered_types.append(rtype)
             except dns.resolver.NXDOMAIN:
+                got_answer = True
                 if not answered_types:
                     return LookupResult(nxdomain=True, records=[], answered_types=[], failed_types=[])
                 answered_types.append(rtype)
@@ -244,7 +314,7 @@ class ProteusResolver:
                     break
             finally:
                 # runs on every way out of the try, the early NXDOMAIN return included. NXDOMAIN is an answer too
-                if pacer is not None:
+                if pacer is not None and got_answer is not None:
                     pacer.record(got_answer)
         return LookupResult(nxdomain=False, records=records, answered_types=answered_types, failed_types=failed_types)
 

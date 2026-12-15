@@ -175,3 +175,57 @@ def test_the_pacer_counts_finished_lookups():
     pacer, _ = make_pacer()
     feed(pacer, 3, 2)
     assert pacer.lookups == 5
+
+
+# --- stalling ---
+
+from ProteusPacer import STALL_SHARE
+
+
+def make_stalling_pacer(max_rate=2, min_rate=1):
+    stalls = []
+    pacer, _ = make_pacer(max_rate=max_rate, min_rate=min_rate)
+    pacer.on_stall = stalls.append
+    return pacer, stalls
+
+
+def test_no_answers_at_the_minimum_rate_is_a_stall():
+    pacer, stalls = make_stalling_pacer()
+    feed(pacer, 0, PACE_WINDOW)     # 2 -> 1, the minimum
+    assert stalls == [] and pacer.rate == 1
+    feed(pacer, 0, PACE_WINDOW)     # still nothing, and it can't slow down any more
+    assert pacer.stalled
+    assert stalls == ["stalled: 100% of the last 100 lookups got no answer, even at the minimum rate of 1 lookups/s"]
+
+
+def test_exactly_the_stall_share_at_the_minimum_is_a_stall():
+    pacer, stalls = make_stalling_pacer(max_rate=1)
+    unanswered = int(PACE_WINDOW * STALL_SHARE)
+    feed(pacer, PACE_WINDOW - unanswered, unanswered)
+    assert pacer.stalled and len(stalls) == 1
+
+
+def test_just_below_the_stall_share_at_the_minimum_is_no_stall():
+    pacer, stalls = make_stalling_pacer(max_rate=1)
+    unanswered = int(PACE_WINDOW * STALL_SHARE) - 1
+    feed(pacer, PACE_WINDOW - unanswered, unanswered)
+    assert not pacer.stalled and stalls == []
+
+
+def test_no_answers_above_the_minimum_slows_down_instead_of_stalling():
+    pacer, stalls = make_stalling_pacer(max_rate=50)
+    feed(pacer, 0, PACE_WINDOW)
+    assert pacer.rate == 25 and not pacer.stalled and stalls == []
+
+
+def test_a_stall_is_reported_only_once():
+    pacer, stalls = make_stalling_pacer(max_rate=1)
+    for _ in range(3):
+        feed(pacer, 0, PACE_WINDOW)
+    assert len(stalls) == 1
+
+
+def test_a_stall_without_a_callback_only_sets_the_flag():
+    pacer, _ = make_pacer(max_rate=1)
+    feed(pacer, 0, PACE_WINDOW)
+    assert pacer.stalled

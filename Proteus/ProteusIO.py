@@ -69,6 +69,10 @@ class ProteusIO:
         wildcards = sorted(result.wildcards.values(), key=lambda w: w.name)
         return {
             "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            # a stopped run still writes what it found; these say whether it is everything
+            "complete": result.complete,
+            "stop_reason": result.stop_reason.value if result.stop_reason is not None else None,
+            "unchecked": result.unchecked,
             "resolved": [ProteusIO._domain_to_json(d) for d in resolved],
             "exist_without_ip": [ProteusIO._domain_to_json(d) for d in exist_without_ip],
             "failed": [{"name": f.name, "source": f.source.value, "rtype": dns.rdatatype.to_text(f.rtype), "fails": f.fails} for f in failed],

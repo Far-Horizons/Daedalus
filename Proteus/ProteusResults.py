@@ -8,6 +8,10 @@ class NameSource(Enum):
     INFERRED = "inferred"      # a parent of a known domain, added by the harvester
     GENERATED = "generated"    # made by the permutator; the only source a wildcard can reject
 
+class StopReason(Enum):
+    INTERRUPTED = "interrupted"    # Ctrl-C or kill (SIGINT / SIGTERM)
+    STALLED = "stalled"            # the target stopped answering, even at the minimum rate
+
 @dataclass(frozen=True)
 class DNSRecord:
     owner: str
@@ -39,3 +43,6 @@ class ResolverResult:
     exist_without_ip: list[ResolvedDomain]
     wildcards: dict[str, WildcardParent]
     failed: list[FailedQuery]
+    complete: bool = True                   # False when the run was stopped before every name was checked
+    stop_reason: StopReason | None = None
+    unchecked: int = 0                      # names never finished because the run stopped

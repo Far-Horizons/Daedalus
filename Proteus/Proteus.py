@@ -3,9 +3,13 @@ from ProteusHarvester import ProteusHarvester
 from ProteusIO import ProteusIO
 from ProteusPermutator import ProteusPermutator
 from ProteusResolver import ProteusResolver
-from ProteusResults import ResolverResult
+from ProteusResults import ResolverResult, StopReason
 import ProteusCLI
 import ProteusConsole
+import sys
+
+# exit codes, so a script calling Proteus can tell what happened. 130 is the usual code after Ctrl-C
+EXIT_CODES = {None: 0, StopReason.STALLED: 1, StopReason.INTERRUPTED: 130}
 
 def run(config: ProteusConfig) -> ResolverResult | None:
     io = ProteusIO(config=config)
@@ -32,7 +36,9 @@ def run(config: ProteusConfig) -> ResolverResult | None:
     return result
 
 def main() -> None:
-    run(ProteusCLI.build_config(ProteusCLI.parse_args()))
+    result = run(ProteusCLI.build_config(ProteusCLI.parse_args()))
+    if result is not None and result.stop_reason is not None:
+        sys.exit(EXIT_CODES[result.stop_reason])
 
 if __name__ == "__main__":
     main()

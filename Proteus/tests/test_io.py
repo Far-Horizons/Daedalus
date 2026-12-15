@@ -337,6 +337,9 @@ def without_time(data):
 def test_resolver_result_full_shape(tmp_path):
     data = write_and_read(tmp_path, full_result())
     assert without_time(data) == {
+        "complete": True,
+        "stop_reason": None,
+        "unchecked": 0,
         "resolved": [
             {"name": "api.example.com", "source": "input",
              "records": [{"owner": "api.example.com", "rtype": "AAAA", "value": "2001:db8::1"}]},
@@ -352,7 +355,7 @@ def test_resolver_result_full_shape(tmp_path):
 
 def test_resolver_result_keys_in_agreed_order(tmp_path):
     data = write_and_read(tmp_path, full_result())
-    assert list(data) == ["generated_at", "resolved", "exist_without_ip", "failed", "wildcards"]
+    assert list(data) == ["generated_at", "complete", "stop_reason", "unchecked", "resolved", "exist_without_ip", "failed", "wildcards"]
 
 
 def test_resolver_result_rtype_is_text_not_a_number(tmp_path):
@@ -413,7 +416,8 @@ def test_resolver_result_generated_at_is_utc_now(tmp_path):
 
 def test_resolver_result_empty_result(tmp_path):
     data = write_and_read(tmp_path, ResolverResult(resolved=[], exist_without_ip=[], wildcards={}, failed=[]))
-    assert without_time(data) == {"resolved": [], "exist_without_ip": [], "failed": [], "wildcards": []}
+    assert without_time(data) == {"complete": True, "stop_reason": None, "unchecked": 0,
+                                  "resolved": [], "exist_without_ip": [], "failed": [], "wildcards": []}
 
 
 def test_resolver_result_creates_missing_folders(tmp_path):
@@ -447,3 +451,17 @@ def test_resolver_result_path_none_writes_nothing(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     make_result_io(None).write_resolver_result(full_result())
     assert list(tmp_path.iterdir()) == []
+
+
+# --- a stopped run ---
+
+from ProteusResults import StopReason
+
+
+@pytest.mark.parametrize("reason, text", [(StopReason.STALLED, "stalled"), (StopReason.INTERRUPTED, "interrupted")])
+def test_resolver_result_of_a_stopped_run(tmp_path, reason, text):
+    result = full_result()
+    result.complete, result.stop_reason, result.unchecked = False, reason, 8113
+    data = write_and_read(tmp_path, result)
+    assert (data["complete"], data["stop_reason"], data["unchecked"]) == (False, text, 8113)
+    assert len(data["resolved"]) == 2       # what was found is still written

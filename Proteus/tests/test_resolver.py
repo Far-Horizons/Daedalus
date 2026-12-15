@@ -1656,3 +1656,190 @@ def test_nothing_is_printed_on_stdout(capsys):
     plan = dict(ZONE_PLAN)
     make_resolver(plan, wildcards=ZONE_WILDCARDS).resolve_all(list(plan))
     assert capsys.readouterr().out == ""
+
+
+# --- stopping: stalls and interruptions ---
+
+import os
+import signal
+from ProteusResults import StopReason
+
+
+class InstantPacer(Pacer):
+    """A real Pacer (same rate logic) on a fake clock, so it never waits in real time.
+    The resolver used with it (YieldingResolver) hands control back at every lookup, like real network I/O."""
+
+    def __init__(self, *args, **kwargs):
+        now = [0.0]
+
+        async def fake_sleep(seconds):
+            now[0] += seconds
+
+        kwargs.update(clock=lambda: now[0], sleep=fake_sleep)
+        super().__init__(*args, **kwargs)
+
+
+@pytest.fixture
+def instant_pacer(monkeypatch):
+    monkeypatch.setattr(resolver_module, "Pacer", InstantPacer)
+
+
+class YieldingResolver(FakeResolver):
+    """A FakeResolver whose answers hand control back to the event loop first, like real network I/O does."""
+
+    async def resolve(self, name, rtype):
+        await asyncio.sleep(0)
+        return await super().resolve(name, rtype)
+
+
+def make_yielding_resolver(plan, **settings):
+    resolver = make_resolver(plan, **settings)
+    old = resolver.resolver
+    resolver.resolver = YieldingResolver(old.plan, old.default, old.delay, old.wildcards)
+    return resolver
+
+
+def all_timeouts(names):
+    return {name: {"A": "timeout"} for name in names}
+
+
+STALL_SETTINGS = dict(resolver_rtypes=["A"], resolver_max_attempts=1, resolver_rate=2, resolver_min_rate=1, wildcard_detection=False)
+
+
+def test_a_complete_run_says_so():
+    result, _ = resolve(all_hit(["a.example.com"]))
+    assert (result.complete, result.stop_reason, result.unchecked) == (True, None, 0)
+
+
+def test_a_target_that_stops_answering_stops_the_run(instant_pacer, capsys):
+    # every lookup times out: 100 halve the rate from 2 to the minimum of 1, the next 100 stall the run
+    names = [f"n{i}.example.com" for i in range(300)]
+    resolver = make_yielding_resolver(all_timeouts(names), **STALL_SETTINGS)
+    result = resolver.resolve_all(names)
+    checked = len({failed.name for failed in result.failed})
+    assert (result.complete, result.stop_reason) == (False, StopReason.STALLED)
+    assert 200 <= checked < 300
+    assert result.unchecked == len(names) - checked
+    assert len(resolver.resolver.asked) < len(names)      # the rest was never sent
+    err = capsys.readouterr().err
+    assert "stalled: 100% of the last 100 lookups got no answer, even at the minimum rate of 1 lookups/s; stopping and saving what was found so far" in err
+    assert f"stopped (stalled) after 0m00s: {checked} of 300 names checked, {300 - checked} not checked; 0 resolved" in err
+
+
+def test_a_stalled_run_keeps_what_it_found(instant_pacer):
+    names = [f"n{i}.example.com" for i in range(300)]
+    plan = all_timeouts(names)
+    plan["found.example.com"] = {"A": "hit"}
+    resolver = make_yielding_resolver(plan, **STALL_SETTINGS)
+    result = resolver.resolve_all(["found.example.com"] + names)      # queued first, so checked before the stall
+    assert result.stop_reason == StopReason.STALLED
+    assert [d.name for d in result.resolved] == ["found.example.com"]
+
+
+def test_a_stall_while_probing_never_starts_on_the_names(instant_pacer):
+    # 300 parents whose probes all time out
+    names = [f"a.p{i}.example.com" for i in range(300)]
+    settings = dict(STALL_SETTINGS, wildcard_detection=True, wildcard_probes=1)
+    resolver = make_yielding_resolver({}, default={"A": "timeout"}, **settings)
+    result = resolver.resolve_all(names)
+    assert result.stop_reason == StopReason.STALLED
+    assert result.unchecked == len(names)
+    assert not any(name in names for name, _ in resolver.resolver.asked)
+
+
+def test_the_stall_message_shows_even_when_silent(instant_pacer, capsys):
+    names = [f"n{i}.example.com" for i in range(300)]
+    make_yielding_resolver(all_timeouts(names), silent=True, **STALL_SETTINGS).resolve_all(names)
+    lines = capsys.readouterr().err.splitlines()
+    assert len(lines) == 1 and lines[0].startswith("stalled: ")
+
+
+class SafetyNet(Exception):
+    pass
+
+
+@pytest.fixture
+def signal_safety_net():
+    # if Proteus failed to catch a signal, this handler turns it into a test failure instead of killing pytest
+    def catch(signum, frame):
+        raise SafetyNet(f"signal {signum} was not caught by the resolver")
+    previous = {sig: signal.signal(sig, catch) for sig in (signal.SIGINT, signal.SIGTERM)}
+    yield catch
+    for sig, handler in previous.items():
+        signal.signal(sig, handler)
+
+
+class SignallingResolver(YieldingResolver):
+    """Sends a signal to this very process on the nth query, like pressing Ctrl-C or running kill mid-run."""
+
+    def __init__(self, *args, send=signal.SIGINT, at=30, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.send = send
+        self.at = at
+
+    async def resolve(self, name, rtype):
+        if len(self.asked) == self.at:
+            os.kill(os.getpid(), self.send)
+        return await super().resolve(name, rtype)
+
+
+def make_signalling_resolver(plan, send, at=30, **settings):
+    resolver = make_resolver(plan, **settings)
+    resolver.resolver = SignallingResolver(plan, send=send, at=at)
+    return resolver
+
+
+@pytest.mark.parametrize("send", [signal.SIGINT, signal.SIGTERM])
+def test_ctrl_c_or_kill_stops_the_run_and_keeps_what_was_found(signal_safety_net, capsys, send):
+    names = [f"n{i}.example.com" for i in range(200)]
+    resolver = make_signalling_resolver(all_hit(names), send, wildcard_detection=False, resolver_rtypes=["A"])
+    result = resolver.resolve_all(names)
+    assert (result.complete, result.stop_reason) == (False, StopReason.INTERRUPTED)
+    assert 30 <= len(result.resolved) < 200
+    assert result.unchecked == len(names) - len(result.resolved)
+    err = capsys.readouterr().err
+    assert "interrupted: stopping and saving what was found so far" in err
+    assert "stopped (interrupted) after" in err
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_the_previous_signal_handlers_are_put_back(signal_safety_net, sig):
+    make_resolver(all_hit(["a.example.com"])).resolve_all(["a.example.com"])
+    assert signal.getsignal(sig) is signal_safety_net
+
+
+def test_the_first_stop_reason_counts():
+    # e.g. Ctrl-C while the target is stalling: the run was interrupted, whatever comes after
+    from ProteusResolver import RunStop
+    stop = RunStop()
+    stop.request(StopReason.INTERRUPTED)
+    stop.request(StopReason.STALLED)
+    assert stop.reason == StopReason.INTERRUPTED
+    assert stop.event.is_set()
+
+
+def test_no_stop_requested_means_no_reason():
+    from ProteusResolver import RunStop
+    stop = RunStop()
+    assert stop.reason is None and not stop.event.is_set()
+
+
+class CancellingResolver:
+    async def resolve(self, name, rtype):
+        raise asyncio.CancelledError()
+
+
+def test_a_cancelled_lookup_is_not_counted_by_the_pacer():
+    # when a run stops, lookups in flight are cancelled; that says nothing about the target
+    resolver = make_resolver({})
+    resolver.resolver = CancellingResolver()
+    pacer = RecordingPacer(10, 1, report=lambda message: None)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(resolver._lookup("a.example.com", [A], pacer))
+    assert pacer.outcomes == []
+
+
+def test_a_bug_in_a_lookup_is_not_counted_by_the_pacer(recording_pacer):
+    resolver = make_resolver({"a.example.com": {"A": "bug"}}, resolver_rtypes=["A"], wildcard_detection=False)
+    resolver.resolve_all(["a.example.com"])
+    assert recording_pacer[0].outcomes == []

@@ -7,6 +7,7 @@ PACE_WINDOW = 100           # lookups per decision
 SLOW_DOWN_SHARE = 0.20      # this share or more got no answer: halve the rate
 SPEED_UP_SHARE = 0.05       # this share or less got no answer: raise the rate
 SPEED_UP_STEP = 0.10        # raise it by this share of the maximum rate
+STALL_SHARE = 0.50          # this share or more got no answer while already at the minimum rate: the target has stalled
 
 
 class Pacer:
@@ -14,11 +15,13 @@ class Pacer:
     halve it when many did (a quick, strong reaction), raise it by a small step when (almost) none did (a slow recovery).
     One Pacer per run, so the resolver object itself keeps no per-run state."""
 
-    def __init__(self, max_rate: float, min_rate: float, report=None, clock=time.monotonic, sleep=asyncio.sleep):
+    def __init__(self, max_rate: float, min_rate: float, report=None, on_stall=None, clock=time.monotonic, sleep=asyncio.sleep):
         self.max_rate = max_rate
         self.min_rate = min_rate
         self.rate = max_rate
         self.report = report if report is not None else ProteusConsole.Console().info   # report is where rate changes are told
+        self.on_stall = on_stall    # called with a message when the target has stalled; the caller decides what to do
+        self.stalled = False
         self.clock = clock          # clock and sleep can be replaced, so tests don't have to wait in real time
         self.sleep = sleep
         self.next_start = 0.0       # the earliest moment the next lookup may start
@@ -41,8 +44,15 @@ class Pacer:
             return
         no_answer_share = self.window.count(False) / len(self.window)
         self.window = []    # the next decision only looks at lookups made after this one
-        if no_answer_share >= SLOW_DOWN_SHARE and self.rate > self.min_rate:
-            self._change_rate(max(self.min_rate, self.rate / 2), "slowing down", no_answer_share)
+        if no_answer_share >= SLOW_DOWN_SHARE:
+            if self.rate > self.min_rate:
+                self._change_rate(max(self.min_rate, self.rate / 2), "slowing down", no_answer_share)
+            elif no_answer_share >= STALL_SHARE and not self.stalled:
+                # already as slow as allowed, and still most lookups get no answer
+                self.stalled = True
+                if self.on_stall is not None:
+                    self.on_stall(f"stalled: {no_answer_share:.0%} of the last {PACE_WINDOW} lookups got no answer, "
+                                  f"even at the minimum rate of {self.min_rate:.3g} lookups/s")
         elif no_answer_share <= SPEED_UP_SHARE and self.rate < self.max_rate:
             self._change_rate(min(self.max_rate, self.rate + SPEED_UP_STEP * self.max_rate), "speeding up", no_answer_share)
 
