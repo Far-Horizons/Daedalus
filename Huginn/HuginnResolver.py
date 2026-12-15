@@ -1,11 +1,11 @@
 from dataclasses import dataclass, field
-from ProteusConfig import ProteusConfig
-from ProteusPacer import Pacer
-from ProteusResults import NameSource, DNSRecord, FailedQuery, ResolvedDomain, DanglingDomain, WildcardParent, ResolverResult, StopReason
+from Huginn.HuginnConfig import HuginnConfig
+from Huginn.HuginnPacer import Pacer
+from Huginn.HuginnResults import NameSource, DNSRecord, FailedQuery, ResolvedDomain, DanglingDomain, WildcardParent, ResolverResult, StopReason
 from collections.abc import Iterable
-import ProteusConsole
-import ProteusHelpers
-import ProteusScope
+from common.console import Console, format_duration
+from common.domains import parse_domain
+from common.scope import in_scope
 import random
 import string
 import asyncio
@@ -67,7 +67,7 @@ class Progress:
 
 def describe_phase_times(phases: list[tuple[str, Progress]]) -> str:
     # e.g. "8m31s wildcard probing, 26m23s resolving"; a phase that didn't run isn't in the list
-    return ", ".join(f"{ProteusConsole.format_duration(progress.elapsed())} {label}" for label, progress in phases)
+    return ", ".join(f"{format_duration(progress.elapsed())} {label}" for label, progress in phases)
 
 
 def nearest_probed_ancestor(name: str, probed: set[str]) -> str | None:
@@ -157,8 +157,8 @@ class PendingName:
     dangling_target: str | None = None
     last_round: bool = False # if the first type repeatedly fails (NoNameservers, Timeout) the other types all get 1 try if they have not been tried yet
 
-class ProteusResolver:
-    def __init__(self, config: ProteusConfig):
+class HuginnResolver:
+    def __init__(self, config: HuginnConfig):
         self.config = config
         self.resolver = dns.asyncresolver.Resolver()
         self.resolver.timeout = self.config.resolver_timeout
@@ -180,11 +180,11 @@ class ProteusResolver:
         for name in input_names:
             sources[name] = NameSource.INPUT
         self._check_scope(sources)
-        console = ProteusConsole.Console(silent=self.config.silent)
+        console = Console(silent=self.config.silent)
         started = self.clock()
 
         def elapsed() -> str:
-            return ProteusConsole.format_duration(self.clock() - started)
+            return format_duration(self.clock() - started)
 
         stop = RunStop()
 
@@ -200,7 +200,7 @@ class ProteusResolver:
         finally:
             restore_signals()
 
-    def _catch_stop_signals(self, stop: RunStop, console: ProteusConsole.Console):
+    def _catch_stop_signals(self, stop: RunStop, console: Console):
         # Ctrl-C (SIGINT) and kill (SIGTERM) stop the run cleanly instead of killing it, so what was found is kept.
         # Returns a function that puts the previous handlers back.
         loop = asyncio.get_running_loop()
@@ -225,7 +225,7 @@ class ProteusResolver:
         return restore
 
     async def _run_phases(self, sources: dict[str, NameSource], results: ResolverResult, pacer: Pacer, stop: RunStop,
-                          console: ProteusConsole.Console, elapsed) -> ResolverResult:
+                          console: Console, elapsed) -> ResolverResult:
         phases: list[tuple[str, Progress]] = []     # the phases that ran, in order, for the summary line
         parents: set[str] = set()
         top: dict[str, str] = {}                        # every wildcard parent -> the parent of the entry it belongs to
@@ -250,7 +250,7 @@ class ProteusResolver:
             def describe_resolving() -> str:
                 return (f"resolving names: {name_progress.count()}, resolved: {len(results.resolved):,}, "
                         f"without IP: {len(results.exist_without_ip):,}, dangling: {len(results.dangling):,}, failed: {self._failed_names(results):,}, "
-                        f"{name_progress.lookups_per_second():.1f} lookups/s, {ProteusConsole.format_duration(name_progress.elapsed())}")
+                        f"{name_progress.lookups_per_second():.1f} lookups/s, {format_duration(name_progress.elapsed())}")
 
             await self._run_phase(name_queue, self._worker, describe_resolving, name_progress, console, stop, results, pacer, name_progress, console, wildcard_for, held)
             names_checked = name_progress.done
@@ -295,7 +295,7 @@ class ProteusResolver:
         parents: set[str] = set()
         for name in sources:
             # a name with no labels is the scope entry itself: its parent is outside the scope
-            parsed_name = ProteusHelpers.parse_domain(name, scope=self.config.scope, exclude=self.config.scope_exclude)
+            parsed_name = parse_domain(name, scope=self.config.scope, exclude=self.config.scope_exclude)
             if parsed_name is None or not parsed_name.labels:
                 continue
             parents.add(name.split(".", 1)[1])
@@ -303,7 +303,7 @@ class ProteusResolver:
         return parents
 
     async def _run_probe_phase(self, to_probe: list[str], parents: set[str], status: str, label: str, phases: list[tuple[str, Progress]],
-                               results: ResolverResult, pacer: Pacer, stop: RunStop, console: ProteusConsole.Console) -> list[PendingParent]:
+                               results: ResolverResult, pacer: Pacer, stop: RunStop, console: Console) -> list[PendingParent]:
         # probes to_probe (all parents, or the unknown ones again); parents is every parent of the run, for the merged wildcard count
         items = [PendingParent(name=parent) for parent in to_probe]
         queue = asyncio.Queue()
@@ -316,7 +316,7 @@ class ProteusResolver:
             merged = len(set(merge_wildcards(results.wildcards, parents - results.unknown_parents).values()))
             unknown = f"unknown parents: {len(results.unknown_parents):,}, " if results.unknown_parents else ""
             return (f"{status}: {progress.count()}, wildcards: {merged:,}, {unknown}"
-                    f"{progress.lookups_per_second():.1f} lookups/s, {ProteusConsole.format_duration(progress.elapsed())}")
+                    f"{progress.lookups_per_second():.1f} lookups/s, {format_duration(progress.elapsed())}")
 
         await self._run_phase(queue, self._probe_worker, describe, progress, console, stop, results, pacer, progress, console)
         return items
@@ -326,7 +326,7 @@ class ProteusResolver:
         # failed holds one entry per record type that was given up, so count names, not entries
         return len({failed.name for failed in results.failed})
 
-    async def _run_phase(self, queue: asyncio.Queue, worker, describe, progress: Progress, console: ProteusConsole.Console, stop: RunStop, *worker_args) -> None:
+    async def _run_phase(self, queue: asyncio.Queue, worker, describe, progress: Progress, console: Console, stop: RunStop, *worker_args) -> None:
         reporter = asyncio.create_task(self._report_progress(describe, console))
         try:
             await self._run_workers(queue, worker, stop, *worker_args)
@@ -337,7 +337,7 @@ class ProteusResolver:
         console.status(describe())
         console.end_status()
 
-    async def _report_progress(self, describe, console: ProteusConsole.Console) -> None:
+    async def _report_progress(self, describe, console: Console) -> None:
         while True:
             await asyncio.sleep(PROGRESS_INTERVAL)
             console.status(describe())
@@ -347,11 +347,11 @@ class ProteusResolver:
         # Reaching it means a bug upstream or a caller passing such names, and raising before the first query means nothing was sent.
         if self.config.scope is None:
             raise ValueError("the resolver needs a scope (config.scope), so no DNS traffic goes outside the target")
-        outside = sorted(name for name in names if not ProteusScope.in_scope(name, self.config.scope, self.config.scope_exclude))
+        outside = sorted(name for name in names if not in_scope(name, self.config.scope, self.config.scope_exclude))
         if outside:
             raise ValueError(f"refusing to resolve {len(outside)} names outside the scope {self.config.scope} (excluded: {self.config.scope_exclude}), for example {outside[:5]}")
 
-    async def _worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer, progress: Progress, console: ProteusConsole.Console,
+    async def _worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer, progress: Progress, console: Console,
                       wildcard_for: dict[str, WildcardParent] | None = None, held: list[PendingName] | None = None) -> None:
         while True:
             item = await queue.get()
@@ -399,7 +399,7 @@ class ProteusResolver:
             finally:
                 queue.task_done()
 
-    async def _probe_worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer, progress: Progress, console: ProteusConsole.Console) -> None:
+    async def _probe_worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer, progress: Progress, console: Console) -> None:
         while True:
             item = await queue.get()
             try:
@@ -445,7 +445,7 @@ class ProteusResolver:
         for rrset in response.answer:
             record_type = rrset.rdtype
             for rdata in rrset:
-                record = DNSRecord(owner=rrset.name.to_text().rstrip("."), rtype=record_type, value=rdata.to_text().rstrip(".")) # strip trailing dot as the rest of Proteus expects no trailing dots
+                record = DNSRecord(owner=rrset.name.to_text().rstrip("."), rtype=record_type, value=rdata.to_text().rstrip(".")) # strip trailing dot as the rest of Daedalus expects no trailing dots
                 if record not in records:
                     records.append(record)
 

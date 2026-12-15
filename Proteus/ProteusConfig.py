@@ -1,9 +1,6 @@
 from dataclasses import dataclass, field
-from ProteusConstants import LABEL_CHAR_LIMIT
-import ProteusHelpers
-import ProteusScope
-from collections import Counter
-import dns.rdatatype
+from common.scope_settings import clean_scope_entries, check_exclusions
+from Huginn.HuginnConfig import HuginnConfig, RESOLVER_SETTINGS, SET_BY_CALLER
 import pathlib
 import json
 
@@ -56,18 +53,11 @@ class ProteusConfig:
     numbers_zero_padding        : bool  = True  # This causes the permutator to also do zero padding, without zero padding will still be done
     numbers_zero_padding_depth  : int   = 2     # The maximum digits a number will be padded to. For example, with depth 3, and number 1, the following will be generated: 1, 01, 001.
 
-    # Resolver Settings
-    resolve                 : bool      = True
-    resolver_workers        : int       = 20
-    resolver_timeout        : float     = 2.0
-    resolver_lifetime       : float     = 5.0
-    resolver_max_attempts   : int       = 3
-    resolver_rate           : int       = 50    # lookups per second at the start, and the most it will speed up to
-    resolver_min_rate       : int       = 1     # the least it will slow down to when lookups get no answer
-    resolver_rtypes         : list[str] = field(default_factory=lambda: ["A", "AAAA"])
-    wildcard_detection      : bool      = True
-    wildcard_probes         : int       = 3
-    wildcard_probe_length   : int       = 8
+    # Resolving: Huginn does it, with Proteus's scope, exclusions and silent setting
+    resolve         : bool = True
+    huginn_settings : dict = field(default_factory=dict)    # Huginn's resolver settings (see HuginnConfig), e.g. {"resolver_rate": 20}
+    huginn          : HuginnConfig | None = field(init=False, default=None)  # built from the settings above when resolve is on
+
 
     def __post_init__(self):
         # consistency checks
@@ -92,7 +82,16 @@ class ProteusConfig:
         if override is not None:
             cfg.update(override)
 
-        return cls(known_path=known_path, **cfg)
+        return cls.build(known_path=known_path, **cfg)
+
+    @classmethod
+    def build(cls, known_path: str | pathlib.Path, **settings) -> "ProteusConfig":
+        # the settings as one flat list, like the JSON file and the command line give them: Huginn's resolver settings
+        # (resolver_rate, wildcard_probes, ...) go into huginn_settings, the rest are Proteus's own
+        huginn_settings = dict(settings.pop("huginn_settings", {}))
+        for name in RESOLVER_SETTINGS & set(settings):
+            huginn_settings[name] = settings.pop(name)
+        return cls(known_path=known_path, huginn_settings=huginn_settings, **settings)
 
     def configure_depth(self):
         if self.deep_hyphenate is None:
@@ -131,21 +130,22 @@ class ProteusConfig:
 
         # scope checks
         if self.scope is not None:
-            self.scope = self._clean_scope_entries("scope", self.scope)
+            self.scope = clean_scope_entries("scope", self.scope)
         if self.scope_exclude is not None:
-            self.scope_exclude = self._clean_scope_entries("scope_exclude", self.scope_exclude)
+            self.scope_exclude = clean_scope_entries("scope_exclude", self.scope_exclude)
         if self.scope is not None and self.scope_exclude is not None:
-            for entry in self.scope_exclude:
-                # strictly inside a scope entry: anything else is a typo or excludes a whole scope entry
-                inside = [scope_entry for scope_entry in self.scope if entry != scope_entry and ProteusScope.covers(scope_entry, entry)]
-                if inside:
-                    continue
-                covered = [scope_entry for scope_entry in self.scope if ProteusScope.covers(entry, scope_entry)]
-                if covered:
-                    raise ValueError(f"scope_exclude entry {entry!r} removes the scope entries {covered} entirely; remove them from scope instead")
-                raise ValueError(f"scope_exclude entry {entry!r} is not inside any scope entry ({self.scope})")
+            check_exclusions(self.scope, self.scope_exclude)
 
-        # resolver setting checks
+        # Huginn's settings: known names always, so a typo is caught even when resolving is off
+        unknown = set(self.huginn_settings) - RESOLVER_SETTINGS
+        if unknown:
+            set_here = sorted(unknown & SET_BY_CALLER)
+            if set_here:
+                raise ValueError(f"huginn_settings can't contain {set_here}: Proteus passes its own scope, scope_exclude and silent to Huginn and writes its own resolved_path")
+            raise ValueError(f"huginn_settings contains unknown settings: {sorted(unknown)}")
+
+        # resolving: the checks for Huginn's settings run when its config is built, so a bad value raises at startup
+        self.huginn = None
         if self.resolve:
             if self.scope is None:
                 raise ValueError("scope is required when resolve is enabled, so no DNS traffic goes outside the target. Set it with --scope DOMAIN, or turn resolving off with --no-resolve")
@@ -154,73 +154,5 @@ class ProteusConfig:
                 test_path = pathlib.Path(self.resolved_path)
                 if test_path.is_dir():
                     raise ValueError(f"resolved_path ({self.resolved_path!r}) is a directory, this output should be a file")
-            
-            if self.resolver_workers < 1:
-                raise ValueError(f"resolver_workers ({self.resolver_workers}) needs to be at least 1 when resolve is enabled. To turn off the resolve, set resolve to False")
 
-            if self.resolver_timeout <= 0:
-                raise ValueError(f"resolver_timeout ({self.resolver_timeout}) needs to be larger than 0, as 0 would instantaneously time out any attempt to resolve a domain")
-
-            if self.resolver_lifetime < self.resolver_timeout:
-                raise ValueError(f"resolver_lifetime ({self.resolver_lifetime}) needs to be equal to or larger than resolver_timeout ({self.resolver_timeout}), as the lifetime may otherwise cut short the resolver attempts")
-
-            if self.resolver_max_attempts < 1:
-                raise ValueError(f"resolver_max_attempts ({self.resolver_max_attempts}) needs to be at least 1 when resolve is enabled. To turn off the resolve, set resolve to False")
-
-            if self.resolver_rate < 1:
-                raise ValueError(f"resolver_rate ({self.resolver_rate}) needs to be at least 1 lookup per second when resolve is enabled. To turn off the resolve, set resolve to False")
-
-            if self.resolver_min_rate < 1:
-                raise ValueError(f"resolver_min_rate ({self.resolver_min_rate}) needs to be at least 1 lookup per second")
-
-            if self.resolver_min_rate > self.resolver_rate:
-                raise ValueError(f"resolver_min_rate ({self.resolver_min_rate}) can't be larger than resolver_rate ({self.resolver_rate}), the rate it starts at and never goes above")
-
-            if not self.resolver_rtypes:
-                raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) needs to contain at least 1 record type when resolve is enabled. To turn off the resolve, set resolve to False")
-
-            rejected_rtypes = []
-            rtype_counter = Counter()
-            if not isinstance(self.resolver_rtypes, list):
-                raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) must be a list")
-            for rtype in self.resolver_rtypes:
-                try:
-                    rtype_counter[dns.rdatatype.from_text(rtype)] += 1
-                except dns.rdatatype.UnknownRdatatype:
-                    rejected_rtypes.append(rtype)
-            if rejected_rtypes:
-                raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) contains the following unknown record types: {rejected_rtypes}")
-            if dns.rdatatype.RdataType.A not in rtype_counter and dns.rdatatype.RdataType.AAAA not in rtype_counter:
-                raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) must contain at least A or AAAA records")
-            duplicated_rtypes = [rtype for rtype, count in rtype_counter.items() if count > 1]
-            if duplicated_rtypes:
-                raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) contains the following record types multiple times: {duplicated_rtypes}")
-            
-            if self.wildcard_detection:
-                if self.wildcard_probes < 1:
-                    raise ValueError(f"wildcard_probes ({self.wildcard_probes}) needs to be at least 1 when wildcard detection is enabled. To turn off the wildcard detection, set wildcard_detection to False")
-
-                if self.wildcard_probe_length < 1 or self.wildcard_probe_length > LABEL_CHAR_LIMIT:
-                    raise ValueError(f"wildcard_probe_length ({self.wildcard_probe_length}) needs to be between 1 and {LABEL_CHAR_LIMIT}")
-
-    @staticmethod
-    def _clean_scope_entries(setting: str, entries: list[str]) -> list[str]:
-        if not isinstance(entries, list):
-            raise ValueError(f"{setting} ({entries!r}) must be a list")
-        if not entries:
-            raise ValueError(f"{setting} must contain at least one domain")
-        cleaned = []
-        rejected = []
-        for entry in entries:
-            if not isinstance(entry, str):
-                rejected.append(entry)
-                continue
-            clean = ProteusScope.clean_scope_entry(entry)
-            # parse_domain without a scope is None for a bare public suffix like "com" or "co.uk"
-            if not ProteusHelpers.is_valid_domain(clean) or ProteusHelpers.parse_domain(clean) is None:
-                rejected.append(entry)
-            elif clean not in cleaned:
-                cleaned.append(clean)
-        if rejected:
-            raise ValueError(f"{setting} ({entries}) contains entries that are not a domain with a registrable part (a bare public suffix like 'com' is not allowed): {rejected}")
-        return cleaned
+            self.huginn = HuginnConfig(scope=self.scope, scope_exclude=self.scope_exclude, silent=self.silent, **self.huginn_settings)

@@ -1,10 +1,10 @@
 import dataclasses
 import pytest
 from collections import Counter
-from ProteusConfig import ProteusConfig
-from ProteusHarvester import ProteusHarvester
-from ProteusHelpers import is_valid_domain, parse_domain
-from ProteusPermutator import ProteusPermutator
+from Proteus.ProteusConfig import ProteusConfig
+from Proteus.ProteusHarvester import ProteusHarvester
+from common.domains import is_valid_domain, parse_domain
+from Proteus.ProteusPermutator import ProteusPermutator
 
 # Configs in this file use resolve=False: resolving needs a scope, and nothing here resolves.
 
@@ -908,7 +908,7 @@ def test_generate_with_no_words_only_runs_number_strategies():
 
 # --- scope and exclusions ---
 
-from ProteusScope import in_scope
+from common.scope import in_scope
 
 MESSWITHDNS_KNOWN = {"alias.teapot491.messwithdns.com", "real.wild.teapot491.messwithdns.com",
                      "sub1.teapot491.messwithdns.com", "sub2.teapot491.messwithdns.com",

@@ -8,11 +8,11 @@ import dns.exception
 import dns.rrset
 import dns.rcode
 import dns.name
-from ProteusConfig import ProteusConfig
-from ProteusResolver import ProteusResolver, PendingName, ProbeRound
-from ProteusResults import DNSRecord, ResolverResult, WildcardParent, NameSource
+from Huginn.HuginnConfig import HuginnConfig
+from Huginn.HuginnResolver import HuginnResolver, PendingName, ProbeRound
+from Huginn.HuginnResults import DNSRecord, ResolverResult, WildcardParent, NameSource
 
-# These tests never send DNS traffic: every ProteusResolver gets a FakeResolver instead of
+# These tests never send DNS traffic: every HuginnResolver gets a FakeResolver instead of
 # the real dns.asyncresolver.Resolver. The fake builds the same objects dnspython would
 # (a real dns.resolver.Answer, real exceptions carrying a real response).
 
@@ -27,7 +27,7 @@ TEST_SCOPE = ["example.com", "example.net", "example.co.uk"]
 FAST = 1_000_000
 
 # Every test uses the default settings, unless it passes its own to make_resolver / resolve.
-DEFAULTS = ProteusConfig(known_path="unused", scope=TEST_SCOPE)
+DEFAULTS = HuginnConfig(scope=TEST_SCOPE)
 MAX = DEFAULTS.resolver_max_attempts
 WORKERS = DEFAULTS.resolver_workers
 PROBES = DEFAULTS.wildcard_probes
@@ -173,12 +173,11 @@ class FakeResolver:
 
 
 def make_resolver(plan=None, default=None, delay=0.0, wildcards=None, **settings):
-    # settings are ProteusConfig fields, e.g. resolver_workers=1.
-    # known_path is required by the config, but the resolver never reads it.
+    # settings are HuginnConfig fields, e.g. resolver_workers=1.
     settings.setdefault("scope", TEST_SCOPE)
     # so the pacer never makes a test wait in real time; tests about pacing pass their own rate
     settings.setdefault("resolver_rate", FAST)
-    resolver = ProteusResolver(ProteusConfig(known_path="unused", **settings))
+    resolver = HuginnResolver(HuginnConfig(**settings))
     resolver.resolver = FakeResolver(plan, default, delay, wildcards)
     return resolver
 
@@ -234,7 +233,7 @@ def ip_record(rtype=A, value="192.0.2.1", owner="x.example.com"):
 
 
 def finalize(item, results):
-    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(item, results)
+    HuginnResolver(HuginnConfig(scope=TEST_SCOPE))._finalize(item, results)
 
 
 def fixed_probe_names(resolver, monkeypatch):
@@ -246,24 +245,24 @@ def fixed_probe_names(resolver, monkeypatch):
 # --- Setting up ---
 
 # The limits on these settings (lifetime >= timeout, at least one attempt, ...) are checked
-# by ProteusConfig, see test_config.py. These tests check that the resolver uses the values.
+# by HuginnConfig, see test_config.py. These tests check that the resolver uses the values.
 
 def test_resolver_gets_the_default_timeout_settings():
-    resolver = ProteusResolver(DEFAULTS)
+    resolver = HuginnResolver(DEFAULTS)
     assert resolver.resolver.timeout == DEFAULTS.resolver_timeout
     assert resolver.resolver.lifetime == DEFAULTS.resolver_lifetime
 
 
 def test_resolver_gets_the_configured_timeout_settings():
     # no make_resolver here: it swaps resolver.resolver for the fake, which has no timeout
-    resolver = ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE, resolver_timeout=1.5, resolver_lifetime=7.0))
+    resolver = HuginnResolver(HuginnConfig(scope=TEST_SCOPE, resolver_timeout=1.5, resolver_lifetime=7.0))
     assert resolver.resolver.timeout == 1.5
     assert resolver.resolver.lifetime == 7.0
 
 
 def test_default_types_start_with_a_and_include_aaaa():
     # the first type is the existence check: if it fails, the others are skipped
-    rtypes = ProteusResolver(DEFAULTS).rtypes
+    rtypes = HuginnResolver(DEFAULTS).rtypes
     assert rtypes[0] == A
     assert AAAA in rtypes
 
@@ -281,8 +280,8 @@ def test_type_names_are_converted_whatever_their_case():
 
 def test_converting_the_types_leaves_the_config_alone():
     # the config stays plain strings (JSON and the CLI only know strings)
-    config = ProteusConfig(known_path="unused", scope=TEST_SCOPE, resolver_rtypes=["a", "AAAA"])
-    ProteusResolver(config)
+    config = HuginnConfig(scope=TEST_SCOPE, resolver_rtypes=["a", "AAAA"])
+    HuginnResolver(config)
     assert config.resolver_rtypes == ["a", "AAAA"]
 
 
@@ -500,7 +499,7 @@ def test_lookup_does_not_hide_unexpected_errors():
 def test_finalize_puts_a_name_with_an_a_record_in_resolved():
     results = empty_results()
     item = pending([ip_record(A)], answered=True)
-    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(item, results)
+    HuginnResolver(HuginnConfig(scope=TEST_SCOPE))._finalize(item, results)
     assert [d.name for d in results.resolved] == ["x.example.com"]
     assert results.resolved[0].records == [ip_record(A)]
     assert results.exist_without_ip == []
@@ -509,7 +508,7 @@ def test_finalize_puts_a_name_with_an_a_record_in_resolved():
 def test_finalize_counts_an_aaaa_record_as_an_ip():
     results = empty_results()
     item = pending([ip_record(AAAA, "2001:db8::1")], answered=True)
-    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(item, results)
+    HuginnResolver(HuginnConfig(scope=TEST_SCOPE))._finalize(item, results)
     assert [d.name for d in results.resolved] == ["x.example.com"]
 
 
@@ -521,7 +520,7 @@ def test_finalize_counts_an_aaaa_record_as_an_ip():
 def test_finalize_puts_an_answered_name_without_ip_in_exist_without_ip(records):
     # a CNAME (or any other record) is not an IP: records being non-empty must not make it a hit
     results = empty_results()
-    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(pending(records, answered=True), results)
+    HuginnResolver(HuginnConfig(scope=TEST_SCOPE))._finalize(pending(records, answered=True), results)
     assert results.resolved == []
     assert [d.name for d in results.exist_without_ip] == ["x.example.com"]
     assert results.exist_without_ip[0].records == records
@@ -529,7 +528,7 @@ def test_finalize_puts_an_answered_name_without_ip_in_exist_without_ip(records):
 
 def test_finalize_puts_a_never_answered_name_in_neither_list():
     results = empty_results()
-    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(pending(given_up={A: MAX}), results)
+    HuginnResolver(HuginnConfig(scope=TEST_SCOPE))._finalize(pending(given_up={A: MAX}), results)
     assert results.resolved == []
     assert results.exist_without_ip == []
 
@@ -537,21 +536,21 @@ def test_finalize_puts_a_never_answered_name_in_neither_list():
 def test_finalize_reports_each_given_up_type_with_its_own_count():
     results = empty_results()
     item = pending(given_up={A: MAX, AAAA: 1})
-    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(item, results)
+    HuginnResolver(HuginnConfig(scope=TEST_SCOPE))._finalize(item, results)
     assert failed_set(results) == {("x.example.com", A, MAX), ("x.example.com", AAAA, 1)}
 
 
 def test_finalize_reports_failures_for_resolved_names_too():
     results = empty_results()
     item = pending([ip_record(A)], answered=True, given_up={AAAA: MAX})
-    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(item, results)
+    HuginnResolver(HuginnConfig(scope=TEST_SCOPE))._finalize(item, results)
     assert [d.name for d in results.resolved] == ["x.example.com"]
     assert failed_set(results) == {("x.example.com", AAAA, MAX)}
 
 
 def test_finalize_without_given_up_types_reports_no_failures():
     results = empty_results()
-    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(pending([ip_record(A)], answered=True), results)
+    HuginnResolver(HuginnConfig(scope=TEST_SCOPE))._finalize(pending([ip_record(A)], answered=True), results)
     assert results.failed == []
 
 
@@ -1462,8 +1461,11 @@ def test_the_error_counts_and_names_a_few_offenders():
 
 
 def test_a_resolver_without_a_scope_refuses_to_run():
-    # a config that doesn't resolve may have no scope; a resolver built from it still refuses
-    resolver = ProteusResolver(ProteusConfig(known_path="unused", resolve=False))
+    # HuginnConfig refuses to be built without a scope (see test_config.py); this is the resolver's own guard behind it,
+    # for a config whose scope was taken away after it was built
+    config = HuginnConfig(scope=TEST_SCOPE)
+    config.scope = None
+    resolver = HuginnResolver(config)
     resolver.resolver = FakeResolver(all_hit(["a.example.com"]))
     with pytest.raises(ValueError, match="needs a scope"):
         resolver.resolve_all(["a.example.com"])
@@ -1489,9 +1491,10 @@ def test_the_scope_entry_itself_is_resolved_but_its_parent_never_probed():
 def test_the_probe_guard_stops_a_parent_outside_the_scope(monkeypatch):
     # in-scope names only have in-scope parents, so this guard only matters if the parent calculation breaks.
     # Simulate that: parse without the scope, so teapot491.messwithdns.com gets the parent messwithdns.com
-    import ProteusHelpers
-    real_parse = ProteusHelpers.parse_domain
-    monkeypatch.setattr(ProteusHelpers, "parse_domain", lambda name, scope=None, exclude=None: real_parse(name))
+    # the resolver imports parse_domain into its own namespace (from common.domains import parse_domain), so patch it there
+    from Huginn import HuginnResolver as resolver_file
+    real_parse = resolver_file.parse_domain
+    monkeypatch.setattr(resolver_file, "parse_domain", lambda name, scope=None, exclude=None: real_parse(name))
     resolver = make_resolver({}, scope=["teapot491.messwithdns.com"])
     with pytest.raises(ValueError, match="outside the scope") as error:
         resolver.resolve_all(["teapot491.messwithdns.com"])
@@ -1501,8 +1504,8 @@ def test_the_probe_guard_stops_a_parent_outside_the_scope(monkeypatch):
 
 # --- pacing: inside a resolver run ---
 
-import ProteusResolver as resolver_module
-from ProteusPacer import Pacer, PACE_WINDOW
+from Huginn import HuginnResolver as resolver_module
+from Huginn.HuginnPacer import Pacer, PACE_WINDOW
 
 class RecordingPacer(Pacer):
     """A real Pacer that also remembers every call, to check how the resolver uses it."""
@@ -1580,7 +1583,7 @@ def test_a_lookup_outside_a_run_is_not_paced():
 # --- progress, summary and silent ---
 
 from types import SimpleNamespace
-from ProteusResolver import Progress, describe_phase_times
+from Huginn.HuginnResolver import Progress, describe_phase_times
 
 
 def err_lines(capsys):
@@ -1786,7 +1789,7 @@ def test_nothing_is_printed_on_stdout(capsys):
 
 import os
 import signal
-from ProteusResults import StopReason
+from Huginn.HuginnResults import StopReason
 
 
 class InstantPacer(Pacer):
@@ -1886,7 +1889,7 @@ class SafetyNet(Exception):
 
 @pytest.fixture
 def signal_safety_net():
-    # if Proteus failed to catch a signal, this handler turns it into a test failure instead of killing pytest
+    # if Huginn failed to catch a signal, this handler turns it into a test failure instead of killing pytest
     def catch(signum, frame):
         raise SafetyNet(f"signal {signum} was not caught by the resolver")
     previous = {sig: signal.signal(sig, catch) for sig in (signal.SIGINT, signal.SIGTERM)}
@@ -1936,7 +1939,7 @@ def test_the_previous_signal_handlers_are_put_back(signal_safety_net, sig):
 
 def test_the_first_stop_reason_counts():
     # e.g. Ctrl-C while the target is stalling: the run was interrupted, whatever comes after
-    from ProteusResolver import RunStop
+    from Huginn.HuginnResolver import RunStop
     stop = RunStop()
     stop.request(StopReason.INTERRUPTED)
     stop.request(StopReason.STALLED)
@@ -1945,7 +1948,7 @@ def test_the_first_stop_reason_counts():
 
 
 def test_no_stop_requested_means_no_reason():
-    from ProteusResolver import RunStop
+    from Huginn.HuginnResolver import RunStop
     stop = RunStop()
     assert stop.reason is None and not stop.event.is_set()
 
@@ -1973,7 +1976,7 @@ def test_a_bug_in_a_lookup_is_not_counted_by_the_pacer(recording_pacer):
 
 # --- merging a wildcard seen at several levels ---
 
-from ProteusResolver import merge_wildcards, nearest_probed_ancestor, collapse_wildcards
+from Huginn.HuginnResolver import merge_wildcards, nearest_probed_ancestor, collapse_wildcards
 
 
 def wc(name, *last_octets, rejected=0):
@@ -2040,7 +2043,7 @@ def test_finalize_rejects_against_the_entry_a_parent_was_merged_into():
     results = empty_results({top.name: top, own.name: own})
     item = pending([ip_record(A, "192.0.2.2", owner="x.account.wild.example.com")], answered=True, name="x.account.wild.example.com")
     wildcard_for = {"wild.example.com": top, "account.wild.example.com": top}
-    ProteusResolver(ProteusConfig(known_path="unused", scope=TEST_SCOPE))._finalize(item, results, wildcard_for)
+    HuginnResolver(HuginnConfig(scope=TEST_SCOPE))._finalize(item, results, wildcard_for)
     assert results.resolved == []
     # counted on the name's own parent; collapse_wildcards adds it to the top at the end of the run
     assert (own.rejected, top.rejected) == (1, 0)
@@ -2336,7 +2339,7 @@ def test_a_stopped_summary_reports_unknown_parents_too(signal_safety_net, capsys
 
 # --- dangling CNAMEs: names ---
 
-from ProteusResults import DanglingDomain
+from Huginn.HuginnResults import DanglingDomain
 CNAME_TYPE = dns.rdatatype.RdataType.CNAME
 
 
@@ -2371,7 +2374,7 @@ def cname(owner, value):
     ([cname("a.example.com", "b.example.com"), cname("b.example.com", "a.example.com")], "b.example.com"),  # a loop ends
 ])
 def test_chain_end_follows_owner_to_value(records, end):
-    assert ProteusResolver._chain_end("a.example.com", records) == end
+    assert HuginnResolver._chain_end("a.example.com", records) == end
 
 
 @pytest.mark.parametrize("group", ["generated", "input_names", "inferred_names"])
@@ -2411,7 +2414,7 @@ def test_a_dangling_name_counts_as_done_for_the_status_line(capsys):
 
 # --- dangling CNAMEs: wildcards ---
 
-from ProteusResolver import same_wildcard, is_wildcard_answer
+from Huginn.HuginnResolver import same_wildcard, is_wildcard_answer
 
 DWILD = {"dwild.example.com": {"A": "dangling"}}     # *.dwild CNAME gone.provider.test, which doesn't exist
 

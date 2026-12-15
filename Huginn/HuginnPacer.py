@@ -1,4 +1,4 @@
-import ProteusConsole
+from common.console import Console
 import asyncio
 import time
 
@@ -19,7 +19,7 @@ class Pacer:
         self.max_rate = max_rate
         self.min_rate = min_rate
         self.rate = max_rate
-        self.report = report if report is not None else ProteusConsole.Console().info   # report is where rate changes are told
+        self.report = report if report is not None else Console().info   # report is where rate changes are told
         self.on_stall = on_stall    # called with a message when the target has stalled; the caller decides what to do
         self.stalled = False
         self.clock = clock          # clock and sleep can be replaced, so tests don't have to wait in real time

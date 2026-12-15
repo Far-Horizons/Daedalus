@@ -1,8 +1,10 @@
 import argparse
-from ProteusConfig import ProteusConfig
+from Proteus.ProteusConfig import ProteusConfig
+from Huginn import HuginnCLI
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Proteus (description TODO)")
+    # prog: the name in the usage line, the same for `proteus` and `python -m Proteus` (which would otherwise say __main__.py)
+    parser = argparse.ArgumentParser(prog="proteus", description="Proteus (description TODO)")
     parser.add_argument("known_path", help="file with known (sub)domains, one per line")
     parser.add_argument("-c", "--config", dest="cfg_path", metavar="PATH", help="JSON config file to use instead of the default proteus_config.json")
 
@@ -59,19 +61,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     numbers.add_argument("--numbers-zero-padding", action=argparse.BooleanOptionalAction, help="also generate zero-padded numbers (1, 01, 001)")
     numbers.add_argument("--numbers-zero-padding-depth", type=int, metavar="N", help="maximum amount of digits a number is padded to")
 
-    resolver = parser.add_argument_group("Resolver settings")
-    resolver.add_argument("--resolve", action=argparse.BooleanOptionalAction, help="resolve the generated domains (sends DNS traffic)")
-    resolver.add_argument("--resolver-workers", type=int, metavar="N", help="maximum amount of DNS lookups running at the same time")
-    resolver.add_argument("--resolver-timeout", type=float, metavar="SECONDS", help="how long to wait for one DNS server to answer")
-    resolver.add_argument("--resolver-lifetime", type=float, metavar="SECONDS", help="how long one lookup may take in total, across all DNS servers")
-    resolver.add_argument("--resolver-max-attempts", type=int, metavar="N", help="how often a record type is tried before giving up on it")
-    resolver.add_argument("--resolver-rate", type=int, metavar="N", help="lookups per second at the start, and the most it speeds up to; it slows down when lookups get no answer")
-    resolver.add_argument("--resolver-min-rate", type=int, metavar="N", help="the least it slows down to, in lookups per second")
-    # nargs="+" takes every following argument that isn't a flag, so known_path has to come before this flag
-    resolver.add_argument("--resolver-rtypes", nargs="+", metavar="TYPE", help="record types to look up, e.g. A AAAA MX; must include A or AAAA. Put known_path before this flag")
-    resolver.add_argument("--wildcard-detection", action=argparse.BooleanOptionalAction, help="probe each parent with random names and drop candidates that only get the wildcard's answer")
-    resolver.add_argument("--wildcard-probes", type=int, metavar="N", help="amount of random names probed per parent")
-    resolver.add_argument("--wildcard-probe-length", type=int, metavar="N", help="length of the random label of each probe name")
+    resolver = parser.add_argument_group("Resolving")
+    resolver.add_argument("--resolve", action=argparse.BooleanOptionalAction, help="resolve the generated domains with Huginn (sends DNS traffic)")
+    # Huginn's resolver flags (--resolver-rate, --wildcard-probes, ...): the config passes them on to Huginn.
+    # Their nargs="+" flag (--resolver-rtypes) also needs known_path before it
+    HuginnCLI.add_resolver_arguments(parser)
 
     # NOT DECIDED YET: five settings use None as a real value in the config
     # (max_common_words, max_permutation_words, min_word_occurrence, gen_domains_path, resolved_path).

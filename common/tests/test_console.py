@@ -1,6 +1,6 @@
 import io
 import pytest
-from ProteusConsole import format_duration, Console
+from common.console import format_duration, Console
 
 
 # --- format_duration ---

@@ -1,5 +1,5 @@
 import pytest
-from ProteusScope import clean_scope_entry, covers, scope_apex, is_excluded, in_scope
+from common.scope import clean_scope_entry, covers, scope_apex, is_excluded, in_scope
 
 
 # --- clean_scope_entry ---

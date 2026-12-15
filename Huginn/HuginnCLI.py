@@ -1,0 +1,52 @@
+import argparse
+from Huginn.HuginnConfig import HuginnConfig
+
+# Every flag is named after the HuginnConfig setting it belongs to (argparse turns "--resolver-rate" into args.resolver_rate),
+# and none has a default here: None means "not given", so build_config() can tell a real value apart from a flag left out.
+# The on/off settings use BooleanOptionalAction (--wildcard-detection / --no-wildcard-detection), also None when not given.
+
+
+def add_resolver_arguments(parser: argparse.ArgumentParser) -> None:
+    # the resolver settings, on Huginn's own command line and on Proteus's (Proteus passes them on to Huginn)
+    resolver = parser.add_argument_group("Resolver settings (Huginn)")
+    resolver.add_argument("--resolver-workers", type=int, metavar="N", help="maximum amount of DNS lookups running at the same time")
+    resolver.add_argument("--resolver-timeout", type=float, metavar="SECONDS", help="how long to wait for one DNS server to answer")
+    resolver.add_argument("--resolver-lifetime", type=float, metavar="SECONDS", help="how long one lookup may take in total, across all DNS servers")
+    resolver.add_argument("--resolver-max-attempts", type=int, metavar="N", help="how often a record type is tried before giving up on it")
+    resolver.add_argument("--resolver-rate", type=int, metavar="N", help="lookups per second at the start, and the most it speeds up to; it slows down when lookups get no answer")
+    resolver.add_argument("--resolver-min-rate", type=int, metavar="N", help="the least it slows down to, in lookups per second")
+    # nargs="+" takes every following argument that isn't a flag, so a positional argument has to come before this flag
+    resolver.add_argument("--resolver-rtypes", nargs="+", metavar="TYPE", help="record types to look up, e.g. A AAAA MX; must include A or AAAA")
+    resolver.add_argument("--wildcard-detection", action=argparse.BooleanOptionalAction, help="probe each parent with random names and drop candidates that only get the wildcard's answer")
+    resolver.add_argument("--wildcard-probes", type=int, metavar="N", help="amount of random names probed per parent")
+    resolver.add_argument("--wildcard-probe-length", type=int, metavar="N", help="length of the random label of each probe name")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="huginn", description="Huginn: resolves lists of names inside a scope, with wildcard filtering and dangling CNAME detection")
+
+    names = parser.add_argument_group("Names to resolve (at least one)")
+    names.add_argument("--known", dest="known_path", metavar="FILE", help="known names, one per line: never rejected as wildcard answers")
+    names.add_argument("--candidates", dest="candidates_path", metavar="FILE", help="guessed names, one per line: rejected when they only get a wildcard's answer")
+    parser.add_argument("-c", "--config", dest="cfg_path", metavar="PATH", help="JSON config file to use instead of the default huginn_config.json")
+
+    scope = parser.add_argument_group("Scope settings")
+    scope.add_argument("--scope", nargs="+", metavar="DOMAIN", help="in-scope domains, each including everything below it (*.example.com is accepted); required")
+    scope.add_argument("--scope-exclude", nargs="+", metavar="DOMAIN", help="out-of-scope domains, each including everything below it, even inside a scope entry")
+
+    output = parser.add_argument_group("Output settings")
+    output.add_argument("--resolved-path", metavar="PATH", help="JSON file the results are written to")
+    output.add_argument("-s", "--silent", action=argparse.BooleanOptionalAction, help="no progress, summary or other information on stderr; errors still show")
+
+    add_resolver_arguments(parser)
+
+    args = parser.parse_args(argv)
+    if args.known_path is None and args.candidates_path is None:
+        parser.error("give --known FILE, --candidates FILE, or both")
+    return args
+
+
+def build_config(args: argparse.Namespace) -> HuginnConfig:
+    not_settings = ("known_path", "candidates_path", "cfg_path")
+    overrides = {key: value for key, value in vars(args).items() if key not in not_settings and value is not None}
+    return HuginnConfig.from_json(cfg_path=args.cfg_path, override=overrides)

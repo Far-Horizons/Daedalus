@@ -1,9 +1,10 @@
 import dataclasses
 import json
 import pytest
-import ProteusConfig as config_module
-from ProteusConfig import ProteusConfig
-from ProteusCLI import parse_args, build_config
+from Proteus import ProteusConfig as config_module
+from Proteus.ProteusConfig import ProteusConfig
+from Proteus.ProteusCLI import parse_args, build_config
+from Huginn.HuginnConfig import RESOLVER_SETTINGS
 
 
 # Every on/off setting, as (flag, name of the setting). Each one also has a --no- form.
@@ -80,6 +81,18 @@ def write_json(tmp_path, data):
     return path
 
 
+def setting_value(config, setting):
+    # Huginn's resolver settings end up in the HuginnConfig that ProteusConfig builds; the rest in ProteusConfig itself
+    return getattr(config.huginn if setting in RESOLVER_SETTINGS else config, setting)
+
+
+def config_settings():
+    # what the command line can set: Proteus's own settings (huginn is built, huginn_settings is filled by the routing)
+    # plus Huginn's resolver settings
+    proteus_settings = {field.name for field in dataclasses.fields(ProteusConfig)} - {"huginn", "huginn_settings"}
+    return proteus_settings | RESOLVER_SETTINGS
+
+
 def config_from(argv):
     # the same two steps main() does. Resolving (on by default) needs a scope, so one is added at the end;
     # --scope is a flag, so it also ends a list flag like --resolver-rtypes that comes before it
@@ -140,19 +153,17 @@ def test_unknown_flag_exits():
 # --- parse_args: the settings ---
 
 def test_every_config_setting_has_an_argument():
-    # fails when a setting is added to ProteusConfig but not to the CLI, or the other way round.
-    # An argument that is not a config setting would also make from_json raise a TypeError.
-    config_settings = {field.name for field in dataclasses.fields(ProteusConfig)}
+    # fails when a setting is added to ProteusConfig (or a resolver setting to HuginnConfig) but not to the CLI,
+    # or the other way round. An argument that is not a setting would also make from_json raise a TypeError.
     cli_arguments = set(vars(parse_args(["known.txt"])))
-    assert cli_arguments - {"cfg_path"} == config_settings
+    assert cli_arguments - {"cfg_path"} == config_settings()
 
 
 def test_flag_lists_in_this_file_cover_every_setting():
     # the flag lists above drive most tests here, so a new setting has to be added to one of them
     listed = [setting for flag, setting in ALL_FLAGS]
-    config_settings = {field.name for field in dataclasses.fields(ProteusConfig)}
     assert len(listed) == len(set(listed))
-    assert set(listed) == config_settings - {"known_path"}
+    assert set(listed) == config_settings() - {"known_path"}
 
 
 @pytest.mark.parametrize("flag, setting", ALL_FLAGS)
@@ -306,19 +317,19 @@ def test_negative_floor_is_rejected_by_the_config():
 @pytest.mark.parametrize("flag, setting", BOOL_FLAGS)
 def test_every_bool_setting_can_be_turned_off_from_the_command_line(flag, setting):
     no_flag = "--no-" + flag[2:]
-    assert getattr(config_from(["known.txt", no_flag]), setting) is False
+    assert setting_value(config_from(["known.txt", no_flag]), setting) is False
 
 
 @pytest.mark.parametrize("flag, setting", INT_FLAGS)
 def test_every_int_setting_can_be_set_from_the_command_line(flag, setting):
     # 1 is a value every one of these settings accepts on its own
-    assert getattr(config_from(["known.txt", flag, "1"]), setting) == 1
+    assert setting_value(config_from(["known.txt", flag, "1"]), setting) == 1
 
 
 @pytest.mark.parametrize("flag, setting", PATH_FLAGS)
 def test_every_path_setting_can_be_set_from_the_command_line(tmp_path, flag, setting):
     path = str(tmp_path / "some_file.txt")
-    assert getattr(config_from(["known.txt", flag, path]), setting) == path
+    assert setting_value(config_from(["known.txt", flag, path]), setting) == path
 
 
 # --- build_config: the config's own checks see the final values ---
@@ -420,7 +431,7 @@ def test_float_flag_needs_a_value(flag, setting):
 @pytest.mark.parametrize("flag, setting", FLOAT_FLAGS)
 def test_every_float_setting_can_be_set_from_the_command_line(flag, setting):
     # 2.5 is above the default timeout and below the default lifetime, so both accept it on their own
-    assert getattr(config_from(["known.txt", flag, "2.5"]), setting) == 2.5
+    assert setting_value(config_from(["known.txt", flag, "2.5"]), setting) == 2.5
 
 
 def test_rtypes_flag_reads_several_values():
@@ -450,17 +461,17 @@ def test_rtypes_flag_before_known_path_swallows_it():
 
 
 def test_rtypes_flag_ends_up_in_the_config():
-    assert config_from(["known.txt", "--resolver-rtypes", "AAAA", "A"]).resolver_rtypes == ["AAAA", "A"]
+    assert config_from(["known.txt", "--resolver-rtypes", "AAAA", "A"]).huginn.resolver_rtypes == ["AAAA", "A"]
 
 
 def test_rtypes_flag_beats_json(tmp_path):
     path = write_json(tmp_path, {"resolver_rtypes": ["A", "AAAA", "MX"]})
-    assert config_from(["known.txt", "--config", str(path), "--resolver-rtypes", "A"]).resolver_rtypes == ["A"]
+    assert config_from(["known.txt", "--config", str(path), "--resolver-rtypes", "A"]).huginn.resolver_rtypes == ["A"]
 
 
 def test_rtypes_from_json_stay_when_the_flag_is_not_given(tmp_path):
     path = write_json(tmp_path, {"resolver_rtypes": ["AAAA"]})
-    assert config_from(["known.txt", "--config", str(path)]).resolver_rtypes == ["AAAA"]
+    assert config_from(["known.txt", "--config", str(path)]).huginn.resolver_rtypes == ["AAAA"]
 
 
 @pytest.mark.parametrize("rtypes", [["MX"], ["A", "FOO"], ["A", "a"]])
@@ -476,7 +487,7 @@ def test_no_resolve_lets_resolver_settings_be_anything():
 
 def test_no_wildcard_detection_lets_probe_settings_be_anything():
     config = config_from(["known.txt", "--no-wildcard-detection", "--wildcard-probes", "0"])
-    assert config.wildcard_detection is False
+    assert config.huginn.wildcard_detection is False
 
 
 def test_lifetime_flag_below_timeout_flag_raises():
@@ -542,7 +553,7 @@ def test_scope_from_json_stays_when_the_flag_is_not_given(tmp_path):
 
 def test_rate_flags_end_up_in_the_config():
     config = config_from(["known.txt", "--resolver-rate", "10", "--resolver-min-rate", "2"])
-    assert (config.resolver_rate, config.resolver_min_rate) == (10, 2)
+    assert (config.huginn.resolver_rate, config.huginn.resolver_min_rate) == (10, 2)
 
 
 def test_rate_flag_below_min_rate_from_json_raises(tmp_path):

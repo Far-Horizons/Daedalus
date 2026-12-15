@@ -58,3 +58,7 @@ class ResolverResult:
     unknown_parents: set[str] = field(default_factory=set)    # parents whose wildcard probes never got an answer
     dangling: list[DanglingDomain] = field(default_factory=list)
     unverified: list[ResolvedDomain] = field(default_factory=list)  # generated names with an IP under an unknown parent: real or wildcard, can't tell
+
+
+# the exit code a run ends with: 0 when it checked everything, otherwise why it stopped (130 is the usual code for Ctrl-C)
+EXIT_CODES = {None: 0, StopReason.STALLED: 1, StopReason.INTERRUPTED: 130}

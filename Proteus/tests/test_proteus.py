@@ -6,16 +6,16 @@ import sys
 from types import SimpleNamespace
 import dns.rdatatype
 import pytest
-import Proteus
-import ProteusConfig as config_module
-from ProteusConfig import ProteusConfig
-from ProteusResolver import ProteusResolver, LookupResult
-from ProteusResults import ResolverResult, DNSRecord, NameSource
+from Proteus import Proteus
+from Proteus import ProteusConfig as config_module
+from Proteus.ProteusConfig import ProteusConfig
+from Huginn.HuginnResolver import HuginnResolver, LookupResult
+from Huginn.HuginnResults import ResolverResult, DNSRecord, NameSource
 
 # Importing Proteus above is a test of its own: if Proteus.py called main() at the bottom
 # without the `if __name__ == "__main__":` guard, the import would already run the tool.
 
-PROTEUS_SCRIPT = pathlib.Path(Proteus.__file__)
+REPO_ROOT = pathlib.Path(Proteus.__file__).parent.parent     # the folder that holds Proteus/ and common/
 
 # switches off every strategy except prepend, so a test can list its expected output in full
 ONLY_PREPEND = {
@@ -47,7 +47,7 @@ def no_default_json(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def fake_dns(monkeypatch):
-    # runs before every test in this file: run() resolves by default, so ProteusResolver._lookup
+    # runs before every test in this file: run() resolves by default (through Huginn), so HuginnResolver._lookup
     # (the only place that asks dnspython) is replaced. Every name is NXDOMAIN unless a test adds it:
     #   fake_dns.hits[name] = ip          the name has an A record with that IP
     #   fake_dns.wildcards[parent] = ip   *.parent answers with that IP for names that are not in hits
@@ -64,7 +64,7 @@ def fake_dns(monkeypatch):
         record = DNSRecord(owner=name, rtype=dns.rdatatype.RdataType.A, value=ip)
         return LookupResult(nxdomain=False, records=[record], answered_types=list(rtypes), failed_types=[])
 
-    monkeypatch.setattr(ProteusResolver, "_lookup", fake_lookup)
+    monkeypatch.setattr(HuginnResolver, "_lookup", fake_lookup)
     return fake
 
 
@@ -81,7 +81,8 @@ def make_config(tmp_path, known_lines, common_lines=(), **settings):
     settings.setdefault("scope", ["example.com"])
     # the fake DNS answers instantly, so pacing would only slow the tests down
     settings.setdefault("resolver_rate", 1_000_000)
-    return ProteusConfig(
+    # build() takes the settings as one flat list, like the JSON file: resolver_rate and friends go to Huginn
+    return ProteusConfig.build(
         known_path=write_lines(tmp_path / "known.txt", known_lines),
         common_path=write_lines(tmp_path / "common.txt", common_lines),
         **settings,
@@ -304,7 +305,7 @@ def test_run_writes_the_generated_domains_before_resolving(tmp_path, fake_dns, m
         file_there.append(out.exists() and set(read_output(out)) == API_EXAMPLE_PREPENDED)
         return LookupResult(nxdomain=True, records=[], answered_types=[], failed_types=[])
 
-    monkeypatch.setattr(ProteusResolver, "_lookup", checking_lookup)
+    monkeypatch.setattr(HuginnResolver, "_lookup", checking_lookup)
     Proteus.run(make_config(tmp_path, ["api.example.com"], ["dev"], **ONLY_PREPEND))
     assert file_there and all(file_there)
 
@@ -473,14 +474,16 @@ def test_main_without_arguments_exits_with_a_usage_error(monkeypatch):
     assert exit_info.value.code == 2
 
 
-# --- running Proteus.py as a script ---
-# These start a separate Python process, the same way a terminal does. They are the only tests that
-# notice a missing `if __name__ == "__main__": main()` at the bottom of Proteus.py.
+# --- running Proteus as a command ---
+# These start a separate Python process, the same way a terminal does (`python -m Proteus`, which is what the
+# `proteus` command runs too). They are the only tests that notice a missing or broken Proteus/__main__.py.
 
 def run_script(tmp_path, *arguments):
-    # run from tmp_path on purpose: the script has to work from any folder, not only from Proteus/
-    command = [sys.executable, str(PROTEUS_SCRIPT)] + [str(argument) for argument in arguments]
-    return subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    # run from tmp_path on purpose: it has to work from any folder. PYTHONPATH stands in for the editable install,
+    # so these tests pass on a machine where `pip install -e .` hasn't been run
+    command = [sys.executable, "-m", "Proteus"] + [str(argument) for argument in arguments]
+    env = os.environ | {"PYTHONPATH": str(REPO_ROOT)}
+    return subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=60, env=env)
 
 
 def test_script_runs_the_pipeline(tmp_path):
@@ -507,6 +510,7 @@ def test_script_help_explains_the_arguments(tmp_path):
     assert result.returncode == 0
     assert "known_path" in result.stdout
     assert "--config" in result.stdout
+    assert result.stdout.startswith("usage: proteus ")
 
 
 # --- output: summary and silent ---
@@ -537,7 +541,7 @@ def test_main_short_silent_flag(tmp_path, monkeypatch, fake_dns, capsys):
 
 import os
 import signal
-from ProteusResults import StopReason
+from Huginn.HuginnResults import StopReason
 
 
 def stopped_result(reason):
@@ -566,7 +570,7 @@ class SafetyNet(Exception):
 
 @pytest.fixture
 def signal_safety_net():
-    # if Proteus failed to catch the signal, this turns it into a test failure instead of killing pytest
+    # if Proteus (Huginn, really) failed to catch the signal, this turns it into a test failure instead of killing pytest
     def catch(signum, frame):
         raise SafetyNet(f"signal {signum} was not caught")
     previous = signal.signal(signal.SIGTERM, catch)
@@ -587,7 +591,7 @@ def test_main_killed_mid_run_writes_what_it_found_and_exits_130(tmp_path, monkey
                             records=[DNSRecord(owner=name, rtype=dns.rdatatype.RdataType.A, value="192.0.2.1")] if name == "dev.example.com" else [],
                             answered_types=list(rtypes), failed_types=[])
 
-    monkeypatch.setattr(ProteusResolver, "_lookup", lookup_then_kill)
+    monkeypatch.setattr(HuginnResolver, "_lookup", lookup_then_kill)
     # lots of names, so the run is still busy when the kill arrives
     set_command_line(monkeypatch, tmp_path, "--resolver-workers", "1")
     with pytest.raises(SystemExit) as exit_info:

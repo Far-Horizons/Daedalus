@@ -1,0 +1,119 @@
+from dataclasses import dataclass, field, fields
+from common.domains import LABEL_CHAR_LIMIT
+from common.scope_settings import clean_scope_entries, check_exclusions
+from collections import Counter
+import dns.rdatatype
+import pathlib
+import json
+
+HUGINN_CONFIG = pathlib.Path(__file__).parent / "huginn_config.json"
+
+
+@dataclass # defaults are determined here
+class HuginnConfig:
+    # Scope settings: each entry covers itself and everything below it ("*.example.com" is accepted and means example.com)
+    scope           : list[str] | None = None   # required: Huginn never sends a query outside the scope
+    scope_exclude   : list[str] | None = None   # out of scope, even inside a scope entry
+
+    # Output settings
+    resolved_path   : str | pathlib.Path | None = pathlib.Path(__file__).parent / "outputs/resolved.json"  # where a run on its own writes its JSON. None means no file
+    silent          : bool = False   # no progress, summary or other information on stderr; errors still show
+
+    # Resolver settings
+    resolver_workers        : int       = 20
+    resolver_timeout        : float     = 2.0
+    resolver_lifetime       : float     = 5.0
+    resolver_max_attempts   : int       = 3
+    resolver_rate           : int       = 50    # lookups per second at the start, and the most it will speed up to
+    resolver_min_rate       : int       = 1     # the least it will slow down to when lookups get no answer
+    resolver_rtypes         : list[str] = field(default_factory=lambda: ["A", "AAAA"])
+    wildcard_detection      : bool      = True
+    wildcard_probes         : int       = 3
+    wildcard_probe_length   : int       = 8
+
+    def __post_init__(self):
+        self.enforce_consistency()
+
+    @classmethod # any setting in the JSON overrides the default; override (the command-line flags) overrides both
+    def from_json(cls, cfg_path: str | pathlib.Path | None = None, override: dict | None = None) -> "HuginnConfig":
+        use_default = cfg_path is None
+        if use_default:
+            cfg_path = HUGINN_CONFIG
+        try:
+            with open(cfg_path, "r") as f:
+                cfg = json.load(f)
+        except FileNotFoundError:
+            if not use_default:
+                raise
+            cfg = {}
+        if override is not None:
+            cfg.update(override)
+        return cls(**cfg)
+
+    def enforce_consistency(self):
+        # scope checks: Huginn always resolves, so a scope is always required
+        if self.scope is None:
+            raise ValueError("scope is required, so no DNS traffic goes outside the target. Set it with --scope DOMAIN")
+        self.scope = clean_scope_entries("scope", self.scope)
+        if self.scope_exclude is not None:
+            self.scope_exclude = clean_scope_entries("scope_exclude", self.scope_exclude)
+            check_exclusions(self.scope, self.scope_exclude)
+
+        if self.resolved_path is not None:
+            test_path = pathlib.Path(self.resolved_path)
+            if test_path.is_dir():
+                raise ValueError(f"resolved_path ({self.resolved_path!r}) is a directory, this output should be a file")
+
+        if self.resolver_workers < 1:
+            raise ValueError(f"resolver_workers ({self.resolver_workers}) needs to be at least 1")
+
+        if self.resolver_timeout <= 0:
+            raise ValueError(f"resolver_timeout ({self.resolver_timeout}) needs to be larger than 0, as 0 would instantaneously time out any attempt to resolve a domain")
+
+        if self.resolver_lifetime < self.resolver_timeout:
+            raise ValueError(f"resolver_lifetime ({self.resolver_lifetime}) needs to be equal to or larger than resolver_timeout ({self.resolver_timeout}), as the lifetime may otherwise cut short the resolver attempts")
+
+        if self.resolver_max_attempts < 1:
+            raise ValueError(f"resolver_max_attempts ({self.resolver_max_attempts}) needs to be at least 1")
+
+        if self.resolver_rate < 1:
+            raise ValueError(f"resolver_rate ({self.resolver_rate}) needs to be at least 1 lookup per second")
+
+        if self.resolver_min_rate < 1:
+            raise ValueError(f"resolver_min_rate ({self.resolver_min_rate}) needs to be at least 1 lookup per second")
+
+        if self.resolver_min_rate > self.resolver_rate:
+            raise ValueError(f"resolver_min_rate ({self.resolver_min_rate}) can't be larger than resolver_rate ({self.resolver_rate}), the rate it starts at and never goes above")
+
+        if not self.resolver_rtypes:
+            raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) needs to contain at least 1 record type")
+
+        rejected_rtypes = []
+        rtype_counter = Counter()
+        if not isinstance(self.resolver_rtypes, list):
+            raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) must be a list")
+        for rtype in self.resolver_rtypes:
+            try:
+                rtype_counter[dns.rdatatype.from_text(rtype)] += 1
+            except dns.rdatatype.UnknownRdatatype:
+                rejected_rtypes.append(rtype)
+        if rejected_rtypes:
+            raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) contains the following unknown record types: {rejected_rtypes}")
+        if dns.rdatatype.RdataType.A not in rtype_counter and dns.rdatatype.RdataType.AAAA not in rtype_counter:
+            raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) must contain at least A or AAAA records")
+        duplicated_rtypes = [rtype for rtype, count in rtype_counter.items() if count > 1]
+        if duplicated_rtypes:
+            raise ValueError(f"resolver_rtypes ({self.resolver_rtypes}) contains the following record types multiple times: {duplicated_rtypes}")
+
+        if self.wildcard_detection:
+            if self.wildcard_probes < 1:
+                raise ValueError(f"wildcard_probes ({self.wildcard_probes}) needs to be at least 1 when wildcard detection is enabled. To turn off the wildcard detection, set wildcard_detection to False")
+
+            if self.wildcard_probe_length < 1 or self.wildcard_probe_length > LABEL_CHAR_LIMIT:
+                raise ValueError(f"wildcard_probe_length ({self.wildcard_probe_length}) needs to be between 1 and {LABEL_CHAR_LIMIT}")
+
+
+# The settings a module that calls Huginn (Proteus) passes through as they are. The other four (scope, scope_exclude,
+# silent, resolved_path) the caller has its own versions of: it hands over its scope and silent, and writes its own JSON.
+SET_BY_CALLER = {"scope", "scope_exclude", "silent", "resolved_path"}
+RESOLVER_SETTINGS = {setting.name for setting in fields(HuginnConfig)} - SET_BY_CALLER

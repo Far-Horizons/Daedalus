@@ -1,7 +1,7 @@
 import pytest
 from collections import Counter
-from ProteusConfig import ProteusConfig
-from ProteusHarvester import ProteusHarvester
+from Proteus.ProteusConfig import ProteusConfig
+from Proteus.ProteusHarvester import ProteusHarvester
 
 # Configs in this file use resolve=False: resolving needs a scope, and nothing here resolves.
 

@@ -1,6 +1,6 @@
-from ProteusConfig import ProteusConfig
-import ProteusHelpers
-import ProteusScope
+from Proteus.ProteusConfig import ProteusConfig
+from common.domains import Domain, is_valid_domain, parse_domain_set
+from common.scope import in_scope
 from collections import Counter
 import dataclasses
 import re
@@ -13,7 +13,7 @@ class ProteusPermutator:
                  common_words:      list[str] | None = None,
                  harvested_words:   Counter | None = None):
         self.config             = config
-        self.harvested_domains  = ProteusHelpers.parse_domain_set(harvested_domains, scope=config.scope, exclude=config.scope_exclude)
+        self.harvested_domains  = parse_domain_set(harvested_domains, scope=config.scope, exclude=config.scope_exclude)
         self.common_words       = common_words
         self.harvested_words    = harvested_words
         self.wordlist:          set[str] = set()
@@ -44,10 +44,10 @@ class ProteusPermutator:
         if not self.config.common_word_priority:
             self._fill_from(self.common_words)
 
-    def _add_candidate(self, domain: ProteusHelpers.Domain) -> None:
+    def _add_candidate(self, domain: Domain) -> None:
         fqdn = domain.fqdn
         # the apex keeps candidates inside the scope, but an exclusion can sit below the apex (insert can build api.corp.example.com)
-        if domain not in self.harvested_domains and ProteusHelpers.is_valid_domain(fqdn) and ProteusScope.in_scope(fqdn, self.config.scope, self.config.scope_exclude):
+        if domain not in self.harvested_domains and is_valid_domain(fqdn) and in_scope(fqdn, self.config.scope, self.config.scope_exclude):
             self.generated_domains.add(fqdn)
 
     def _attach_to_label(self, *, deep: bool, separator: str) -> None:

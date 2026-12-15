@@ -1,6 +1,6 @@
 import pytest
 from dataclasses import FrozenInstanceError
-from ProteusHelpers import is_valid_domain, Domain, parse_domain, parse_domain_set
+from common.domains import is_valid_domain, Domain, parse_domain, parse_domain_set
 
 
 def make_domain(length):

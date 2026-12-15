@@ -1,6 +1,6 @@
 import asyncio
 import time
-from ProteusPacer import Pacer, PACE_WINDOW, SLOW_DOWN_SHARE, SPEED_UP_SHARE, SPEED_UP_STEP
+from Huginn.HuginnPacer import Pacer, PACE_WINDOW, SLOW_DOWN_SHARE, SPEED_UP_SHARE, SPEED_UP_STEP
 
 
 class FakeClock:
@@ -179,7 +179,7 @@ def test_the_pacer_counts_finished_lookups():
 
 # --- stalling ---
 
-from ProteusPacer import STALL_SHARE
+from Huginn.HuginnPacer import STALL_SHARE
 
 
 def make_stalling_pacer(max_rate=2, min_rate=1):

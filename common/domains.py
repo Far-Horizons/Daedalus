@@ -1,7 +1,18 @@
-from ProteusConstants import DOMAIN_RE, LABEL_CHAR_LIMIT, DOMAIN_CHAR_LIMIT
-from ProteusScope import scope_apex, is_excluded
+# Domain names: what a valid name looks like, and splitting a name into its labels, its registrable domain and suffix.
+# Used by every module that handles names (Proteus, Huginn).
+import re
+from common.scope import scope_apex, is_excluded
 from dataclasses import dataclass
 import tldextract
+
+LABEL = r'[a-z0-9]([a-z0-9-]*[a-z0-9])?'
+LABEL_RE = re.compile(LABEL)
+DOMAIN_RE = re.compile(rf'{LABEL}(\.{LABEL})*')
+
+PUNYCODE_PREFIX = "xn--"
+
+DOMAIN_CHAR_LIMIT = 253
+LABEL_CHAR_LIMIT = 63
 
 def is_valid_domain(domain: str) -> bool:
     if len(domain) > DOMAIN_CHAR_LIMIT:

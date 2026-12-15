@@ -2,8 +2,8 @@ import dataclasses
 import json
 import pathlib
 import pytest
-import ProteusConfig as config_module
-from ProteusConfig import ProteusConfig
+from Proteus import ProteusConfig as config_module
+from Proteus.ProteusConfig import ProteusConfig
 
 
 # Resolving is on by default and needs a scope, so every config here gets this one
@@ -40,22 +40,14 @@ EXPECTED_DEFAULTS = {
     "numbers_zero_padding": True,
     "numbers_zero_padding_depth": 2,
     "resolve": True,
-    "resolver_workers": 20,
-    "resolver_timeout": 2.0,
-    "resolver_lifetime": 5.0,
-    "resolver_max_attempts": 3,
-    "resolver_rate": 50,
-    "resolver_min_rate": 1,
-    "resolver_rtypes": ["A", "AAAA"],
-    "wildcard_detection": True,
-    "wildcard_probes": 3,
-    "wildcard_probe_length": 8,
+    "huginn_settings": {},      # Huginn's own defaults apply; they're in Huginn/tests/test_config.py
     "scope": None,
     "scope_exclude": None,
 }
 
-# the four path settings are checked separately below
+# the four path settings are checked separately below, and huginn is built from the other settings (also below)
 PATH_SETTINGS = {"known_path", "common_path", "gen_domains_path", "resolved_path"}
+BUILT_SETTINGS = {"huginn"}
 
 
 @pytest.mark.parametrize("setting, expected", EXPECTED_DEFAULTS.items())
@@ -71,7 +63,12 @@ def test_default_value(setting, expected):
 def test_every_setting_has_an_expected_default():
     # fails when a setting is added to ProteusConfig without adding its default to the table above
     all_settings = {field.name for field in dataclasses.fields(ProteusConfig)}
-    assert set(EXPECTED_DEFAULTS) | PATH_SETTINGS == all_settings
+    assert set(EXPECTED_DEFAULTS) | PATH_SETTINGS | BUILT_SETTINGS == all_settings
+
+
+def test_default_huginn_config_is_huginns_own_defaults_with_proteus_scope():
+    from Huginn.HuginnConfig import HuginnConfig
+    assert ProteusConfig(known_path="unused", scope=SCOPE).huginn == HuginnConfig(scope=SCOPE)
 
 
 def test_known_path_is_required():
@@ -542,127 +539,6 @@ def test_default_json_is_used_when_no_path_given(tmp_path, monkeypatch):
     assert config.max_permutation_words == 10
 
 
-# --- resolver settings checks (part of enforce_consistency) ---
-# match= checks that the error names the setting, so a test can't pass because a different check fired
-
-def resolver_config(**settings):
-    return ProteusConfig(known_path="unused", scope=SCOPE, **settings)
-
-
-@pytest.mark.parametrize("setting, bad_value", [
-    ("resolver_workers", 0),        # nobody takes from the queue: queue.join() waits forever
-    ("resolver_workers", -1),
-    ("resolver_timeout", 0),        # every query would time out at once
-    ("resolver_timeout", -1.5),
-    ("resolver_max_attempts", 0),
-    ("resolver_max_attempts", -1),
-    ("wildcard_probes", 0),         # detection would quietly do nothing
-    ("wildcard_probes", -1),
-    ("wildcard_probe_length", 0),   # "" + ".parent" is not a valid name
-    ("wildcard_probe_length", 64),  # one above the DNS label limit of 63
-])
-def test_resolver_number_below_its_limit_raises(setting, bad_value):
-    with pytest.raises(ValueError, match=setting):
-        resolver_config(**{setting: bad_value})
-
-
-@pytest.mark.parametrize("setting, edge_value", [
-    ("resolver_workers", 1),
-    ("resolver_timeout", 0.1),
-    ("resolver_max_attempts", 1),
-    ("wildcard_probes", 1),
-    ("wildcard_probe_length", 1),
-    ("wildcard_probe_length", 63),  # the DNS label limit itself is allowed
-])
-def test_resolver_number_at_its_limit_is_accepted(setting, edge_value):
-    # the closest allowed value to each check above, so "< 1" can't quietly become "<= 1"
-    assert getattr(resolver_config(**{setting: edge_value}), setting) == edge_value
-
-
-def test_lifetime_below_timeout_raises():
-    # lifetime caps the whole resolve() call, so a lifetime below one timeout would cut every attempt short
-    with pytest.raises(ValueError, match="resolver_lifetime"):
-        resolver_config(resolver_timeout=3.0, resolver_lifetime=2.9)
-
-
-def test_lifetime_below_default_timeout_raises():
-    # only the lifetime is passed, so it is compared with the default timeout of 2.0
-    with pytest.raises(ValueError, match="resolver_lifetime"):
-        resolver_config(resolver_lifetime=1.0)
-
-
-def test_lifetime_equal_to_timeout_is_accepted():
-    config = resolver_config(resolver_timeout=3.0, resolver_lifetime=3.0)
-    assert (config.resolver_timeout, config.resolver_lifetime) == (3.0, 3.0)
-
-
-def test_timeout_is_checked_before_the_lifetime_comparison():
-    # both are 0: the message must be about the timeout, which is the actual problem
-    with pytest.raises(ValueError, match=r"^resolver_timeout"):
-        resolver_config(resolver_timeout=0, resolver_lifetime=0)
-
-
-def test_whole_numbers_are_accepted_as_timeouts():
-    # JSON and Python users may write 3 instead of 3.0
-    config = resolver_config(resolver_timeout=3, resolver_lifetime=4)
-    assert (config.resolver_timeout, config.resolver_lifetime) == (3, 4)
-
-
-# --- resolver_rtypes checks ---
-
-@pytest.mark.parametrize("rtypes", [["A"], ["AAAA"], ["A", "AAAA"], ["AAAA", "A"], ["A", "AAAA", "MX"], ["mx", "aaaa"], ["TXT", "A"]])
-def test_valid_record_types_are_accepted(rtypes):
-    assert resolver_config(resolver_rtypes=rtypes).resolver_rtypes == rtypes
-
-
-def test_record_types_stay_strings_in_the_config():
-    # the check converts them to test them, but the config keeps what the user wrote (JSON only knows strings)
-    config = resolver_config(resolver_rtypes=["a", "AAAA"])
-    assert config.resolver_rtypes == ["a", "AAAA"]
-
-
-def test_empty_record_types_raise_with_their_own_message():
-    # [] would also fail the A/AAAA check further down, but "at least 1 record type" says what is wrong
-    with pytest.raises(ValueError, match="at least 1 record type"):
-        resolver_config(resolver_rtypes=[])
-
-
-@pytest.mark.parametrize("not_a_list", ["AAAA", "A", ("A", "AAAA"), {"A"}])
-def test_record_types_that_are_not_a_list_raise(not_a_list):
-    # "AAAA" from a JSON file would otherwise be read letter by letter
-    with pytest.raises(ValueError, match="must be a list"):
-        resolver_config(resolver_rtypes=not_a_list)
-
-
-@pytest.mark.parametrize("rtypes, unknown", [(["AAAAA"], "AAAAA"), (["A", "B"], "B"), (["A", ""], "''")])
-def test_unknown_record_type_raises_and_is_named(rtypes, unknown):
-    with pytest.raises(ValueError, match="unknown") as error:
-        resolver_config(resolver_rtypes=rtypes)
-    assert unknown in str(error.value)
-
-
-def test_every_unknown_record_type_is_named_at_once():
-    # the user can fix all of them in one go instead of one per run
-    with pytest.raises(ValueError) as error:
-        resolver_config(resolver_rtypes=["A", "FOO", "BAR"])
-    message = str(error.value).split("unknown record types:")[1]
-    assert "FOO" in message and "BAR" in message
-
-
-@pytest.mark.parametrize("rtypes", [["A", "A"], ["A", "a"], ["A", "TYPE1"], ["A", "AAAA", "aaaa"]])
-def test_duplicate_record_types_raise(rtypes):
-    # compared after conversion: "a" and "TYPE1" are both A
-    with pytest.raises(ValueError, match="multiple times"):
-        resolver_config(resolver_rtypes=rtypes)
-
-
-@pytest.mark.parametrize("rtypes", [["MX"], ["TXT", "CNAME"], ["mx"]])
-def test_record_types_without_a_or_aaaa_raise(rtypes):
-    # wildcard detection and the resolved list both depend on IPs
-    with pytest.raises(ValueError, match="A or AAAA"):
-        resolver_config(resolver_rtypes=rtypes)
-
-
 # --- resolved_path check ---
 
 def test_default_resolved_path_is_accepted():
@@ -694,82 +570,76 @@ def test_resolved_path_is_not_changed_by_the_check():
     assert resolver_config(resolved_path="resolved.json").resolved_path == "resolved.json"
 
 
-# --- the resolve and wildcard_detection toggles ---
+# --- resolving: the settings for Huginn ---
+# Huginn's resolver settings (resolver_rate, wildcard_probes, ...) live in HuginnConfig; their checks are tested in
+# Huginn/tests/test_config.py. Here: that Proteus routes them to Huginn, and builds Huginn's config only when resolving.
+
+def resolver_config(**settings):
+    return ProteusConfig.build(known_path="unused", scope=SCOPE, **settings)
+
 
 EVERY_BAD_RESOLVER_SETTING = {
     "resolver_workers": 0, "resolver_timeout": 0, "resolver_lifetime": -1, "resolver_max_attempts": 0,
-    "resolver_rtypes": ["MX", "FOO"], "wildcard_probes": 0, "wildcard_probe_length": 0, "resolved_path": ".",
+    "resolver_rtypes": ["MX", "FOO"], "wildcard_probes": 0, "wildcard_probe_length": 0, "resolver_rate": 0,
 }
+
+
+def test_build_routes_resolver_settings_to_huginn():
+    config = resolver_config(resolver_rate=10, wildcard_probes=5, numbers_ceiling=3)
+    assert config.huginn_settings == {"resolver_rate": 10, "wildcard_probes": 5}
+    assert (config.huginn.resolver_rate, config.huginn.wildcard_probes) == (10, 5)
+    assert config.numbers_ceiling == 3
+
+
+def test_huginn_gets_proteus_scope_exclusions_and_silent():
+    config = resolver_config(scope_exclude=["*.corp.example.com"], silent=True)
+    assert (config.huginn.scope, config.huginn.scope_exclude, config.huginn.silent) == (["example.com"], ["corp.example.com"], True)
+
+
+def test_huginn_config_is_only_built_when_resolving():
+    assert resolver_config().huginn is not None
+    assert resolver_config(resolve=False).huginn is None
 
 
 def test_resolve_off_skips_every_resolver_check():
     # settings that are not used don't need to be valid
     config = resolver_config(resolve=False, **EVERY_BAD_RESOLVER_SETTING)
-    assert config.resolve is False
+    assert config.huginn_settings == EVERY_BAD_RESOLVER_SETTING
 
 
 @pytest.mark.parametrize("setting", sorted(EVERY_BAD_RESOLVER_SETTING))
-def test_resolve_off_skips_each_resolver_check(setting):
-    resolver_config(resolve=False, **{setting: EVERY_BAD_RESOLVER_SETTING[setting]})
-
-
-@pytest.mark.parametrize("setting, bad_value", [("wildcard_probes", 0), ("wildcard_probe_length", 0), ("wildcard_probe_length", 64)])
-def test_wildcard_detection_off_skips_the_probe_checks(setting, bad_value):
-    config = resolver_config(wildcard_detection=False, **{setting: bad_value})
-    assert getattr(config, setting) == bad_value
-
-
-@pytest.mark.parametrize("setting, bad_value", [
-    ("resolver_workers", 0), ("resolver_timeout", 0), ("resolver_max_attempts", 0),
-    ("resolver_rtypes", ["MX"]), ("resolved_path", "."),
-])
-def test_wildcard_detection_off_keeps_the_other_resolver_checks(setting, bad_value):
-    # wildcard_detection only covers the probe settings; resolving still needs valid settings
+def test_each_bad_resolver_setting_raises_at_startup_when_resolving(setting):
     with pytest.raises(ValueError, match=setting):
-        resolver_config(wildcard_detection=False, **{setting: bad_value})
+        resolver_config(**{setting: EVERY_BAD_RESOLVER_SETTING[setting]})
 
 
-def test_resolve_off_also_skips_the_probe_checks():
-    # no resolving means no probing, even with wildcard_detection left on
-    resolver_config(resolve=False, wildcard_detection=True, wildcard_probes=0)
+def test_unknown_huginn_setting_raises_even_when_not_resolving():
+    with pytest.raises(ValueError, match="unknown settings"):
+        ProteusConfig(known_path="unused", resolve=False, huginn_settings={"resolver_speed": 5})
 
 
-@pytest.mark.parametrize("message_setting", ["resolver_workers", "resolver_max_attempts"])
-def test_resolver_error_says_how_to_turn_resolving_off(message_setting):
-    with pytest.raises(ValueError, match="set resolve to False"):
-        resolver_config(**{message_setting: 0})
+@pytest.mark.parametrize("setting", ["scope", "scope_exclude", "silent", "resolved_path"])
+def test_settings_proteus_passes_itself_cannot_be_huginn_settings(setting):
+    with pytest.raises(ValueError, match="Proteus passes its own"):
+        ProteusConfig(known_path="unused", scope=SCOPE, huginn_settings={setting: None})
 
 
-def test_probe_error_says_how_to_turn_detection_off():
-    with pytest.raises(ValueError, match="set wildcard_detection to False"):
-        resolver_config(wildcard_probes=0)
-
-
-# --- resolver settings from JSON ---
-
-def test_json_sets_resolver_settings(tmp_path):
-    path = write_json(tmp_path, {"resolver_workers": 5, "resolver_timeout": 1.5, "resolver_rtypes": ["AAAA", "A"],
-                                 "wildcard_detection": False, "resolved_path": None})
+def test_json_resolver_settings_reach_huginn(tmp_path):
+    path = write_json(tmp_path, {"resolver_workers": 5, "resolver_rtypes": ["AAAA", "A"], "wildcard_detection": False})
     config = ProteusConfig.from_json("known.txt", path)
-    assert (config.resolver_workers, config.resolver_timeout, config.resolver_rtypes) == (5, 1.5, ["AAAA", "A"])
-    assert config.wildcard_detection is False
-    assert config.resolved_path is None
+    assert (config.huginn.resolver_workers, config.huginn.resolver_rtypes, config.huginn.wildcard_detection) == (5, ["AAAA", "A"], False)
 
 
 @pytest.mark.parametrize("bad", [{"resolver_rtypes": "AAAA"}, {"resolver_rtypes": ["MX"]}, {"resolver_workers": 0}])
 def test_json_bad_resolver_settings_raise_at_startup(tmp_path, bad):
     # the check runs when the config is built, before any DNS traffic
-    path = write_json(tmp_path, bad)
     with pytest.raises(ValueError):
-        ProteusConfig.from_json("known.txt", path)
+        ProteusConfig.from_json("known.txt", write_json(tmp_path, bad))
 
 
-def test_configs_do_not_share_their_record_type_list():
-    # a plain list default would be one list shared by every config (that's why field(default_factory=...) is used)
-    first = resolver_config()
-    second = resolver_config()
-    first.resolver_rtypes.append("MX")
-    assert second.resolver_rtypes == ["A", "AAAA"]
+def test_override_resolver_setting_beats_json(tmp_path):
+    path = write_json(tmp_path, {"resolver_rate": 10})
+    assert ProteusConfig.from_json("known.txt", path, override={"resolver_rate": 20}).huginn.resolver_rate == 20
 
 
 # --- scope settings checks (part of enforce_consistency) ---
@@ -882,38 +752,3 @@ def test_json_without_scope_raises_when_resolving(tmp_path):
         ProteusConfig.from_json("known.txt", path)
 
 
-# --- pacing settings checks ---
-
-@pytest.mark.parametrize("rate", [0, -5])
-def test_rate_below_one_raises(rate):
-    # anchored: the min > max message mentions resolver_rate too, so this makes sure the rate check itself fired
-    with pytest.raises(ValueError, match=r"^resolver_rate \("):
-        resolver_config(resolver_rate=rate, resolver_min_rate=1)
-
-
-@pytest.mark.parametrize("min_rate", [0, -1])
-def test_min_rate_below_one_raises(min_rate):
-    with pytest.raises(ValueError, match=r"^resolver_min_rate \(-?\d+\) needs to be at least 1"):
-        resolver_config(resolver_min_rate=min_rate)
-
-
-def test_min_rate_above_rate_raises():
-    with pytest.raises(ValueError, match="can't be larger than resolver_rate"):
-        resolver_config(resolver_rate=10, resolver_min_rate=11)
-
-
-@pytest.mark.parametrize("rate, min_rate", [(1, 1), (10, 10), (10, 1), (1000, 50)])
-def test_valid_rates_are_accepted(rate, min_rate):
-    config = resolver_config(resolver_rate=rate, resolver_min_rate=min_rate)
-    assert (config.resolver_rate, config.resolver_min_rate) == (rate, min_rate)
-
-
-def test_rate_checks_are_skipped_when_not_resolving():
-    config = ProteusConfig(known_path="unused", resolve=False, resolver_rate=0, resolver_min_rate=5)
-    assert config.resolver_rate == 0
-
-
-def test_json_sets_the_rates(tmp_path):
-    path = write_json(tmp_path, {"resolver_rate": 10, "resolver_min_rate": 2})
-    config = ProteusConfig.from_json("known.txt", path)
-    assert (config.resolver_rate, config.resolver_min_rate) == (10, 2)

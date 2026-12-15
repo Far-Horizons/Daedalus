@@ -1,0 +1,36 @@
+# Makes the Daedalus modules installable as packages, so they can import each other (`from common.scope import ...`)
+# and run as commands. One-time setup per machine, from the repo root, inside the venv:  pip install -e .
+# The -e (editable) install points at this folder, so code changes work without installing again.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "daedalus"
+version = "0.1.0"
+description = "A self-built bug bounty suite"
+requires-python = ">=3.13"
+# what the modules need to run; exact versions for this machine are pinned in requirements.txt
+dependencies = [
+    "dnspython>=2.9",
+    "tldextract>=5.3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9"]
+
+[project.scripts]
+proteus = "Proteus.Proteus:main"
+huginn = "Huginn.Huginn:main"
+
+[tool.setuptools]
+packages = ["Proteus", "Huginn", "common"]
+
+[tool.pytest.ini_options]
+# run `pytest` from the repo root; the root itself goes on the import path, so `import Proteus` and `import common`
+# (and Huginn) work in tests even without the editable install
+pythonpath = ["."]
+testpaths = ["tests", "common/tests", "Huginn/tests", "Proteus/tests"]
+# importlib: test files in different modules may share a name (Proteus/tests/test_io.py and Huginn/tests/test_io.py)
+addopts = "--import-mode=importlib"
