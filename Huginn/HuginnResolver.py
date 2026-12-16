@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from Huginn.HuginnConfig import HuginnConfig
-from Huginn.HuginnEngine import HuginnEngine, Outcome
+from Huginn.HuginnEngine import EngineResult, HuginnEngine, Outcome
 from Huginn.HuginnIO import load_resolver_list, file_age_days
 from Huginn.HuginnPacer import Pacer
 from Huginn.HuginnResolverPool import ResolverPool
@@ -19,7 +19,6 @@ import dns.rdatatype, dns.message
 PROGRESS_INTERVAL = 5.0     # seconds between status lines
 RETRY_COOLDOWN = 2.0        # a name (or probe parent) that failed waits this long before its next attempt, doubled after each failure
 STALE_AFTER_DAYS = 7        # a resolver list older than this gets a warning: public resolvers come and go
-STALE_CANARY_SHARE = 0.30   # ... and so does one where more than this share fails the canary checks
 
 
 class RunStop:
@@ -39,7 +38,7 @@ class Progress:
     """How far one phase (probing parents, or resolving names) is, for the status line."""
 
     def __init__(self, total: int, pacer, clock=time.monotonic):
-        # pacer: anything with a `lookups` count (the run's Pacer; for the canary checks a plain counter)
+        # pacer: anything with `lookups` and `unanswered` counts (the run's Pacer; for the canary checks a plain counter)
         self.total = total
         self.done = 0       # parents probed, or names finished (found, gone, or given up)
         self.pacer = pacer
@@ -48,6 +47,7 @@ class Progress:
         self.ended: float | None = None
         self.last_time = self.started
         self.last_lookups = pacer.lookups
+        self.last_unanswered = pacer.unanswered
 
     def count(self) -> str:
         # e.g. "795/1,590 (50%)". Rounded down, so 100% only shows when everything is done; an empty phase is complete
@@ -70,6 +70,24 @@ class Progress:
         self.last_time = now
         self.last_lookups = self.pacer.lookups
         return rate
+
+    def pace(self) -> str:
+        # for the status lines of the paced phases, e.g. "48.2 lookups/s, no answer: 12%": both since the previous status
+        # line, so they show what is happening now. "-" when no lookup finished in that time
+        lookups = self.pacer.lookups - self.last_lookups
+        unanswered = self.pacer.unanswered - self.last_unanswered
+        self.last_unanswered = self.pacer.unanswered
+        share = f"{unanswered / lookups:.0%}" if lookups else "-"
+        return f"{self.lookups_per_second():.1f} lookups/s, no answer: {share}"
+
+
+def describe_moment(phases: list[tuple[str, Progress]]) -> str:
+    # where a run is, for the pacer's messages: the phase running now, how long it has run and how far it is,
+    # e.g. "resolving 2m31s, 1,204/13,230"; empty before the first phase
+    if not phases:
+        return ""
+    label, progress = phases[-1]
+    return f"{label} {format_duration(progress.elapsed())}, {progress.done:,}/{progress.total:,}"
 
 
 def describe_phase_times(phases: list[tuple[str, Progress]]) -> str:
@@ -149,6 +167,7 @@ class ProbeRound:
 @dataclass
 class _QueryCount:
     lookups: int = 0        # stands in for the pacer's count on the canary checks' status line (they aren't paced)
+    unanswered: int = 0     # not counted for the canaries: their status line shows how many passed instead
 
 
 @dataclass
@@ -170,6 +189,9 @@ class PendingName:
     dangling_target: str | None = None
     last_round: bool = False # if the first type repeatedly fails (NoNameservers, Timeout) the other types all get 1 try if they have not been tried yet
     retry_at: float = 0.0       # not before this time (the resolver's clock): the cool-down after a failed attempt
+    confirming: bool = False    # asked again through the trusted resolvers (see _run_trusted_checks)
+    claimed_records: list[DNSRecord] = field(default_factory=list)  # what the pool answered, kept for unverified
+    done: bool = False          # has its place in the results (or is dropped): set by the worker
 
 class HuginnResolver:
     def __init__(self, config: HuginnConfig):
@@ -186,6 +208,8 @@ class HuginnResolver:
         else:
             self.engine = HuginnEngine.from_system(timeout=self.config.resolver_timeout)
         self.rtypes = [dns.rdatatype.from_text(rtype_string) for rtype_string in self.config.resolver_rtypes]
+        self.trusted: ResolverPool | None = None    # the trusted resolvers during a run with a resolver list (see _prepare_pool)
+        self.refereed = 0                           # pool failures asked again through the trusted resolvers, this run (_referee)
         self.clock = time.monotonic     # for the run's timers and the retry cool-downs; tests swap it for a fake clock
         self.retry_cooldown = RETRY_COOLDOWN    # tests set it to 0, so a retry doesn't make them wait
 
@@ -205,6 +229,7 @@ class HuginnResolver:
         self._check_scope(sources)
         console = Console(silent=self.config.silent)
         started = self.clock()
+        self.refereed = 0
 
         def elapsed() -> str:
             return format_duration(self.clock() - started)
@@ -222,9 +247,8 @@ class HuginnResolver:
             return await self._run_phases(sources, results, pacer, stop, console, elapsed)
         finally:
             restore_signals()
-            if self.engine.pool is not None:
-                await self.engine.pool.stop()
-                self.engine.pool = None
+            self.engine.pool = None
+            self.trusted = None
             await self.engine.close()
 
     def _catch_stop_signals(self, stop: RunStop, console: Console):
@@ -254,12 +278,15 @@ class HuginnResolver:
     async def _run_phases(self, sources: dict[str, NameSource], results: ResolverResult, pacer: Pacer, stop: RunStop,
                           console: Console, elapsed) -> ResolverResult:
         phases: list[tuple[str, Progress]] = []     # the phases that ran, in order, for the summary line
+        pacer.context = lambda: describe_moment(phases)     # rate changes say in which phase, when and how far they happened
         if self.pool_servers is not None:
             await self._prepare_pool(console, stop, phases)
         parents: set[str] = set()
         top: dict[str, str] = {}                        # every wildcard parent -> the parent of the entry it belongs to
         wildcard_for: dict[str, WildcardParent] = {}    # the same, pointing at the entry itself
         held: list[PendingName] = []                    # generated names with an IP under an unknown parent, decided after the re-probe
+        # with a pool: names whose answer has to come from the trusted resolvers (positives, and known names the pool says are gone)
+        to_confirm: list[PendingName] | None = [] if self.trusted is not None else None
         if self.config.wildcard_detection and stop.reason is None:     # a run stopped during the resolver checks goes no further
             parents = self._parents_to_probe(sources)
             await self._run_probe_phase(sorted(parents), parents, "probing parents", "wildcard probing", phases, results, pacer, stop, console)
@@ -279,9 +306,9 @@ class HuginnResolver:
             def describe_resolving() -> str:
                 return (f"resolving names: {name_progress.count()}, resolved: {len(results.resolved):,}, "
                         f"without IP: {len(results.exist_without_ip):,}, dangling: {len(results.dangling):,}, failed: {self._failed_names(results):,}, "
-                        f"{self._pool_status()}{name_progress.lookups_per_second():.1f} lookups/s, {format_duration(name_progress.elapsed())}")
+                        f"{self._pool_status()}{name_progress.pace()}, {format_duration(name_progress.elapsed())}")
 
-            await self._run_phase(name_queue, self._worker, describe_resolving, name_progress, console, stop, results, pacer, name_progress, console, wildcard_for, held)
+            await self._run_phase(name_queue, self._worker, describe_resolving, name_progress, console, stop, results, pacer, name_progress, console, wildcard_for, held, to_confirm)
             names_checked = name_progress.done
 
         if stop.reason is None and results.unknown_parents:
@@ -297,7 +324,9 @@ class HuginnResolver:
 
         # the held names: rejected, kept, or (parent still unknown, or no re-probe because the run stopped) unverified
         for item in held:
-            self._finalize(item=item, results=results, wildcard_for=wildcard_for)
+            self._finalize(item=item, results=results, wildcard_for=wildcard_for, to_confirm=to_confirm)
+        if to_confirm:
+            await self._run_trusted_checks(to_confirm, phases, results, pacer, stop, console, wildcard_for)
         results.wildcards = collapse_wildcards(results.wildcards, top)
 
         results.complete = stop.reason is None
@@ -311,6 +340,15 @@ class HuginnResolver:
             wildcards += f"; {dangling_wildcards:,} dangling wildcards"
         if results.unknown_parents:     # only mentioned when there is something to report
             wildcards += f"; {len(results.unknown_parents):,} parents unknown ({len(results.unverified):,} names unverified)"
+        elif results.unverified:
+            wildcards += f"; {len(results.unverified):,} names unverified"
+        if results.gone:
+            wildcards += f"; {len(results.gone):,} known names gone"
+        if self.engine.pool is not None:
+            for line in self.engine.pool.describe_usage():
+                console.info(line)
+            if self.refereed:
+                console.info(self._describe_referee())
         if results.stop_reason is None:
             console.info(f"done in {took}: {len(results.resolved):,} of {len(sources):,} names resolved, "
                          f"{len(results.exist_without_ip):,} without IP, {len(results.dangling):,} dangling, {self._failed_names(results):,} failed; {wildcards}")
@@ -320,9 +358,42 @@ class HuginnResolver:
                          f"{len(results.dangling):,} dangling, {self._failed_names(results):,} failed; {wildcards}")
         return results
 
+    async def _run_trusted_checks(self, to_confirm: list[PendingName], phases: list[tuple[str, Progress]], results: ResolverResult,
+                                  pacer: Pacer, stop: RunStop, console: Console, wildcard_for: dict[str, WildcardParent]) -> None:
+        # Every name the pool said exists, and every known name the pool said is gone (or couldn't answer for), is asked
+        # again through the trusted resolvers, and their answer decides where it ends up. Lying or broken public resolvers
+        # can then neither invent a name nor make a known one disappear. Paced like everything else: it reaches the target too
+        items = [PendingName(name=pending.name, remaining_types=dict.fromkeys(self.rtypes, 0), records=[], given_up={},
+                             source=pending.source, confirming=True, claimed_records=pending.records)
+                 for pending in to_confirm]
+        if stop.reason is None:
+            queue = asyncio.Queue()
+            for item in items:
+                queue.put_nowait(item)
+            progress = Progress(total=len(items), pacer=pacer, clock=self.clock)
+            phases.append(("trusted checks", progress))
+
+            def describe() -> str:
+                return (f"confirming with trusted resolvers: {progress.count()}, unverified: {len(results.unverified):,}, "
+                        f"known names gone: {len(results.gone):,}, {progress.pace()}, {format_duration(progress.elapsed())}")
+
+            await self._run_phase(queue, self._worker, describe, progress, console, stop, results, pacer, progress, console, wildcard_for)
+        # a stop before a name was confirmed: what the pool said can't be trusted on its own
+        for pending, item in zip(to_confirm, items):
+            if not item.done:
+                self._unconfirmed(pending, results)
+
+    def _unconfirmed(self, pending: PendingName, results: ResolverResult) -> None:
+        # a name the trusted resolvers never got to answer: a positive becomes unverified, a known name keeps its failures
+        exists = pending.dangling_target is not None or pending.answered
+        if exists:
+            results.unverified.append(ResolvedDomain(name=pending.name, source=pending.source, records=pending.records))
+        for fail, count in pending.given_up.items():
+            results.failed.append(FailedQuery(name=pending.name, source=pending.source, rtype=fail, fails=count))
+
     async def _prepare_pool(self, console: Console, stop: RunStop, phases: list[tuple[str, Progress]]) -> None:
         # the canary checks on every resolver on the list (a phase of its own, with a status line and a timer), then the
-        # ones that passed take turns for the rest of the run, and benched ones get re-checked in the background
+        # ones that passed take turns for the rest of the run (until the referee finds one at fault, see _lookup)
         path = self.config.resolvers_path
         if self.skipped_resolver_lines:
             console.info(f"Skipped {self.skipped_resolver_lines:,} lines in {path} that aren't an IP address")
@@ -330,23 +401,19 @@ class HuginnResolver:
         if age > STALE_AFTER_DAYS:
             console.error(f"warning: {path} is {age:.0f} days old; public resolver lists go stale quickly, a fresh one finds more")
 
-        def on_exhausted(message: str) -> None:
-            console.error(message + "; stopping and saving what was found so far")
-            stop.request(StopReason.STALLED)
-
         pool = ResolverPool(self.pool_servers, self.config.per_resolver_rate,
                             ask=lambda server, name, rtype: self.engine.query(name, rtype, server=server),
-                            report=console.info, warn=lambda message: console.error("warning: " + message), on_exhausted=on_exhausted)
+                            report=console.info, warn=lambda message: console.error("warning: " + message))
         canary_queries = _QueryCount()
         progress = Progress(total=len(self.pool_servers), pacer=canary_queries, clock=self.clock)
         phases.append(("resolver checks", progress))
         passed = 0
 
-        def on_checked(ok: bool) -> None:
+        def on_checked(reason: str | None) -> None:
             nonlocal passed
             progress.done += 1
             canary_queries.lookups += 2
-            passed += ok
+            passed += reason is None
 
         def describe() -> str:
             return (f"checking resolvers: {progress.count()}, passed: {passed:,}, "
@@ -366,20 +433,36 @@ class HuginnResolver:
         console.end_status()
         if stop.reason is not None:
             return
-        console.info(f"{pool.passed:,} of {len(self.pool_servers):,} resolvers passed the canary checks")
+        failed = f"; failed: {pool.describe_failures()}" if pool.failures else ""
+        console.info(f"{pool.passed:,} of {len(self.pool_servers):,} resolvers passed the canary checks{failed}")
         if pool.passed == 0:
             raise RuntimeError(f"none of the {len(self.pool_servers):,} resolvers in {path} passed the canary checks; nothing was sent to the target")
-        if 1 - pool.passed / len(self.pool_servers) > STALE_CANARY_SHARE:
-            console.error(f"warning: {1 - pool.passed / len(self.pool_servers):.0%} of the resolvers failed the canary checks; {path} may be stale")
+        # what limits the run: the resolvers that passed, each at per_resolver_rate, together below the rate asked for.
+        # (A share of failures says little: from a home connection most public lists lose well over half to the canaries)
+        capacity = pool.passed * self.config.per_resolver_rate
+        if capacity < self.config.resolver_rate:
+            console.error(f"warning: the {pool.passed:,} resolvers that passed can carry at most {capacity:,} lookups/s "
+                          f"({self.config.per_resolver_rate:,} each), less than resolver_rate ({self.config.resolver_rate:,}); "
+                          f"a bigger or fresher list, or a higher per_resolver_rate, would help")
         self.engine.pool = pool
-        pool.start_rechecks()
+        # the trusted resolvers: probes and re-checks go through them, taking turns at trusted_rate
+        self.trusted = ResolverPool.fixed(self.config.trusted_resolvers, self.config.trusted_rate)
+
+    def _describe_referee(self) -> str:
+        # e.g. "referee: 4,100 pool failures asked again through the trusted resolvers: 4,050 answered there (the pool
+        # resolver's fault: 3,500 refused, 550 no answer; 3,600 resolvers dropped), 50 failed there too"
+        pool = self.engine.pool
+        answered = sum(pool.faults.values())
+        fault = f" (the pool resolver's fault: {pool.describe_faults()}; {pool.dropped():,} resolvers dropped)" if answered else ""
+        return (f"referee: {self.refereed:,} pool failures asked again through the trusted resolvers: "
+                f"{answered:,} answered there{fault}, {self.refereed - answered:,} failed there too")
 
     def _pool_status(self) -> str:
-        # for the status lines: how many resolvers are taking turns, and how many are benched
+        # for the status lines: how many resolvers are taking turns, and how many the referee has dropped
         pool = self.engine.pool
         if pool is None:
             return ""
-        return f"resolvers: {len(pool.active):,} in use, {pool.benched():,} benched, "
+        return f"resolvers: {len(pool.active):,} in use, {pool.dropped():,} dropped, "
 
     def _parents_to_probe(self, sources: dict[str, NameSource]) -> set[str]:
         parents: set[str] = set()
@@ -406,7 +489,7 @@ class HuginnResolver:
             merged = len(set(merge_wildcards(results.wildcards, parents - results.unknown_parents).values()))
             unknown = f"unknown parents: {len(results.unknown_parents):,}, " if results.unknown_parents else ""
             return (f"{status}: {progress.count()}, wildcards: {merged:,}, {unknown}"
-                    f"{self._pool_status()}{progress.lookups_per_second():.1f} lookups/s, {format_duration(progress.elapsed())}")
+                    f"{self._pool_status()}{progress.pace()}, {format_duration(progress.elapsed())}")
 
         await self._run_phase(queue, self._probe_worker, describe, progress, console, stop, results, pacer, progress, console)
         return items
@@ -442,29 +525,35 @@ class HuginnResolver:
             raise ValueError(f"refusing to resolve {len(outside)} names outside the scope {self.config.scope} (excluded: {self.config.scope_exclude}), for example {outside[:5]}")
 
     async def _worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer, progress: Progress, console: Console,
-                      wildcard_for: dict[str, WildcardParent] | None = None, held: list[PendingName] | None = None) -> None:
+                      wildcard_for: dict[str, WildcardParent] | None = None, held: list[PendingName] | None = None,
+                      to_confirm: list[PendingName] | None = None) -> None:
+        def finish(item: PendingName) -> None:
+            item.done = True
+            progress.done += 1
+
         while True:
             item = await queue.get()
             try:
                 await self._wait_until(item.retry_at)
                 rtypes = list(item.remaining_types)
                 attempt = max(item.remaining_types.values())     # how many times this name failed so far: a retry goes to the next server
-                result = await self._lookup(name=item.name, rtypes=rtypes, pacer=pacer, attempt=attempt)
+                result = await self._lookup(name=item.name, rtypes=rtypes, pacer=pacer, attempt=attempt, trusted=item.confirming)
                 if result.dangling_target is not None:
                     # the rest of the types would get the same NXDOMAIN, so the name is done
                     for record in result.records:
                         if record not in item.records:
                             item.records.append(record)
                     item.dangling_target = result.dangling_target
-                    self._finalize(item=item, results=results, wildcard_for=wildcard_for, held=held)
-                    progress.done += 1
+                    self._finalize(item=item, results=results, wildcard_for=wildcard_for, held=held, to_confirm=to_confirm)
+                    finish(item)
                     continue
                 if result.nxdomain:
                     if not item.answered:
-                        progress.done += 1
+                        self._not_found(item, results, to_confirm)
+                        finish(item)
                         continue
-                    self._finalize(item=item, results=results, wildcard_for=wildcard_for, held=held)
-                    progress.done += 1
+                    self._finalize(item=item, results=results, wildcard_for=wildcard_for, held=held, to_confirm=to_confirm)
+                    finish(item)
                     continue
                 for record in result.records:
                     if record not in item.records:
@@ -485,10 +574,10 @@ class HuginnResolver:
                         item.retry_at = self._cooldown_until(max(item.remaining_types.values(), default=1))
                     queue.put_nowait(item=item)
                 else:
-                    self._finalize(item=item, results=results, wildcard_for=wildcard_for, held=held)
-                    progress.done += 1
+                    self._finalize(item=item, results=results, wildcard_for=wildcard_for, held=held, to_confirm=to_confirm)
+                    finish(item)
             except Exception as e:
-                progress.done += 1      # the name is lost, but the count has to reach the total
+                finish(item)        # the name is lost, but the count has to reach the total
                 console.error(f"worker failed on {item.name}: {e!r}")
             finally:
                 queue.task_done()
@@ -557,7 +646,8 @@ class HuginnResolver:
                 if record not in records:
                     records.append(record)
 
-    async def _lookup(self, name: str, rtypes: list[dns.rdatatype.RdataType], pacer: Pacer | None = None, attempt: int = 0) -> LookupResult:
+    async def _lookup(self, name: str, rtypes: list[dns.rdatatype.RdataType], pacer: Pacer | None = None, attempt: int = 0,
+                      trusted: bool = False) -> LookupResult:
         # asks the types in order through the engine. pacer None means no pacing, for calls outside a run.
         # attempt: how many times this name failed before, so the engine can send a retry to the next server
         records: list[DNSRecord] = []
@@ -566,10 +656,24 @@ class HuginnResolver:
 
         for i, rtype in enumerate(rtypes):
             if pacer is not None:
-                await pacer.wait_turn()
+                started_with = await pacer.wait_turn()
             got_answer = None   # stays None if the lookup is cancelled (the run stopped) or hits a bug: that says nothing about the target
             try:
-                result = await self.engine.query(name, rtype, attempt)
+                pool = self.engine.pool
+                if self.trusted is not None and (trusted or (pool is not None and not pool.active)):
+                    # through the trusted resolvers (probes, re-checks; or everything once the referee has dropped every
+                    # resolver in the pool), taking turns among them. No await between this check and the pool's pick()
+                    # below, so the pool can't empty in between
+                    result = await self.engine.query(name, rtype, server=await self.trusted.pick())
+                else:
+                    result = await self.engine.query(name, rtype, attempt)
+                    if result.outcome in (Outcome.FAILED, Outcome.TIMEOUT) and self.engine.pool is not None and self.trusted is not None:
+                        # a pool resolver failed: that alone says nothing about the target. The referee (a trusted resolver)
+                        # gets the same question; it reaches the target too, so it waits for a turn of its own. From here on
+                        # the lookup is the referee's: its result is used, and it's what the pacer hears
+                        if pacer is not None:
+                            started_with = await pacer.wait_turn()
+                        result = await self._referee(name, rtype, failed=result)
                 if result.outcome == Outcome.NOERROR:
                     # the name exists: with records of this type, or without (a CNAME elsewhere, or "no such record")
                     got_answer = True
@@ -595,8 +699,17 @@ class HuginnResolver:
             finally:
                 # runs on every way out of the try, the early NXDOMAIN return included. NXDOMAIN is an answer too
                 if pacer is not None and got_answer is not None:
-                    pacer.record(got_answer)
+                    pacer.record(got_answer, started_with)
         return LookupResult(nxdomain=False, records=records, answered_types=answered_types, failed_types=failed_types)
+
+    async def _referee(self, name: str, rtype: dns.rdatatype.RdataType, failed: EngineResult) -> EngineResult:
+        # asks a trusted resolver what a pool resolver failed to answer (failed). If it answers, the failure was the pool
+        # resolver's, and the pool hears so (at_fault); if it fails too, the target (or the way to it) is the likely cause
+        result = await self.engine.query(name, rtype, server=await self.trusted.pick())
+        self.refereed += 1
+        if result.outcome in (Outcome.NOERROR, Outcome.NXDOMAIN):
+            self.engine.pool.at_fault(failed)
+        return result
 
     @staticmethod
     def _chain_end(name: str, records: list[DNSRecord]) -> str | None:
@@ -611,15 +724,41 @@ class HuginnResolver:
             seen.add(current)
         return current
 
+    def _not_found(self, item: PendingName, results: ResolverResult, to_confirm: list[PendingName] | None) -> None:
+        # NXDOMAIN, with nothing answered before. Generated and inferred names are simply dropped; a known name is gone,
+        # but with a pool only once the trusted resolvers agree
+        if item.confirming:
+            if item.source == NameSource.INPUT:
+                results.gone.append(item.name)
+            else:
+                # the pool said it exists, the trusted resolvers say it doesn't: there's no telling which one is right
+                results.unverified.append(ResolvedDomain(name=item.name, source=item.source, records=item.claimed_records))
+            return
+        if item.source == NameSource.INPUT:
+            if to_confirm is not None:
+                to_confirm.append(item)
+            else:
+                results.gone.append(item.name)
+
     def _finalize(self, item: PendingName, results: ResolverResult, wildcard_for: dict[str, WildcardParent] | None = None,
-                  held: list[PendingName] | None = None) -> None:
+                  held: list[PendingName] | None = None, to_confirm: list[PendingName] | None = None) -> None:
         # wildcard_for maps every wildcard parent to the merged entry it belongs to; without it, results.wildcards is used as is.
-        # held collects names whose parent is unknown, to be decided after the re-probe; without it, they go to unverified
+        # held collects names whose parent is unknown, to be decided after the re-probe; without it, they go to unverified.
+        # to_confirm (with a pool): positives, and known names the pool couldn't answer for, wait for the trusted resolvers
         wildcards = results.wildcards if wildcard_for is None else wildcard_for
         ips = set()
         for record in item.records:
             if record.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA):
                 ips.add(record.value)
+        exists = item.dangling_target is not None or item.answered
+        if item.confirming and not exists:
+            # the trusted resolvers never answered: a known name keeps their failures, a positive from the pool stays unverified
+            if item.source == NameSource.INPUT:
+                for fail, count in item.given_up.items():
+                    results.failed.append(FailedQuery(name=item.name, source=item.source, rtype=fail, fails=count))
+            else:
+                results.unverified.append(ResolvedDomain(name=item.name, source=item.source, records=item.claimed_records))
+            return
         unverified = False
         # a wildcard never answers for a name that exists, so only generated names can be wildcard answers
         if item.source == NameSource.GENERATED and (ips or item.dangling_target is not None):
@@ -635,6 +774,10 @@ class HuginnResolver:
                     # compared against the merged entry, counted on the name's own parent (added up in collapse_wildcards)
                     results.wildcards[parent].rejected += 1
                     return
+        if to_confirm is not None and not item.confirming and not unverified and \
+                (exists or (item.source == NameSource.INPUT and item.given_up)):
+            to_confirm.append(item)
+            return
         if unverified:
             # a dangling name under an unknown parent too: its records hold the chain
             results.unverified.append(ResolvedDomain(name=item.name, source=item.source, records=item.records))
@@ -662,7 +805,8 @@ class HuginnResolver:
         answered = False
         probe_types = [probe_type for probe_type in self.rtypes if probe_type in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA)]
         for probe_name in probe_names:
-            result = await self._lookup(probe_name, probe_types, pacer, attempt=attempt)
+            # with a resolver pool, probes go through the trusted resolvers: a lying resolver could otherwise fake a wildcard
+            result = await self._lookup(probe_name, probe_types, pacer, attempt=attempt, trusted=True)
             for record in result.records:
                 if record.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA):
                     ips.add(record.value)

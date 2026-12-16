@@ -35,10 +35,11 @@ def start_times(pacer, clock, count):
 
 
 def feed(pacer, answered, unanswered):
+    # lookups that started at the current rate
     for _ in range(answered):
-        pacer.record(True)
+        pacer.record(True, pacer.rate_changes)
     for _ in range(unanswered):
-        pacer.record(False)
+        pacer.record(False, pacer.rate_changes)
 
 
 def test_the_first_lookup_starts_straight_away():
@@ -175,6 +176,76 @@ def test_the_pacer_counts_finished_lookups():
     pacer, _ = make_pacer()
     feed(pacer, 3, 2)
     assert pacer.lookups == 5
+    assert pacer.unanswered == 2
+
+
+def test_unanswered_lookups_started_before_a_change_still_count_for_the_status_line():
+    pacer, _ = make_pacer(max_rate=50)
+    feed(pacer, 0, PACE_WINDOW)                 # 50 -> 25
+    pacer.record(False, 0)
+    assert (pacer.lookups, pacer.unanswered) == (PACE_WINDOW + 1, PACE_WINDOW + 1)
+
+
+# --- lookups started before a rate change ---
+
+def test_wait_turn_hands_out_the_number_of_rate_changes_so_far():
+    pacer, clock = make_pacer(max_rate=50)
+    assert asyncio.run(pacer.wait_turn()) == 0
+    feed(pacer, 0, PACE_WINDOW)                 # 50 -> 25
+    feed(pacer, PACE_WINDOW, 0)                 # 25 -> 30
+    assert pacer.rate_changes == 2
+    assert asyncio.run(pacer.wait_turn()) == 2
+
+
+def test_lookups_started_before_a_rate_change_are_not_judged_again():
+    # the timeouts of lookups still in flight when the rate was halved arrive after it: they don't halve it a second time
+    messages = []
+    pacer, _ = make_pacer(max_rate=50, messages=messages)
+    feed(pacer, 0, PACE_WINDOW)                 # 50 -> 25: rate_changes is now 1
+    for _ in range(PACE_WINDOW):
+        pacer.record(False, 0)                  # started at 50/s, finished after the change
+    assert pacer.rate == 25 and len(messages) == 1
+    assert pacer.window == []
+    assert pacer.lookups == 2 * PACE_WINDOW     # still counted for the status line
+
+
+def test_lookups_started_after_the_change_are_judged():
+    pacer, _ = make_pacer(max_rate=50)
+    feed(pacer, 0, PACE_WINDOW)                 # 50 -> 25
+    for _ in range(PACE_WINDOW):
+        pacer.record(False, 1)
+    assert pacer.rate == 12.5
+
+
+def test_a_decision_without_a_change_keeps_counting_earlier_lookups():
+    # only a rate change makes earlier lookups stale: a window that changed nothing was about the same rate
+    pacer, _ = make_pacer(max_rate=50)
+    pacer.rate = 25
+    feed(pacer, PACE_WINDOW - 10, 10)           # between the shares: no change
+    assert pacer.rate_changes == 0
+    for _ in range(PACE_WINDOW):
+        pacer.record(False, 0)
+    assert pacer.rate == 12.5
+
+
+# --- where the run is, in the messages ---
+
+def test_rate_changes_say_where_the_run_is():
+    messages = []
+    pacer, _ = make_pacer(max_rate=50, messages=messages)
+    pacer.context = lambda: "resolving 2m31s, 1,204/13,230"
+    feed(pacer, 0, PACE_WINDOW)
+    feed(pacer, PACE_WINDOW, 0)
+    assert messages == ["slowing down (resolving 2m31s, 1,204/13,230): 50 -> 25 lookups/s (100% of the last 100 lookups got no answer)",
+                        "speeding up (resolving 2m31s, 1,204/13,230): 25 -> 30 lookups/s (0% of the last 100 lookups got no answer)"]
+
+
+def test_an_empty_context_leaves_the_message_as_it_was():
+    messages = []
+    pacer, _ = make_pacer(max_rate=50, messages=messages)
+    pacer.context = lambda: ""
+    feed(pacer, 0, PACE_WINDOW)
+    assert messages == ["slowing down: 50 -> 25 lookups/s (100% of the last 100 lookups got no answer)"]
 
 
 # --- stalling ---
@@ -196,6 +267,14 @@ def test_no_answers_at_the_minimum_rate_is_a_stall():
     feed(pacer, 0, PACE_WINDOW)     # still nothing, and it can't slow down any more
     assert pacer.stalled
     assert stalls == ["stalled: 100% of the last 100 lookups got no answer, even at the minimum rate of 1 lookups/s"]
+
+
+def test_a_stall_says_where_the_run_is():
+    pacer, stalls = make_stalling_pacer()
+    pacer.context = lambda: "resolving 9m02s, 500/900"
+    feed(pacer, 0, PACE_WINDOW)
+    feed(pacer, 0, PACE_WINDOW)
+    assert stalls == ["stalled (resolving 9m02s, 500/900): 100% of the last 100 lookups got no answer, even at the minimum rate of 1 lookups/s"]
 
 
 def test_exactly_the_stall_share_at_the_minimum_is_a_stall():

@@ -11,7 +11,11 @@
 #   then the record type (2 bytes) and class (2 bytes, 1 = IN, the internet).
 from dataclasses import dataclass
 import struct
+import dns.edns
+import dns.exception
 import dns.message
+import dns.name
+import dns.rdatatype
 
 HEADER = struct.Struct("!HHHHHH")   # six unsigned 16-bit numbers, big-endian ("network order")
 HEADER_SIZE = HEADER.size           # 12
@@ -19,14 +23,25 @@ HEADER_SIZE = HEADER.size           # 12
 FLAG_QR = 0x8000
 FLAG_TC = 0x0200
 FLAG_RD = 0x0100
+FLAG_RA = 0x0080            # "recursion available": the server looks names up for others (a resolver, not only a zone's server)
 OPCODE_MASK = 0x7800
 RCODE_MASK = 0x000F
 
 RCODE_NOERROR = 0
 RCODE_SERVFAIL = 2
 RCODE_NXDOMAIN = 3
+RCODE_REFUSED = 5
 
 CLASS_IN = 1
+TYPE_OPT = 41
+TYPE_NXNAME = 128           # compact denial (RFC 9824): in an NSEC's type list, "this name doesn't exist"
+
+# EDNS: an extra record (OPT) at the end of every query. It says answers may be up to EDNS_PAYLOAD bytes over UDP (instead
+# of 512), and its DO bit ("DNSSEC OK") asks for DNSSEC records, which is the only way to see compact denial (see below).
+# 1,232 bytes is the DNS Flag Day 2020 value: big enough for those proofs, small enough to avoid fragmented UDP
+EDNS_PAYLOAD = 1232
+EDNS_DO = 0x8000
+OPT_RECORD = b"\x00" + struct.pack("!HHIH", TYPE_OPT, EDNS_PAYLOAD, EDNS_DO, 0)   # root name, type, payload, flags (DO), no data
 MAX_LABEL_LENGTH = 63       # a length byte above 63 would mean something else (a compression pointer starts with 0b11)
 MAX_NAME_LENGTH = 255       # the whole name on the wire, length bytes and the final 0 included
 
@@ -50,10 +65,11 @@ def encode_question(name: str, rtype: int) -> bytes:
 
 
 def encode_query(query_id: int, question: bytes) -> bytes:
-    # a complete query: a header asking for recursion (RD), with one question. The same bytes dnspython's resolver sends
+    # a complete query: a header asking for recursion (RD), one question, and the EDNS record with DO set (one "additional"
+    # record). The same bytes as dnspython's make_query(name, type, want_dnssec=True)
     if not 0 <= query_id <= 0xFFFF:
         raise ValueError(f"query ID {query_id} doesn't fit in 16 bits")
-    return HEADER.pack(query_id, FLAG_RD, 1, 0, 0, 0) + question
+    return HEADER.pack(query_id, FLAG_RD, 1, 0, 0, 1) + question + OPT_RECORD
 
 
 @dataclass(frozen=True)
@@ -62,6 +78,7 @@ class Header:
     is_response: bool
     opcode: int
     truncated: bool         # TC: the answer didn't fit in the UDP packet; asking again over TCP gives the whole answer
+    recursion_available: bool   # RA: off means a server that only answers for its own zones, not a resolver
     rcode: int
     question_count: int
     answer_count: int
@@ -75,7 +92,7 @@ def read_header(packet: bytes) -> Header | None:
         return None
     query_id, flags, questions, answers, authority, additional = HEADER.unpack_from(packet)
     return Header(query_id=query_id, is_response=bool(flags & FLAG_QR), opcode=(flags & OPCODE_MASK) >> 11,
-                  truncated=bool(flags & FLAG_TC), rcode=flags & RCODE_MASK, question_count=questions,
+                  truncated=bool(flags & FLAG_TC), recursion_available=bool(flags & FLAG_RA), rcode=flags & RCODE_MASK, question_count=questions,
                   answer_count=answers, authority_count=authority, additional_count=additional)
 
 
@@ -98,6 +115,55 @@ def is_plain_nxdomain(header: Header) -> bool:
     # the common case in a scan: the name doesn't exist and there's nothing else in the answer, so no parsing is needed.
     # NXDOMAIN *with* answer records is a CNAME chain into a name that doesn't exist (a dangling CNAME): that one is parsed
     return header.rcode == RCODE_NXDOMAIN and header.answer_count == 0
+
+
+def _nsec_types(rdata) -> set[int]:
+    # the record types an NSEC lists: windows of 256 types, each a bitmap where bit n of byte b means type window*256 + b*8 + n
+    types = set()
+    for window, bitmap in rdata.windows:
+        for index, byte in enumerate(bitmap):
+            for bit in range(8):
+                if byte & (0x80 >> bit):
+                    types.add(window * 256 + index * 8 + bit)
+    return types
+
+
+def compact_denial(message: dns.message.Message, name: str, rtype: int) -> bool:
+    # Compact denial of existence (RFC 9824), used by Cloudflare's nameservers and others: for a name that doesn't exist the
+    # zone answers NOERROR (not NXDOMAIN) with an NSEC record for that name whose type list has NXNAME. Resolvers pass that
+    # on as "NOERROR without records", so without this check a non-existent name looks like one that exists without an
+    # address. True when the answer has no record of the asked type and there's such an NSEC for the name, or for the end
+    # of its CNAME chain (then the chain points at nothing: a dangling CNAME)
+    target = dns.name.from_text(name)
+    aliases = {rrset.name: rrset[0].target for rrset in message.answer if rrset.rdtype == dns.rdatatype.CNAME and len(rrset)}
+    seen = {target}
+    while target in aliases and aliases[target] not in seen:
+        target = aliases[target]
+        seen.add(target)
+    if any(rrset.name == target and rrset.rdtype == rtype for rrset in message.answer):
+        return False
+    return any(rrset.rdtype == dns.rdatatype.NSEC and rrset.name == target and TYPE_NXNAME in _nsec_types(rdata)
+               for rrset in message.authority for rdata in rrset)
+
+
+def extended_error(packet: bytes) -> int | None:
+    # the Extended DNS Error code (RFC 8914) an answer carries: a reason a resolver may attach to an error, e.g. 15 Blocked
+    # or 22 No Reachable Authority. None without one, or if the answer can't be read. Needs a full parse, so the engine
+    # only reads it for error answers
+    try:
+        message = parse(packet)
+    except dns.exception.DNSException:
+        return None
+    for option in message.options:
+        if option.otype == dns.edns.OptionType.EDE:
+            return int(option.code)
+    return None
+
+
+def extended_error_name(code: int) -> str:
+    # for the summaries: 15 -> "blocked", 22 -> "no reachable authority"; a code dnspython doesn't know -> "code 99"
+    name = dns.edns.EDECode(code).name      # dnspython names a code it doesn't know by its number
+    return f"code {code}" if name.isdigit() else name.lower().replace("_", " ")
 
 
 def parse(packet: bytes) -> dns.message.Message:

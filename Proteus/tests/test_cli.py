@@ -43,6 +43,7 @@ INT_FLAGS = [
     ("--wildcard-probes", "wildcard_probes"),
     ("--wildcard-probe-length", "wildcard_probe_length"),
     ("--per-resolver-rate", "per_resolver_rate"),
+    ("--trusted-rate", "trusted_rate"),
 ]
 
 # Every setting that takes a number with a fraction (seconds).
@@ -53,6 +54,7 @@ FLOAT_FLAGS = [
 # Every setting that takes one or more values.
 LIST_FLAGS = [
     ("--resolver-rtypes", "resolver_rtypes"),
+    ("--trusted-resolvers", "trusted_resolvers"),
     ("--scope", "scope"),
     ("--scope-exclude", "scope_exclude"),
 ]

@@ -7,6 +7,8 @@
 # The stub answers like a zone where (almost) nothing exists, which is what a real scan looks like. By the first label:
 #   - "hit-...": an A record (192.0.2.1), no AAAA;
 #   - "fail-...": SERVFAIL;
+#   - "refused-...": REFUSED, with the reason "Blocked" (an Extended DNS Error, code 15);
+#   - "noauth-...": SERVFAIL, with the reason "No Reachable Authority" (code 22);
 #   - "dangle-...": a CNAME to gone.test, which doesn't exist (NXDOMAIN with the chain: a dangling CNAME);
 #   - "big-...": over UDP an empty answer with TC (truncated) set, over TCP the A record, like an answer too big for UDP;
 #   - "forge-...": first a forged answer (the right ID, another question), then the real NXDOMAIN 50 ms later;
@@ -14,7 +16,14 @@
 #   - everything else: NXDOMAIN.
 # It can also drop a share of the UDP queries (loss) and wait before answering (delay), to imitate a real network,
 # and behave like a bad public resolver: "hijack" answers 198.51.100.7 for names that don't exist (NXDOMAIN hijacking),
-# "wrong_known" gives one.one.one.one a wrong address.
+# "wrong_known" gives one.one.one.one a wrong address, and "liar" passes both canaries but lies about some names: an
+# address for "lie-..." names (which don't exist) and NXDOMAIN for "hit-..." names (which do). "not_recursive" acts like a
+# server that only answers for its own zones: RA off, and an empty NOERROR (a referral) for everything. "refuse_target"
+# passes both canaries (one.one.one.one, and a made-up name right under example.com) but refuses everything else with the
+# reason "Blocked", like a resolver that filters the target's domain. "compact" answers
+# like a resolver in front of Cloudflare's nameservers (compact denial of existence, RFC 9824): a name that doesn't exist
+# gets NOERROR, and only when the query asks for DNSSEC records (DO) an NSEC for that name listing NXNAME; "txt-..." exists
+# without an address (its NSEC lists TXT); "dangle-..." is a CNAME to gone.compact.test, denied the same way.
 # It listens on UDP and TCP, on the same port number.
 from dataclasses import dataclass
 from Huginn.HuginnConfig import HuginnConfig
@@ -29,7 +38,7 @@ import random
 import socket
 import struct
 import time
-import dns.asyncresolver, dns.exception, dns.resolver
+import dns.asyncresolver, dns.exception, dns.flags, dns.message, dns.name, dns.rdatatype, dns.resolver, dns.rrset
 
 HIT_PREFIX = "hit-"         # the wildcard probes use only letters and digits, so a probe never looks like any of these
 HIT_IP = bytes([192, 0, 2, 1])
@@ -40,12 +49,17 @@ TYPE_A = 1
 TYPE_CNAME = 5
 FLAGS_ANSWER = 0x8180       # QR (this is a response), RD (copied from the query), RA; rcode 0 (NOERROR)
 FLAG_TC = 0x0200
+FLAG_RA = 0x0080
 RCODE_SERVFAIL = 2
 RCODE_NXDOMAIN = 3
+RCODE_REFUSED = 5
+EDE_BLOCKED = 15
+EDE_NO_REACHABLE_AUTHORITY = 22
 FORGE_GAP = 0.05            # how long after the forged answer the real one follows
 KNOWN_NAME_IPS = [bytes([1, 1, 1, 1]), bytes([1, 0, 0, 1])]     # one.one.one.one
 HIJACK_IP = bytes([198, 51, 100, 7])
 WRONG_KNOWN_IP = bytes([203, 0, 113, 9])
+LIAR_IP = bytes([198, 51, 100, 66])
 
 
 # --- the stub server ---
@@ -80,8 +94,17 @@ def build_response(query: bytes, over_tcp: bool = False, behaviour: str = "hones
     query_id, flags, first_label, question, query_type = split
     response_flags = FLAGS_ANSWER | (flags & 0x0100)
 
-    def header(rcode=0, answers=0, extra_flags=0):
-        return struct.pack("!HHHHHH", query_id, response_flags | extra_flags | rcode, 1, answers, 0, 0)
+    def header(rcode=0, answers=0, extra_flags=0, additional=0):
+        return struct.pack("!HHHHHH", query_id, response_flags | extra_flags | rcode, 1, answers, 0, additional)
+
+    def error_with_reason(rcode, ede_code):
+        # an OPT record (EDNS) holding one option: an Extended DNS Error (option 15) with its info code and no text
+        option = struct.pack("!HHH", 15, 2, ede_code)
+        opt = b"\x00" + struct.pack("!HHIH", 41, 1232, 0, len(option)) + option
+        return header(rcode=rcode, additional=1) + question + opt
+
+    if behaviour == "not_recursive":
+        return struct.pack("!HHHHHH", query_id, (response_flags & ~FLAG_RA), 1, 0, 0, 0) + question
 
     def a_record(ip=HIT_IP):
         # 0xC00C: a pointer to the name at byte 12 (in the question), so the name isn't written twice
@@ -93,12 +116,22 @@ def build_response(query: bytes, over_tcp: bool = False, behaviour: str = "hones
         ips = [WRONG_KNOWN_IP] if behaviour == "wrong_known" else KNOWN_NAME_IPS
         return header(answers=len(ips)) + question + b"".join(a_record(ip) for ip in ips)
 
+    if behaviour == "refuse_target" and question[:-4] != bytes([len(first_label)]) + first_label + _name_bytes("example.com"):
+        return error_with_reason(RCODE_REFUSED, EDE_BLOCKED)
+    if behaviour == "liar" and first_label.startswith(b"lie-"):
+        return header(answers=1) + question + a_record(LIAR_IP) if query_type == TYPE_A else header() + question
+    if behaviour == "liar" and first_label.startswith(HIT_PREFIX.encode()):
+        return header(rcode=RCODE_NXDOMAIN) + question
     if first_label.startswith(HIT_PREFIX.encode()):
         if query_type == TYPE_A:
             return header(answers=1) + question + a_record()
         return header() + question      # exists, but no such record
     if first_label.startswith(b"fail-"):
         return header(rcode=RCODE_SERVFAIL) + question
+    if first_label.startswith(b"refused-"):
+        return error_with_reason(RCODE_REFUSED, EDE_BLOCKED)
+    if first_label.startswith(b"noauth-"):
+        return error_with_reason(RCODE_SERVFAIL, EDE_NO_REACHABLE_AUTHORITY)
     if first_label.startswith(b"dangle-"):
         target = _name_bytes(DANGLING_TARGET)
         cname = b"\xc0\x0c" + struct.pack("!HHIH", TYPE_CNAME, 1, 60, len(target)) + target
@@ -111,6 +144,41 @@ def build_response(query: bytes, over_tcp: bool = False, behaviour: str = "hones
         # what an NXDOMAIN-hijacking resolver does: an address (often an ad or search page) instead of "doesn't exist"
         return header(answers=1) + question + a_record(HIJACK_IP) if query_type == TYPE_A else header() + question
     return header(rcode=RCODE_NXDOMAIN) + question
+
+
+def build_compact_response(query: bytes) -> bytes | None:
+    # built with dnspython: this behaviour is for tests, not for speed
+    try:
+        message = dns.message.from_wire(query)
+    except dns.exception.DNSException:
+        return None
+    question = message.question[0]
+    name, rtype = question.name, question.rdtype
+    response = dns.message.make_response(message, recursion_available=True)
+    wants_proof = bool(message.ednsflags & dns.flags.DO)
+    first = name.labels[0]
+
+    def nsec(owner, *types):
+        if wants_proof:
+            response.authority.append(dns.rrset.from_text(owner, 60, "IN", "NSEC", f"\\000.{owner.to_text()} {' '.join(types)}"))
+
+    if name.to_text() == "one.one.one.one.":
+        if rtype == dns.rdatatype.A:
+            response.answer.append(dns.rrset.from_text(name, 60, "IN", "A", "1.1.1.1", "1.0.0.1"))
+    elif first.startswith(HIT_PREFIX.encode()):
+        if rtype == dns.rdatatype.A:
+            response.answer.append(dns.rrset.from_text(name, 60, "IN", "A", "192.0.2.1"))
+        else:
+            nsec(name, "A", "RRSIG", "NSEC")                    # exists, just not with this type
+    elif first.startswith(b"txt-"):
+        nsec(name, "TXT", "RRSIG", "NSEC")                      # exists without an address
+    elif first.startswith(b"dangle-"):
+        target = dns.name.from_text("gone.compact.test")
+        response.answer.append(dns.rrset.from_text(name, 60, "IN", "CNAME", target.to_text()))
+        nsec(target, "RRSIG", "NSEC", "NXNAME")                 # the end of the chain doesn't exist
+    else:
+        nsec(name, "RRSIG", "NSEC", "NXNAME")                   # doesn't exist, said the compact way
+    return response.to_wire()
 
 
 def build_forgery(query: bytes) -> bytes | None:
@@ -139,7 +207,7 @@ class _StubProtocol(asyncio.DatagramProtocol):
 
     def datagram_received(self, data, addr):
         self.counts["received"] += 1
-        response = build_response(data, behaviour=self.behaviour)
+        response = build_compact_response(data) if self.behaviour == "compact" else build_response(data, behaviour=self.behaviour)
         if response is None or self.random.random() < self.loss:
             self.counts["dropped"] += 1
             return
@@ -160,7 +228,7 @@ class _StubProtocol(asyncio.DatagramProtocol):
             length = struct.unpack("!H", await reader.readexactly(2))[0]
             query = await reader.readexactly(length)
             self.counts["tcp"] += 1
-            response = build_response(query, over_tcp=True, behaviour=self.behaviour)
+            response = build_compact_response(query) if self.behaviour == "compact" else build_response(query, over_tcp=True, behaviour=self.behaviour)
             if response is not None:
                 writer.write(struct.pack("!H", len(response)) + response)
                 await writer.drain()

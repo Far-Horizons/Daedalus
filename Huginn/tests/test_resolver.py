@@ -1,4 +1,5 @@
 import asyncio
+import re
 import time
 import pytest
 import dns.message
@@ -157,12 +158,15 @@ class FakeEngine:
         self.attempt_hints = []
         self.asked_at = []
         self.pool = None        # like the real engine without a resolver list
+        self.servers_asked = []     # (name, type, server): server is None unless a named (trusted) resolver was asked
+        self.trusted_plan = {}      # name -> {type: outcome}, what the trusted resolvers say where it differs from the plan
 
-    async def query(self, name, rtype, attempt=0):
+    async def query(self, name, rtype, attempt=0, server=None):
         rtype = dns.rdatatype.to_text(rtype) if isinstance(rtype, dns.rdatatype.RdataType) else rtype
         self.asked.append((name, rtype))
         self.attempt_hints.append((name, rtype, attempt))
         self.asked_at.append((name, rtype, time.monotonic()))
+        self.servers_asked.append((name, rtype, server))
         attempt = self.attempts.get((name, rtype), 0)
         self.attempts[(name, rtype)] = attempt + 1
         self.in_flight += 1
@@ -170,7 +174,7 @@ class FakeEngine:
         try:
             if self.delay:
                 await asyncio.sleep(self.delay)
-            kinds = self.kinds_for(name)
+            kinds = self.trusted_plan[name] if server is not None and name in self.trusted_plan else self.kinds_for(name)
             if rtype not in kinds:
                 raise AssertionError(f"{rtype} for {name} should not have been asked")
             kind = kinds[rtype]
@@ -1548,11 +1552,11 @@ class RecordingPacer(Pacer):
 
     async def wait_turn(self):
         self.turns += 1
-        await super().wait_turn()
+        return await super().wait_turn()
 
-    def record(self, got_answer):
+    def record(self, got_answer, started_with):
         self.outcomes.append(got_answer)
-        super().record(got_answer)
+        super().record(got_answer, started_with)
 
 
 @pytest.fixture
@@ -1595,11 +1599,41 @@ def test_each_run_gets_a_fresh_pacer(recording_pacer):
     assert len(recording_pacer) == 2
 
 
+def test_the_pacer_is_told_which_phase_is_running(recording_pacer):
+    resolver = make_resolver(all_hit(["a.example.com", "b.example.com"]))
+    resolver.resolve_all(["a.example.com", "b.example.com"])
+    # after the run the last phase is still the current one: resolving, both names done
+    assert recording_pacer[0].context() == "resolving 0m00s, 2/2"
+
+
+class RateChangingEngine:
+    """Changes the pacer's rate while a lookup is out, like a decision made on other lookups in the meantime."""
+    pool = None
+
+    def __init__(self, pacer):
+        self.pacer = pacer
+
+    async def query(self, name, rtype, attempt=0, server=None):
+        self.pacer.rate_changes += 1
+        return EngineResult(Outcome.TIMEOUT, None, "192.0.2.53")
+
+
+def test_a_lookup_out_during_a_rate_change_is_not_judged():
+    resolver = make_resolver({})
+    pacer = RecordingPacer(10, 1, report=lambda message: None)
+    resolver.engine = RateChangingEngine(pacer)
+    asyncio.run(resolver._lookup("a.example.com", [A], pacer))
+    assert pacer.outcomes == [False]        # handed to the pacer ...
+    assert pacer.window == []               # ... which knew it started before the change
+    assert pacer.lookups == 1
+
+
 def test_a_run_full_of_timeouts_slows_down_and_says_so(capsys):
     names = [f"n{i}.example.com" for i in range(PACE_WINDOW)]
     resolver = make_resolver({name: {"A": "timeout", "AAAA": "timeout"} for name in names}, wildcard_detection=False)
     resolver.resolve_all(names)
-    assert "slowing down: 1e+06 -> 5e+05 lookups/s" in capsys.readouterr().err
+    # with the phase, how long it has run and how many names are done
+    assert re.search(r"^slowing down \(resolving \dm\d\ds, \d+/100\): 1e\+06 -> 5e\+05 lookups/s", capsys.readouterr().err, re.MULTILINE)
 
 
 def test_a_lookup_outside_a_run_is_not_paced():
@@ -1629,6 +1663,7 @@ def test_each_phase_ends_with_its_final_status_line(capsys):
     assert probing[-1].startswith("probing parents: 2/2 (100%), wildcards: 0, ")
     assert resolving[-1].startswith("resolving names: 3/3 (100%), resolved: 1, without IP: 1, dangling: 0, failed: 0, ")
     assert lines.index(probing[-1]) < lines.index(resolving[-1])
+    assert ", no answer: 0%, " in probing[-1] and ", no answer: 0%, " in resolving[-1]
 
 
 def test_the_run_ends_with_a_summary(capsys):
@@ -1658,9 +1693,9 @@ class ClockedResolver(FakeEngine):
     def clock(self):
         return self.now
 
-    async def query(self, name, rtype, attempt=0):
+    async def query(self, name, rtype, attempt=0, server=None):
         self.now += 5 if name in self.plan else 60
-        return await super().query(name, rtype, attempt)
+        return await super().query(name, rtype, attempt, server)
 
 
 def test_each_phase_has_its_own_timer(capsys):
@@ -1680,7 +1715,7 @@ def test_each_phase_has_its_own_timer(capsys):
 
 def test_progress_elapsed_stops_when_the_phase_finishes():
     clock = StepClock()
-    progress = Progress(total=1, pacer=SimpleNamespace(lookups=0), clock=clock)
+    progress = Progress(total=1, pacer=SimpleNamespace(lookups=0, unanswered=0), clock=clock)
     clock.now += 90
     assert progress.elapsed() == 90
     progress.finish()
@@ -1690,14 +1725,27 @@ def test_progress_elapsed_stops_when_the_phase_finishes():
 
 def test_phase_times_are_listed_in_order():
     clock = StepClock()
-    probing = Progress(total=1, pacer=SimpleNamespace(lookups=0), clock=clock)
+    probing = Progress(total=1, pacer=SimpleNamespace(lookups=0, unanswered=0), clock=clock)
     clock.now += 511
     probing.finish()
-    resolving = Progress(total=1, pacer=SimpleNamespace(lookups=0), clock=clock)
+    resolving = Progress(total=1, pacer=SimpleNamespace(lookups=0, unanswered=0), clock=clock)
     clock.now += 1583
     resolving.finish()
     assert describe_phase_times([("wildcard probing", probing), ("resolving", resolving)]) == "8m31s wildcard probing, 26m23s resolving"
     assert describe_phase_times([("resolving", resolving)]) == "26m23s resolving"
+
+
+def test_the_moment_is_the_latest_phase_with_its_time_and_count():
+    from Huginn.HuginnResolver import describe_moment
+    clock = StepClock()
+    probing = Progress(total=2_336, pacer=SimpleNamespace(lookups=0, unanswered=0), clock=clock)
+    clock.now += 172
+    probing.finish()
+    resolving = Progress(total=13_230, pacer=SimpleNamespace(lookups=0, unanswered=0), clock=clock)
+    resolving.done = 1_204
+    clock.now += 151
+    assert describe_moment([("wildcard probing", probing), ("resolving", resolving)]) == "resolving 2m31s, 1,204/13,230"
+    assert describe_moment([]) == ""
 
 
 def test_a_status_line_appears_every_interval(capsys, monkeypatch):
@@ -1752,7 +1800,7 @@ class StepClock:
 def test_progress_measures_lookups_per_second_since_the_last_line():
     # Progress only reads pacer.lookups, so a stand-in object is enough
     clock = StepClock()
-    pacer = SimpleNamespace(lookups=0)
+    pacer = SimpleNamespace(lookups=0, unanswered=0)
     progress = Progress(total=10, pacer=pacer, clock=clock)
     clock.now += 2
     pacer.lookups += 30
@@ -1760,6 +1808,20 @@ def test_progress_measures_lookups_per_second_since_the_last_line():
     clock.now += 5
     pacer.lookups += 10
     assert progress.lookups_per_second() == 2
+
+
+def test_the_pace_shows_the_share_without_an_answer_since_the_last_line():
+    clock = StepClock()
+    pacer = SimpleNamespace(lookups=0, unanswered=0)
+    progress = Progress(total=10, pacer=pacer, clock=clock)
+    clock.now += 2
+    pacer.lookups, pacer.unanswered = 100, 25
+    assert progress.pace() == "50.0 lookups/s, no answer: 25%"
+    clock.now += 5
+    pacer.lookups, pacer.unanswered = 110, 26         # 10 more, 1 of them unanswered
+    assert progress.pace() == "2.0 lookups/s, no answer: 10%"
+    clock.now += 5
+    assert progress.pace() == "0.0 lookups/s, no answer: -"      # nothing finished in between
 
 
 @pytest.mark.parametrize("done, total, shown", [
@@ -1770,7 +1832,7 @@ def test_progress_measures_lookups_per_second_since_the_last_line():
     (0, 0, "0/0 (100%)"),                   # nothing to do is done, and no division by zero
 ])
 def test_progress_count_shows_the_percentage(done, total, shown):
-    progress = Progress(total=total, pacer=SimpleNamespace(lookups=0), clock=StepClock())
+    progress = Progress(total=total, pacer=SimpleNamespace(lookups=0, unanswered=0), clock=StepClock())
     progress.done = done
     assert progress.count() == shown
 
@@ -1787,7 +1849,7 @@ def test_the_percentage_goes_up_on_the_status_lines(capsys, monkeypatch):
 
 
 def test_progress_rate_without_time_passing_is_zero():
-    assert Progress(total=1, pacer=SimpleNamespace(lookups=0), clock=StepClock()).lookups_per_second() == 0.0
+    assert Progress(total=1, pacer=SimpleNamespace(lookups=0, unanswered=0), clock=StepClock()).lookups_per_second() == 0.0
 
 
 def test_silent_prints_nothing_for_a_normal_run(capsys):
@@ -1843,9 +1905,9 @@ def instant_pacer(monkeypatch):
 class YieldingResolver(FakeEngine):
     """A FakeEngine whose answers hand control back to the event loop first, like real network I/O does."""
 
-    async def query(self, name, rtype, attempt=0):
+    async def query(self, name, rtype, attempt=0, server=None):
         await asyncio.sleep(0)
-        return await super().query(name, rtype, attempt)
+        return await super().query(name, rtype, attempt, server)
 
 
 def make_yielding_resolver(plan, **settings):
@@ -1878,7 +1940,8 @@ def test_a_target_that_stops_answering_stops_the_run(instant_pacer, capsys):
     assert result.unchecked == len(names) - checked
     assert len(resolver.engine.asked) < len(names)      # the rest was never sent
     err = capsys.readouterr().err
-    assert "stalled: 100% of the last 100 lookups got no answer, even at the minimum rate of 1 lookups/s; stopping and saving what was found so far" in err
+    assert re.search(r"^stalled \(resolving \dm\d\ds, \d+/300\): 100% of the last 100 lookups got no answer, even at the minimum rate "
+                     r"of 1 lookups/s; stopping and saving what was found so far$", err, re.MULTILINE)
     assert f"stopped (stalled) after 0m00s (0m00s resolving): {checked} of 300 names checked, {300 - checked} not checked; 0 resolved" in err
 
 
@@ -1909,7 +1972,7 @@ def test_the_stall_message_shows_even_when_silent(instant_pacer, capsys):
     names = [f"n{i}.example.com" for i in range(300)]
     make_yielding_resolver(all_timeouts(names), silent=True, **STALL_SETTINGS).resolve_all(names)
     lines = capsys.readouterr().err.splitlines()
-    assert len(lines) == 1 and lines[0].startswith("stalled: ")
+    assert len(lines) == 1 and lines[0].startswith("stalled (resolving ")
 
 
 class SafetyNet(Exception):
@@ -1935,10 +1998,10 @@ class SignallingResolver(YieldingResolver):
         self.send = send
         self.at = at
 
-    async def query(self, name, rtype, attempt=0):
+    async def query(self, name, rtype, attempt=0, server=None):
         if len(self.asked) == self.at:
             os.kill(os.getpid(), self.send)
-        return await super().query(name, rtype, attempt)
+        return await super().query(name, rtype, attempt, server)
 
 
 def make_signalling_resolver(plan, send, at=30, **settings):
@@ -1985,7 +2048,7 @@ def test_no_stop_requested_means_no_reason():
 class CancellingEngine:
     pool = None
 
-    async def query(self, name, rtype, attempt=0):
+    async def query(self, name, rtype, attempt=0, server=None):
         raise asyncio.CancelledError()
 
 
@@ -2115,12 +2178,12 @@ def test_a_run_does_not_merge_across_a_name_that_exists():
 class StopsWhileProbing(FakeEngine):
     """The probes under slow.example.com press Ctrl-C once every other parent has had time to be probed."""
 
-    async def query(self, name, rtype, attempt=0):
+    async def query(self, name, rtype, attempt=0, server=None):
         if name.endswith(".slow.example.com"):
             await asyncio.sleep(0.05)
             os.kill(os.getpid(), signal.SIGINT)
             await asyncio.sleep(10)     # cancelled when the run stops
-        return await super().query(name, rtype, attempt)
+        return await super().query(name, rtype, attempt, server)
 
 
 def test_a_run_stopped_while_probing_still_merges(signal_safety_net):
@@ -2144,7 +2207,7 @@ class FlakyParents(FakeEngine):
         self.failing = failing or {}
         self.probe_queries = {}
 
-    async def query(self, name, rtype, attempt=0):
+    async def query(self, name, rtype, attempt=0, server=None):
         parent = name.partition(".")[2]
         if name not in self.names and parent in self.failing:
             count = self.probe_queries.get(parent, 0)
@@ -2156,7 +2219,7 @@ class FlakyParents(FakeEngine):
                 self.attempt_hints.append((name, rtype_text, attempt))
                 self.asked_at.append((name, rtype_text, time.monotonic()))
                 return to_engine_result(dns.exception.Timeout())
-        return await super().query(name, rtype, attempt)
+        return await super().query(name, rtype, attempt, server)
 
 
 def run_flaky(names, failing, plan=None, wildcards=None, **settings):
@@ -2300,13 +2363,13 @@ class StopsOnName(FlakyParents):
         super().__init__(*args, **kwargs)
         self.stop_name, self.stop_parent, self.stop_at = stop_name, stop_parent, stop_at
 
-    async def query(self, name, rtype, attempt=0):
+    async def query(self, name, rtype, attempt=0, server=None):
         parent = name.partition(".")[2]
         if name == self.stop_name or (name not in self.names and parent == self.stop_parent
                                       and self.probe_queries.get(parent, 0) == self.stop_at):
             os.kill(os.getpid(), signal.SIGINT)
             await asyncio.sleep(10)     # cancelled when the run stops
-        return await super().query(name, rtype, attempt)
+        return await super().query(name, rtype, attempt, server)
 
 
 def test_a_run_stopped_before_the_re_probe_puts_the_held_names_in_unverified(signal_safety_net, capsys):
@@ -2643,3 +2706,280 @@ def test_a_whole_run_on_the_real_engine():
         {("fail-1.bench.example.com", "A", 3), ("fail-1.bench.example.com", "AAAA", 1)}
     assert result.wildcards == {} and result.unknown_parents == set()
     assert stub.counts["tcp"] == 2      # big-1: its A over TCP, and its AAAA too (both truncated over UDP)
+
+
+# --- trusted resolvers: probes and re-checks go through them; known names that don't exist are gone ---
+
+from Huginn.HuginnResolverPool import ResolverPool, NO_ANSWER
+
+TRUSTED = "192.0.2.53"
+
+
+def make_trusted_resolver(plan, trusted_plan=None, **settings):
+    # a resolver as during a run with a resolver list: the trusted resolvers set (one, TRUSTED), the fake answering for both
+    resolver = make_resolver(plan, **settings)
+    resolver.engine.trusted_plan = trusted_plan or {}
+    resolver.trusted = ResolverPool.fixed([TRUSTED], 1_000_000)
+    return resolver
+
+
+def servers_for(fake, name):
+    return [server for asked, rtype, server in fake.servers_asked if asked == name]
+
+
+def test_without_a_pool_a_known_name_that_does_not_exist_is_gone():
+    plan = {"old.example.com": {"A": "nxdomain"}, "new.example.com": {"A": "nxdomain"}, "parent.example.com": {"A": "nxdomain"}}
+    result = make_resolver(plan).resolve_all(["new.example.com"], input_names=["old.example.com"], inferred_names=["parent.example.com"])
+    # only the known name: a generated miss is just a miss, and an inferred name was never known
+    assert result.gone == ["old.example.com"]
+
+
+def test_with_trusted_resolvers_the_probes_go_through_them():
+    resolver = make_trusted_resolver(all_hit(["a.p1.example.com"]))
+    resolver.resolve_all(["a.p1.example.com"])
+    probes = [server for name, rtype, server in resolver.engine.servers_asked if name != "a.p1.example.com"]
+    assert probes and set(probes) == {TRUSTED}
+
+
+def test_every_positive_is_asked_again_through_the_trusted_resolvers():
+    plan = {"api.example.com": {"A": "hit", "AAAA": "noanswer"}, "noip.example.com": {"A": "noanswer", "AAAA": "noanswer"},
+            "shop.example.com": {"A": "dangling"}, "gone.example.com": {"A": "nxdomain"}}
+    resolver = make_trusted_resolver(plan, wildcard_detection=False)
+    result = resolver.resolve_all(list(plan))
+    fake = resolver.engine
+    for name in ("api.example.com", "noip.example.com", "shop.example.com"):
+        assert servers_for(fake, name)[0] is None and TRUSTED in servers_for(fake, name)
+    assert servers_for(fake, "gone.example.com") == [None]      # a generated miss is not asked again
+    assert [d.name for d in result.resolved] == ["api.example.com"]
+    assert [d.name for d in result.exist_without_ip] == ["noip.example.com"]
+    assert [d.name for d in result.dangling] == ["shop.example.com"]
+
+
+def test_the_trusted_answer_decides_where_a_name_ends_up():
+    # the pool says the IP is .1, the trusted resolvers say .99: the trusted records are the ones written
+    plan = {"api.example.com": {"A": "hit", "AAAA": "noanswer"}}
+    result = make_trusted_resolver(plan, {"api.example.com": {"A": "other_hit", "AAAA": "noanswer"}}, wildcard_detection=False).resolve_all(list(plan))
+    assert [r.value for r in result.resolved[0].records] == ["192.0.2.99"]
+
+
+def test_a_positive_the_trusted_resolvers_deny_is_unverified_with_what_the_pool_said():
+    plan = {"lie.example.com": {"A": "hit", "AAAA": "noanswer"}}
+    result = make_trusted_resolver(plan, {"lie.example.com": {"A": "nxdomain"}}, wildcard_detection=False).resolve_all(list(plan))
+    assert result.resolved == []
+    assert [(d.name, [r.value for r in d.records]) for d in result.unverified] == [("lie.example.com", ["192.0.2.1"])]
+
+
+def test_a_positive_the_trusted_resolvers_never_answer_for_is_unverified():
+    plan = {"api.example.com": {"A": "hit", "AAAA": "noanswer"}}
+    result = make_trusted_resolver(plan, {"api.example.com": {"A": "timeout", "AAAA": "timeout"}}, wildcard_detection=False).resolve_all(list(plan))
+    assert (result.resolved, [d.name for d in result.unverified]) == ([], ["api.example.com"])
+
+
+def test_a_known_name_the_pool_calls_gone_is_gone_only_when_the_trusted_resolvers_agree():
+    plan = {"old.example.com": {"A": "nxdomain"}, "alive.example.com": {"A": "nxdomain"}}
+    trusted = {"alive.example.com": {"A": "hit", "AAAA": "noanswer"}}       # the pool resolver lied about this one
+    result = make_trusted_resolver(plan, trusted, wildcard_detection=False).resolve_all([], input_names=list(plan))
+    assert result.gone == ["old.example.com"]
+    assert [(d.name, d.source) for d in result.resolved] == [("alive.example.com", NameSource.INPUT)]
+
+
+def test_a_known_name_the_pool_could_not_answer_for_is_asked_through_the_trusted_resolvers():
+    plan = {"known.example.com": {"A": "timeout", "AAAA": "timeout"}}
+    trusted = {"known.example.com": {"A": "hit", "AAAA": "noanswer"}}
+    result = make_trusted_resolver(plan, trusted, wildcard_detection=False).resolve_all([], input_names=list(plan))
+    assert [d.name for d in result.resolved] == ["known.example.com"]
+    assert result.failed == []
+
+
+def test_a_known_name_nobody_can_answer_for_stays_failed_with_the_trusted_counts():
+    plan = {"known.example.com": {"A": "timeout", "AAAA": "timeout"}}
+    result = make_trusted_resolver(plan, plan, wildcard_detection=False).resolve_all([], input_names=list(plan))
+    assert {(f.name, dns.rdatatype.to_text(f.rtype)) for f in result.failed} == {("known.example.com", "A"), ("known.example.com", "AAAA")}
+    assert result.gone == [] and result.unverified == []
+
+
+def test_a_known_name_the_trusted_resolvers_deny_is_gone_even_if_the_pool_had_an_answer():
+    plan = {"lie.example.com": {"A": "hit", "AAAA": "noanswer"}}
+    result = make_trusted_resolver(plan, {"lie.example.com": {"A": "nxdomain"}}, wildcard_detection=False).resolve_all([], input_names=list(plan))
+    assert (result.gone, result.resolved, result.unverified) == (["lie.example.com"], [], [])
+
+
+def test_the_summary_mentions_unverified_and_gone_names(capsys):
+    plan = {"lie.example.com": {"A": "hit", "AAAA": "noanswer"}, "old.example.com": {"A": "nxdomain"}}
+    resolver = make_trusted_resolver(plan, {"lie.example.com": {"A": "nxdomain"}}, wildcard_detection=False)
+    resolver.resolve_all(["lie.example.com"], input_names=["old.example.com"])
+    summary = err_lines(capsys)[-1]
+    assert summary.endswith("; 1 names unverified; 1 known names gone")
+    assert "trusted checks" in summary
+
+
+def test_without_unverified_or_gone_names_the_summary_says_nothing_about_them(capsys):
+    resolve(all_hit(["a.example.com"]))
+    summary = err_lines(capsys)[-1]
+    assert "unverified" not in summary and "gone" not in summary
+
+
+class StopsOnTrusted(FakeEngine):
+    """Presses Ctrl-C at the first query through a trusted resolver, so the run stops before anything is confirmed."""
+
+    async def query(self, name, rtype, attempt=0, server=None):
+        if server is not None:
+            os.kill(os.getpid(), signal.SIGINT)
+            await asyncio.sleep(10)     # cancelled when the run stops
+        return await super().query(name, rtype, attempt, server)
+
+
+def test_a_run_stopped_before_the_trusted_checks_leaves_positives_unverified(signal_safety_net):
+    plan = {"api.example.com": {"A": "hit", "AAAA": "noanswer"}, "slow.example.com": {"A": "timeout", "AAAA": "timeout"}}
+    resolver = make_resolver(plan, wildcard_detection=False)
+    resolver.engine = StopsOnTrusted(plan)
+    resolver.trusted = ResolverPool.fixed([TRUSTED], 1_000_000)
+    result = resolver.resolve_all(["api.example.com"], input_names=["slow.example.com"])
+    assert result.stop_reason == StopReason.INTERRUPTED
+    assert [d.name for d in result.unverified] == ["api.example.com"]       # the pool's word alone isn't enough
+    assert {f.name for f in result.failed} == {"slow.example.com"}          # a known name keeps the pool's failures
+    assert result.resolved == []
+
+
+
+# --- the referee: a pool failure is asked again through a trusted resolver ---
+
+def make_refereed_resolver(plan, trusted_plan=None, **settings):
+    # as during a run with a resolver list: a pool (one resolver, "fake": the fake engine answers as "fake" for the pool)
+    # and the trusted resolvers
+    resolver = make_trusted_resolver(plan, trusted_plan, **settings)
+    resolver.engine.pool = ResolverPool.fixed(["fake"], 1_000_000)
+    return resolver
+
+
+def test_a_pool_failure_the_referee_answers_takes_the_referees_answer():
+    plan = {"a.example.com": {"A": "timeout"}}
+    resolver = make_refereed_resolver(plan, {"a.example.com": {"A": "hit"}}, resolver_rtypes=["A"], wildcard_detection=False)
+    pool = resolver.engine.pool
+    result = resolver.resolve_all(list(plan))
+    assert [d.name for d in result.resolved] == ["a.example.com"] and result.failed == []
+    # the pool once, the referee straight after, then the trusted check at the end
+    assert servers_for(resolver.engine, "a.example.com") == [None, TRUSTED, TRUSTED]
+    assert dict(pool.faults) == {NO_ANSWER: 1}
+    assert resolver.refereed == 1
+
+
+def test_an_error_answer_from_the_pool_gets_a_referee_too():
+    plan = {"a.example.com": {"A": "servfail"}}
+    resolver = make_refereed_resolver(plan, {"a.example.com": {"A": "nxdomain"}}, resolver_rtypes=["A"], wildcard_detection=False)
+    pool = resolver.engine.pool
+    result = resolver.resolve_all(list(plan))
+    assert result.failed == [] and result.resolved == []        # the referee's NXDOMAIN: simply not there
+    assert servers_for(resolver.engine, "a.example.com") == [None, TRUSTED]
+    assert sum(pool.faults.values()) == 1
+
+
+def test_when_the_referee_fails_too_the_lookup_failed_and_nobody_is_blamed():
+    plan = {"a.example.com": {"A": "timeout"}}
+    resolver = make_refereed_resolver(plan, plan, resolver_rtypes=["A"], wildcard_detection=False, resolver_max_attempts=2)
+    pool = resolver.engine.pool
+    result = resolver.resolve_all([], input_names=list(plan))
+    # each of the 2 attempts: the pool, then the referee; then the trusted check of the known name (2 attempts)
+    assert servers_for(resolver.engine, "a.example.com") == [None, TRUSTED, None, TRUSTED, TRUSTED, TRUSTED]
+    assert pool.faults == {} and resolver.refereed == 2
+    assert [(f.name, f.fails) for f in result.failed] == [("a.example.com", 2)]
+
+
+def test_answers_from_the_pool_need_no_referee():
+    plan = {"a.example.com": {"A": "nxdomain"}, "b.example.com": {"A": "hit"}}
+    resolver = make_refereed_resolver(plan, resolver_rtypes=["A"], wildcard_detection=False)
+    resolver.resolve_all(list(plan))
+    assert servers_for(resolver.engine, "a.example.com") == [None]
+    assert servers_for(resolver.engine, "b.example.com") == [None, TRUSTED]       # only the trusted check of the positive
+    assert resolver.refereed == 0
+
+
+def test_lookups_through_the_trusted_resolvers_get_no_referee():
+    resolver = make_refereed_resolver({}, {"a.example.com": {"A": "timeout"}})
+    asyncio.run(resolver._lookup("a.example.com", [A], trusted=True))
+    assert servers_for(resolver.engine, "a.example.com") == [TRUSTED]
+
+
+def test_without_a_pool_there_is_no_referee():
+    resolver = make_trusted_resolver({"a.example.com": {"A": "timeout"}}, {"a.example.com": {"A": "hit"}})
+    asyncio.run(resolver._lookup("a.example.com", [A]))
+    assert servers_for(resolver.engine, "a.example.com") == [None]
+
+
+def test_the_pacer_hears_the_referees_result_not_the_pool_failure(recording_pacer):
+    plan = {"a.example.com": {"A": "timeout"}}
+    resolver = make_refereed_resolver(plan, {"a.example.com": {"A": "hit"}}, resolver_rtypes=["A"], wildcard_detection=False)
+    resolver.resolve_all(list(plan))
+    [pacer] = recording_pacer
+    assert pacer.turns == 3                 # the pool, the referee and the trusted check each waited for a turn
+    assert pacer.outcomes == [True, True]   # the referee's answer and the trusted check; the pool's timeout wasn't heard
+
+
+class RateChangeInPool(FakeEngine):
+    """Changes the pacer's rate while the pool's query is out, then times out; the referee answers."""
+
+    def __init__(self, pacer):
+        super().__init__({"a.example.com": {"A": "timeout"}})
+        self.trusted_plan = {"a.example.com": {"A": "hit"}}
+        self.pool = ResolverPool.fixed(["fake"], 1_000_000)
+        self.pacer = pacer
+
+    async def query(self, name, rtype, attempt=0, server=None):
+        if server is None:
+            self.pacer.rate_changes += 1
+        return await super().query(name, rtype, attempt, server)
+
+
+def test_the_referees_turn_is_the_one_the_pacer_judges():
+    # the pool's query started before a rate change, the referee's after it: the referee's result counts
+    resolver = make_trusted_resolver({})
+    pacer = RecordingPacer(10, 1, report=lambda message: None)
+    resolver.engine = RateChangeInPool(pacer)
+    asyncio.run(resolver._lookup("a.example.com", [A], pacer))
+    assert pacer.window == [True]
+
+
+def test_the_summary_says_what_the_referee_did(capsys):
+    # one worker, so the names go in this order: a timeout the referee answers (forgiven once), one it can't answer either,
+    # then an error answer the referee answers, which drops the pool's only resolver
+    plan = {"a.example.com": {"A": "timeout"}, "c.example.com": {"A": "timeout"}, "b.example.com": {"A": "servfail"}}
+    trusted = {"a.example.com": {"A": "hit"}, "b.example.com": {"A": "nxdomain"}}      # c fails there too
+    resolver = make_refereed_resolver(plan, trusted, resolver_rtypes=["A"], wildcard_detection=False, resolver_max_attempts=1,
+                                      resolver_workers=1)
+    resolver.resolve_all(list(plan))
+    lines = err_lines(capsys)
+    assert lines[-2] == ("referee: 3 pool failures asked again through the trusted resolvers: 2 answered there "
+                         "(the pool resolver's fault: 1 no answer, 1 other failure; 1 resolvers dropped), 1 failed there too")
+    assert lines[-1].startswith("done in ")
+
+
+def test_no_referee_line_when_the_pool_never_failed(capsys):
+    resolver = make_refereed_resolver({"a.example.com": {"A": "nxdomain"}}, resolver_rtypes=["A"], wildcard_detection=False)
+    resolver.resolve_all(["a.example.com"])
+    assert not any(line.startswith("referee:") for line in err_lines(capsys))
+
+
+def test_each_run_counts_its_own_referee_lookups():
+    plan = {"a.example.com": {"A": "timeout"}}
+    resolver = make_refereed_resolver(plan, {"a.example.com": {"A": "hit"}}, resolver_rtypes=["A"], wildcard_detection=False)
+    resolver.resolve_all(list(plan))
+    # a run ends by putting its pool and trusted resolvers away: a new run with a list sets them up again
+    resolver.engine.pool = ResolverPool.fixed(["fake"], 1_000_000)
+    resolver.trusted = ResolverPool.fixed([TRUSTED], 1_000_000)
+    resolver.resolve_all(list(plan))
+    assert resolver.refereed == 1
+
+
+
+def test_once_the_pool_is_empty_lookups_go_straight_to_the_trusted_resolvers():
+    resolver = make_refereed_resolver({"a.example.com": {"A": "timeout"}}, {"a.example.com": {"A": "hit"}})
+    resolver.engine.pool.at_fault(EngineResult(Outcome.FAILED, None, "fake", rcode=5))     # its only resolver dropped
+    result = asyncio.run(resolver._lookup("a.example.com", [A]))
+    assert servers_for(resolver.engine, "a.example.com") == [TRUSTED]      # no pool query, so no referee either
+    assert result.answered_types == [A] and resolver.refereed == 0
+
+
+def test_with_resolvers_left_lookups_still_go_through_the_pool():
+    resolver = make_refereed_resolver({"a.example.com": {"A": "nxdomain"}})
+    asyncio.run(resolver._lookup("a.example.com", [A]))
+    assert servers_for(resolver.engine, "a.example.com") == [None]

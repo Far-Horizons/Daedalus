@@ -30,6 +30,8 @@ EXPECTED_DEFAULTS = {
     "wildcard_probe_length": 8,
     "resolvers_path": None,         # no list: this machine's DNS servers, no pool
     "per_resolver_rate": 10,
+    "trusted_resolvers": ["1.1.1.1", "8.8.8.8", "9.9.9.9"],
+    "trusted_rate": 50,
 }
 
 # scope has no usable default (it's required), and resolved_path is checked separately below

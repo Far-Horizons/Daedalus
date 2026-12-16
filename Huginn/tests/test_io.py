@@ -71,6 +71,7 @@ def full_result():
                                  target="legacy-app.azurewebsites.net")],
         unknown_parents={"slow.example.com"},
         unverified=[domain("app.slow.example.com")],
+        gone=["old.example.com", "legacy-api.example.com"],
     )
 
 
@@ -101,6 +102,7 @@ def test_resolver_result_full_shape(tmp_path):
         "dangling": [{"name": "legacy.example.com", "source": "input",
                       "records": [{"owner": "legacy.example.com", "rtype": "CNAME", "value": "legacy-app.azurewebsites.net"}],
                       "target": "legacy-app.azurewebsites.net"}],
+        "gone": ["legacy-api.example.com", "old.example.com"],
         "failed": [{"name": "slow.example.com", "source": "input", "rtype": "AAAA", "fails": 3}],
         "wildcards": [{"name": "dev.example.com", "ips": ["192.0.2.1", "192.0.2.9"], "dangling_targets": [], "rejected": 412},
                       {"name": "old.example.com", "ips": [], "dangling_targets": ["gone.azurewebsites.net"], "rejected": 7}],
@@ -112,8 +114,8 @@ def test_resolver_result_full_shape(tmp_path):
 
 def test_resolver_result_keys_in_agreed_order(tmp_path):
     data = write_and_read(tmp_path, full_result())
-    assert list(data) == ["generated_at", "complete", "stop_reason", "unchecked", "resolved", "exist_without_ip", "dangling", "failed",
-                          "wildcards", "unknown_parents", "unverified"]
+    assert list(data) == ["generated_at", "complete", "stop_reason", "unchecked", "resolved", "exist_without_ip", "dangling", "gone",
+                          "failed", "wildcards", "unknown_parents", "unverified"]
     assert list(data["dangling"][0]) == ["name", "source", "records", "target"]
     assert list(data["wildcards"][0]) == ["name", "ips", "dangling_targets", "rejected"]
 
@@ -187,7 +189,7 @@ def test_resolver_result_generated_at_is_utc_now(tmp_path):
 def test_resolver_result_empty_result(tmp_path):
     data = write_and_read(tmp_path, ResolverResult(resolved=[], exist_without_ip=[], wildcards={}, failed=[]))
     assert without_time(data) == {"complete": True, "stop_reason": None, "unchecked": 0,
-                                  "resolved": [], "exist_without_ip": [], "dangling": [], "failed": [], "wildcards": [],
+                                  "resolved": [], "exist_without_ip": [], "dangling": [], "gone": [], "failed": [], "wildcards": [],
                                   "unknown_parents": [], "unverified": []}
 
 

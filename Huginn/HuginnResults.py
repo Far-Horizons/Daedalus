@@ -57,6 +57,7 @@ class ResolverResult:
     unchecked: int = 0                      # names never finished because the run stopped
     unknown_parents: set[str] = field(default_factory=set)    # parents whose wildcard probes never got an answer
     dangling: list[DanglingDomain] = field(default_factory=list)
+    gone: list[str] = field(default_factory=list)   # known names that don't exist (confirmed by the trusted resolvers, when there's a pool)
     unverified: list[ResolvedDomain] = field(default_factory=list)  # generated names with an IP under an unknown parent: real or wildcard, can't tell
 
 

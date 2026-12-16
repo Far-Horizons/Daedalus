@@ -3,6 +3,7 @@ from common.domains import LABEL_CHAR_LIMIT
 from common.scope_settings import clean_scope_entries, check_exclusions
 from collections import Counter
 import dns.rdatatype
+import ipaddress
 import pathlib
 import json
 import math
@@ -36,6 +37,10 @@ class HuginnConfig:
     # Resolver pool: public DNS resolvers to spread the queries over (see HuginnResolverPool)
     resolvers_path          : str | pathlib.Path | None = None  # a file with one resolver IP per line. None: this machine's DNS servers, no pool
     per_resolver_rate       : int       = 10    # the most lookups per second any one resolver in the pool gets
+    # Trusted resolvers: only used with a resolver list. Wildcard probes go through them, and every positive from the pool
+    # (and every known name the pool says is gone) is asked again through them; their answer is the one that counts
+    trusted_resolvers       : list[str] = field(default_factory=lambda: ["1.1.1.1", "8.8.8.8", "9.9.9.9"])
+    trusted_rate            : int       = 50    # the most lookups per second any one trusted resolver gets
 
     def __post_init__(self):
         self.enforce_consistency()
@@ -113,6 +118,20 @@ class HuginnConfig:
 
         if self.per_resolver_rate < 1:
             raise ValueError(f"per_resolver_rate ({self.per_resolver_rate}) needs to be at least 1 lookup per second")
+
+        if not isinstance(self.trusted_resolvers, list) or not self.trusted_resolvers:
+            raise ValueError(f"trusted_resolvers ({self.trusted_resolvers!r}) needs to be a list of at least one resolver IP address")
+        not_addresses = []
+        for address in self.trusted_resolvers:
+            try:
+                ipaddress.ip_address(address)
+            except (ValueError, TypeError):
+                not_addresses.append(address)
+        if not_addresses:
+            raise ValueError(f"trusted_resolvers ({self.trusted_resolvers}) contains entries that aren't an IP address: {not_addresses}")
+
+        if self.trusted_rate < 1:
+            raise ValueError(f"trusted_rate ({self.trusted_rate}) needs to be at least 1 lookup per second")
 
         if self.wildcard_detection:
             if self.wildcard_probes < 1:

@@ -4,14 +4,23 @@
 #     a random label under example.com (no wildcard there) must be NXDOMAIN: catches resolvers that invent IPs for names
 #     that don't exist (NXDOMAIN hijacking), which would make every candidate look real;
 #     one.one.one.one must answer 1.1.1.1 and/or 1.0.0.1 and nothing else: catches broken, filtering or poisoned ones.
-# - Each query takes the next healthy resolver in turn, but no resolver more than per_resolver_rate times a second.
-# - A resolver that leaves at least half of its last 20 queries unanswered is benched. After a wait it gets the canaries
-#   again: passes -> back in turn; fails -> twice the wait (10 s, 20 s, ... at most 5 minutes).
-# - If every resolver is benched, queries wait for one to come back; if none does within 2 minutes, the run is stopped.
+# - Each query takes the next healthy resolver in turn, but no resolver more than per_resolver_rate times a second. The turn
+#   order is shuffled once after the canaries: public lists are often sorted by address, so in list order a run would go
+#   through one network after another, and a bad network would show up as a burst of failures.
+# - When a resolver fails a query, the resolver asks a trusted resolver the same (the referee, see HuginnResolver). If that
+#   one answers, the failure was this resolver's (at_fault): an error answer (refused, server failure, ...) drops it for the
+#   rest of the run, a timeout after 2 in a row (an answered query in between resets the count; a lost packet happens).
+#   Dropped resolvers don't come back: the canaries can't tell a resolver that refuses this target's domain from a good one.
+# - If every resolver is dropped, the resolver carries on through the trusted resolvers alone (with a warning).
+# - Every query through the pool is counted per resolver; at the end of a run, describe_usage() tells whether the unanswered
+#   ones sit with a few resolvers that never answer (bad resolvers) or are spread over most of them (more likely the target),
+#   which kind they were (no answer, refused, server failure, other failure), and the reasons resolvers gave for their errors
+#   (Extended DNS Errors, e.g. "blocked").
 # The canaries go to the resolvers and are about example.com and one.one.one.one: never about the target.
-from collections import deque
-from dataclasses import dataclass, field
-from Huginn.HuginnEngine import Outcome
+from collections import Counter
+from dataclasses import dataclass
+from Huginn.HuginnEngine import EngineResult, Outcome
+from Huginn.HuginnWire import RCODE_REFUSED, RCODE_SERVFAIL, extended_error_name
 import asyncio
 import random
 import string
@@ -24,166 +33,235 @@ KNOWN_NAME = "one.one.one.one"          # Cloudflare keeps this name's addresses
 KNOWN_IPS = {"1.1.1.1", "1.0.0.1"}
 CANARY_IN_FLIGHT = 200                  # resolvers checked at the same time
 
-HEALTH_WINDOW = 20                      # a resolver is judged on its last 20 queries
-HEALTH_FAIL_SHARE = 0.5                 # ... and benched when at least half of them got no answer
-BENCH_FIRST = 10.0                      # seconds benched before the first re-check
-BENCH_MAX = 300.0                       # the wait doubles after each failed re-check, up to 5 minutes
-RECHECK_INTERVAL = 1.0                  # how often the benched resolvers are looked at
+TIMEOUTS_IN_A_ROW = 2                   # timeouts the referee answered, with no answered query between, that drop a resolver
 LOW_POOL_SHARE = 0.10                   # warn when fewer than 10% of the resolvers that passed are left
-EMPTY_POOL_LIMIT = 120.0                # seconds with no resolver left before the run is stopped
-EMPTY_POOL_POLL = 0.1                   # how often a waiting query looks for a resolver that came back
 
 A = dns.rdatatype.RdataType.A
+
+# Why a resolver failed its canaries, in the order they're checked (the first that applies is the reason). These only
+# label a failure: a resolver passes when both canaries are answered right, whatever the labels below would say
+ERROR = "error"                             # something broke while asking
+NO_ANSWER = "no answer"                     # a canary timed out
+REFUSED = "refused"                         # REFUSED: won't answer this (policy: not for strangers, or the domain is blocked)
+SERVER_FAILURE = "server failure"           # SERVFAIL: tried and couldn't (the zone's servers unreachable, DNSSEC failed, ...)
+OTHER_FAILURE = "other failure"             # any other error code, an unreadable answer, or the server unreachable
+NOT_RECURSIVE = "not recursive"             # an answer with RA off: a server that only answers for its own zones
+CLAIMS_EXISTS = "said a made-up name exists"    # NOERROR without records for the made-up name
+INVENTED = "invented an answer"             # records for the made-up name (NXDOMAIN hijacking)
+WRONG_KNOWN = "wrong known answer"          # one.one.one.one wrong, or without an address
+FAILURE_REASONS = [NO_ANSWER, REFUSED, SERVER_FAILURE, OTHER_FAILURE, NOT_RECURSIVE, CLAIMS_EXISTS, INVENTED, WRONG_KNOWN, ERROR]   # the summary's order
+ERROR_ANSWERS = [REFUSED, SERVER_FAILURE, OTHER_FAILURE]   # the failures that are an answer (with an error code)
+
+
+def failure_kind(result: EngineResult) -> str | None:
+    # which kind of failure a query was, labelled as in the summaries; None when it was answered (NOERROR or NXDOMAIN)
+    if result.outcome == Outcome.TIMEOUT:
+        return NO_ANSWER
+    if result.outcome != Outcome.FAILED:
+        return None
+    if result.rcode == RCODE_REFUSED:
+        return REFUSED
+    if result.rcode == RCODE_SERVFAIL:
+        return SERVER_FAILURE
+    return OTHER_FAILURE
 
 
 @dataclass
 class ResolverState:
     server: str
-    recent: deque = field(default_factory=lambda: deque(maxlen=HEALTH_WINDOW))    # answered or not, for its last queries
     next_free: float = 0.0              # the earliest time it may get its next query (per_resolver_rate)
-    benched_until: float | None = None  # None while it's in the pool
-    bench_time: float = BENCH_FIRST     # how long the current (or next) bench lasts
-    rechecking: bool = False
+    dropped: bool = False               # out of the pool for the rest of the run (see at_fault)
+    faults: int = 0                     # failures the referee (a trusted resolver) answered: this resolver's fault, not the target's
+    timeouts_in_a_row: int = 0          # timeouts the referee answered since its last answered query
+    asked: int = 0                      # queries through the pool, for the usage summary (dropped or not)
+    unanswered: int = 0                 # ... of which got no answer or an error (kinds counted in the pool's `unanswered`)
 
 
 class ResolverPool:
     def __init__(self, servers: list[str], per_resolver_rate: int, ask, clock=time.monotonic, sleep=asyncio.sleep,
-                 report=None, warn=None, on_exhausted=None):
+                 report=None, warn=None, shuffle=random.shuffle):
         # ask(server, name, rtype) -> EngineResult: one query to that very server (the engine, for the canaries)
         self.states = {server: ResolverState(server) for server in servers}
-        self.active: list[str] = []         # the healthy ones, in the order they take turns
+        self.active: list[str] = []         # the ones in use, in the order they take turns
         self.cursor = 0
         self.spacing = 1 / per_resolver_rate
         self.ask = ask
         self.clock, self.sleep = clock, sleep
         self.report = report if report is not None else (lambda message: None)
         self.warn = warn if warn is not None else self.report
-        self.on_exhausted = on_exhausted
+        self.shuffle = shuffle              # shuffles the turn order after the canaries (replaceable for tests)
         self.passed = 0                     # how many passed the canaries at the start
+        self.failures: Counter = Counter()  # why the others failed: reason -> how many
+        self.unanswered: Counter = Counter()        # queries through the pool that failed, by kind (failure_kind)
+        self.reasons_given: Counter = Counter()     # error answers by (kind, Extended DNS Error code or None)
+        self.faults: Counter = Counter()            # failures the referee answered, by kind (see at_fault)
         self.low_warned = False
-        self.empty_since: float | None = None
-        self.exhausted = False
-        self._recheck_task = None
-        self._rechecks: set[asyncio.Task] = set()
+
+    @classmethod
+    def fixed(cls, servers: list[str], per_resolver_rate: int, clock=time.monotonic, sleep=asyncio.sleep) -> "ResolverPool":
+        # resolvers trusted as they are (the trusted resolvers): no canaries, never dropped, only taking turns at a rate
+        pool = cls(servers, per_resolver_rate, ask=None, clock=clock, sleep=sleep)
+        pool.active = list(pool.states)
+        pool.passed = len(pool.active)
+        return pool
 
     # --- the canaries ---
 
-    async def passes_canaries(self, server: str) -> bool:
+    async def canary_failure(self, server: str) -> str | None:
+        # None if the resolver passes both canaries, otherwise why it failed (one of FAILURE_REASONS)
         label = "".join(random.choices(string.ascii_lowercase + string.digits, k=CANARY_LABEL_LENGTH))
         try:
             missing, known = await asyncio.gather(self.ask(server, f"{label}.{CANARY_PARENT}", A), self.ask(server, KNOWN_NAME, A))
         except Exception:
-            return False        # something broke while asking: no reason to trust this resolver
+            return ERROR        # something broke while asking: no reason to trust this resolver
+        if Outcome.TIMEOUT in (missing.outcome, known.outcome):
+            return NO_ANSWER
+        for result in (missing, known):
+            if result.outcome == Outcome.FAILED:
+                return failure_kind(result)     # refused, server failure or other failure
         # the made-up name: a plain NXDOMAIN, nothing else
-        if missing.outcome != Outcome.NXDOMAIN or missing.message is not None:
-            return False
+        missing_right = missing.outcome == Outcome.NXDOMAIN and missing.message is None
         # the known name: its addresses, and only those
-        if known.outcome != Outcome.NOERROR or known.message is None:
-            return False
-        ips = {rdata.to_text() for rrset in known.message.answer if rrset.rdtype == A for rdata in rrset}
-        return bool(ips) and ips <= KNOWN_IPS
+        known_ips = set()
+        if known.outcome == Outcome.NOERROR and known.message is not None:
+            known_ips = {rdata.to_text() for rrset in known.message.answer if rrset.rdtype == A for rdata in rrset}
+        known_right = bool(known_ips) and known_ips <= KNOWN_IPS
+        if missing_right and known_right:
+            return None
+        # failed: find the best label for why
+        if not (missing.recursive and known.recursive):
+            return NOT_RECURSIVE
+        if not missing_right:
+            has_records = missing.message is not None and any(len(rrset) for rrset in missing.message.answer)
+            return INVENTED if has_records else CLAIMS_EXISTS
+        return WRONG_KNOWN
 
     async def check_all(self, on_checked=None) -> int:
-        # every resolver on the list, CANARY_IN_FLIGHT at a time; the ones that pass take turns from now on, the others are dropped.
-        # on_checked(passed: bool) is called after each one (for the status line)
+        # every resolver on the list, CANARY_IN_FLIGHT at a time; the ones that pass take turns from now on, the others are dropped
+        # and counted by reason (self.failures). on_checked(reason) is called after each one, None for a pass (for the status line)
         limit = asyncio.Semaphore(CANARY_IN_FLIGHT)
 
-        async def check(server: str) -> tuple[str, bool]:
+        async def check(server: str) -> tuple[str, str | None]:
             async with limit:
-                result = await self.passes_canaries(server)
+                reason = await self.canary_failure(server)
             if on_checked is not None:
-                on_checked(result)
-            return server, result
+                on_checked(reason)
+            return server, reason
 
         outcomes = await asyncio.gather(*(check(server) for server in self.states))
-        passing = [server for server, ok in outcomes if ok]
+        self.failures = Counter(reason for _, reason in outcomes if reason is not None)
+        passing = [server for server, reason in outcomes if reason is None]
         self.states = {server: self.states[server] for server in passing}
         self.active = list(passing)
+        self.shuffle(self.active)
         self.passed = len(passing)
         return self.passed
 
     # --- taking turns ---
 
     async def pick(self) -> str:
-        # the next healthy resolver in turn, waiting until it may get another query
-        while True:
-            if self.active:
-                self.empty_since = None
-                self.cursor %= len(self.active)
-                server = self.active[self.cursor]
-                self.cursor += 1
-                state = self.states[server]
-                now = self.clock()
-                start = max(now, state.next_free)
-                state.next_free = start + self.spacing     # claimed before waiting, so no other query can take the same turn
-                if start > now:
-                    await self.sleep(start - now)
-                return server
-            # nobody left: wait for a re-check to bring one back, and give up after EMPTY_POOL_LIMIT
-            now = self.clock()
-            if self.empty_since is None:
-                self.empty_since = now
-            elif now - self.empty_since >= EMPTY_POOL_LIMIT and not self.exhausted:
-                self.exhausted = True
-                if self.on_exhausted is not None:
-                    self.on_exhausted(f"no resolver in the pool for {EMPTY_POOL_LIMIT:.0f} s: every one is benched and none passed its re-check")
-            await self.sleep(EMPTY_POOL_POLL)
+        # the next resolver in turn, waiting until it may get another query. With nobody left the resolver asks the trusted
+        # resolvers instead (it checks `active` first), so an empty pool here is a bug
+        if not self.active:
+            raise RuntimeError("no resolver left in the pool")
+        self.cursor %= len(self.active)
+        server = self.active[self.cursor]
+        self.cursor += 1
+        state = self.states[server]
+        now = self.clock()
+        start = max(now, state.next_free)
+        state.next_free = start + self.spacing     # claimed before waiting, so no other query can take the same turn
+        if start > now:
+            await self.sleep(start - now)
+        return server
 
     # --- health ---
 
-    def record(self, server: str, answered: bool) -> None:
-        state = self.states.get(server)
-        if state is None or state.benched_until is not None:
+    def record(self, result: EngineResult) -> None:
+        # how a query through the pool went: counted for the usage summary; an answer ends a run of timeouts
+        state = self.states.get(result.server)
+        if state is None:
             return
-        state.recent.append(answered)
-        if len(state.recent) == HEALTH_WINDOW and state.recent.count(False) >= HEALTH_WINDOW * HEALTH_FAIL_SHARE:
-            self._bench(state)
-
-    def _bench(self, state: ResolverState) -> None:
-        self.active.remove(state.server)
-        state.benched_until = self.clock() + state.bench_time
-        state.recent.clear()
-        if not self.low_warned and len(self.active) < self.passed * LOW_POOL_SHARE:
-            self.low_warned = True
-            self.warn(f"only {len(self.active)} of the {self.passed} resolvers that passed the canaries are left in the pool; the rest are benched")
-
-    def benched(self) -> int:
-        return len(self.states) - len(self.active)
-
-    # --- re-checks of benched resolvers ---
-
-    def start_rechecks(self) -> None:
-        self._recheck_task = asyncio.create_task(self._recheck_loop())
-
-    async def stop(self) -> None:
-        for task in [self._recheck_task, *self._rechecks]:
-            if task is not None:
-                task.cancel()
-        await asyncio.gather(*[task for task in [self._recheck_task, *self._rechecks] if task is not None], return_exceptions=True)
-        self._recheck_task = None
-        self._rechecks = set()
-
-    async def _recheck_loop(self) -> None:
-        while True:
-            now = self.clock()
-            for state in self.states.values():
-                if state.benched_until is not None and not state.rechecking and state.benched_until <= now:
-                    state.rechecking = True
-                    task = asyncio.create_task(self._recheck(state))
-                    self._rechecks.add(task)
-                    task.add_done_callback(self._rechecks.discard)
-            await self.sleep(RECHECK_INTERVAL)
-
-    async def _recheck(self, state: ResolverState) -> None:
-        try:
-            healthy = await self.passes_canaries(state.server)
-        finally:
-            state.rechecking = False
-        if healthy:
-            state.benched_until = None
-            state.bench_time = BENCH_FIRST
-            state.recent.clear()
-            self.active.append(state.server)
+        state.asked += 1
+        kind = failure_kind(result)
+        if kind is not None:
+            state.unanswered += 1
+            self.unanswered[kind] += 1
+            if kind in ERROR_ANSWERS:
+                self.reasons_given[(kind, result.ede)] += 1
         else:
-            state.bench_time = min(state.bench_time * 2, BENCH_MAX)
-            state.benched_until = self.clock() + state.bench_time
+            state.timeouts_in_a_row = 0
+
+    def at_fault(self, result: EngineResult) -> None:
+        # the referee: a trusted resolver answered the question this resolver failed (result), so the failure was the
+        # resolver's, not the target's. An error answer drops it at once: it won't or can't resolve this target. A timeout
+        # may be a lost packet, so only TIMEOUTS_IN_A_ROW of them drop it
+        state = self.states.get(result.server)
+        if state is None:
+            return
+        state.faults += 1
+        self.faults[failure_kind(result)] += 1
+        if state.dropped:
+            return      # an answer still on its way when it was dropped
+        if result.outcome == Outcome.TIMEOUT:
+            state.timeouts_in_a_row += 1
+            if state.timeouts_in_a_row < TIMEOUTS_IN_A_ROW:
+                return
+        self._drop(state)
+
+    def describe_faults(self) -> str:
+        # e.g. "3,500 refused, 250 no answer": the failures the referee answered, by kind, in the summary's order
+        return ", ".join(f"{self.faults[kind]:,} {kind}" for kind in [NO_ANSWER, *ERROR_ANSWERS] if self.faults[kind])
+
+    def _drop(self, state: ResolverState) -> None:
+        state.dropped = True
+        self.active.remove(state.server)
+        if not self.active:
+            self.warn(f"every one of the {self.passed:,} resolvers that passed the canaries has been dropped (the referee found each "
+                      f"at fault); carrying on through the trusted resolvers alone")
+        elif not self.low_warned and len(self.active) < self.passed * LOW_POOL_SHARE:
+            self.low_warned = True
+            self.warn(f"only {len(self.active):,} of the {self.passed:,} resolvers that passed the canaries are left in the pool; "
+                      f"the rest were dropped (the referee found them at fault)")
+
+    def describe_failures(self) -> str:
+        # e.g. "7,912 no answer, 301 invented an answer"; only the reasons that occurred, in a fixed order
+        return ", ".join(f"{self.failures[reason]:,} {reason}" for reason in FAILURE_REASONS if self.failures[reason])
+
+    def describe_usage(self) -> list[str]:
+        # for the end of a run: how the queries through the pool went, and where the unanswered ones are. Bad resolvers show
+        # up as "never answered"; a target (or network) that drops queries shows up as unanswered spread over "answered some"
+        asked = [state for state in self.states.values() if state.asked]
+        if not asked:
+            return []
+        lookups = sum(state.asked for state in asked)
+        unanswered = sum(state.unanswered for state in asked)
+        kinds = ", ".join(f"{self.unanswered[kind]:,} {kind}" for kind in [NO_ANSWER, *ERROR_ANSWERS])
+        lines = [f"resolver pool: {lookups:,} lookups to {len(asked):,} resolvers (about {lookups / len(asked):.1f} each); "
+                 f"{unanswered:,} unanswered ({unanswered / lookups:.0%}: {kinds})"]
+        if unanswered:
+            never = [state for state in asked if state.unanswered == state.asked]
+            some = [state for state in asked if 0 < state.unanswered < state.asked]
+            every = len(asked) - len(never) - len(some)
+            lines.append(f"resolver pool: {len(never):,} resolvers never answered "
+                         f"({sum(state.asked for state in never):,} of the unanswered), "
+                         f"{len(some):,} answered some ({sum(state.unanswered for state in some):,}), "
+                         f"{every:,} answered every lookup")
+        if self.reasons_given:
+            lines.append(f"resolver pool: reasons given: {self.describe_reasons()}")
+        return lines
+
+    def describe_reasons(self) -> str:
+        # the Extended DNS Errors that came with the error answers, per kind, most first; "none" for answers without one.
+        # e.g. "refused: 3,100 blocked, 400 none; server failure: 200 no reachable authority, 80 none"
+        parts = []
+        for kind in ERROR_ANSWERS:
+            counts = Counter({("none" if ede is None else extended_error_name(ede)): count
+                              for (each_kind, ede), count in self.reasons_given.items() if each_kind == kind})
+            if counts:
+                listed = ", ".join(f"{count:,} {reason}" for reason, count in sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+                parts.append(f"{kind}: {listed}")
+        return "; ".join(parts)
+
+    def dropped(self) -> int:
+        return len(self.states) - len(self.active)

@@ -51,7 +51,30 @@ def test_a_hit_without_the_asked_type_is_noerror_with_an_empty_answer(stub):
 
 
 def test_servfail_is_failed(stub):
-    assert ask(engine_for(stub), "fail-1.example.com").outcome == Outcome.FAILED
+    result = ask(engine_for(stub), "fail-1.example.com")
+    assert (result.outcome, result.rcode, result.ede) == (Outcome.FAILED, 2, None)
+
+
+@pytest.mark.parametrize("name, rcode, ede", [
+    ("refused-1.example.com", 5, 15),       # REFUSED, "blocked"
+    ("noauth-1.example.com", 2, 22),        # SERVFAIL, "no reachable authority"
+])
+def test_an_error_answer_keeps_its_code_and_the_reason_given(stub, name, rcode, ede):
+    result = ask(engine_for(stub), name)
+    assert (result.outcome, result.message, result.rcode, result.ede) == (Outcome.FAILED, None, rcode, ede)
+
+
+@pytest.mark.parametrize("name, rcode", [("nope.example.com", 3), ("hit-1.example.com", 0), ("dangle-1.example.com", 3)])
+def test_answers_keep_their_code_without_a_reason(stub, name, rcode):
+    result = ask(engine_for(stub), name)
+    assert (result.rcode, result.ede) == (rcode, None)
+
+
+def test_a_timeout_has_no_code(stub):
+    dead = HuginnEngine(["127.0.0.1"], timeout=0.2, port=stub.port)
+    dead._send_udp = lambda transport, packet, address: None      # sent nowhere: nothing comes back
+    result = ask(dead, "nope.example.com")
+    assert (result.outcome, result.rcode, result.ede) == (Outcome.TIMEOUT, None, None)
 
 
 def test_a_dangling_cname_is_nxdomain_with_the_chain(stub):
@@ -170,7 +193,8 @@ def test_an_error_while_sending_is_failed(stub):
         raise OSError("network is unreachable")
 
     engine._send_udp = broken_send
-    assert ask(engine, "nope.example.com").outcome == Outcome.FAILED
+    result = ask(engine, "nope.example.com")
+    assert (result.outcome, result.rcode) == (Outcome.FAILED, None)     # no answer, so no code: an "other failure"
     assert engine._in_flight == {}
 
 
@@ -231,8 +255,8 @@ class RecordingPool:
     async def pick(self):
         return self.server
 
-    def record(self, server, answered):
-        self.recorded.append((server, answered))
+    def record(self, result):
+        self.recorded.append((result.server, result.outcome))
 
 
 def test_with_a_pool_the_pool_chooses_and_hears_how_it_went(stub):
@@ -240,7 +264,7 @@ def test_with_a_pool_the_pool_chooses_and_hears_how_it_went(stub):
     engine.pool = RecordingPool("127.0.0.1")
     assert ask(engine, "nope.example.com").server == "127.0.0.1"
     assert ask(engine, "fail-1.example.com").outcome == Outcome.FAILED
-    assert engine.pool.recorded == [("127.0.0.1", True), ("127.0.0.1", False)]
+    assert engine.pool.recorded == [("127.0.0.1", Outcome.NXDOMAIN), ("127.0.0.1", Outcome.FAILED)]
 
 
 def test_a_named_server_is_asked_directly_and_not_recorded(stub):
@@ -248,3 +272,58 @@ def test_a_named_server_is_asked_directly_and_not_recorded(stub):
     engine.pool = RecordingPool("192.0.2.53")
     assert asyncio.run(engine.query("nope.example.com", A, server="127.0.0.1")).outcome == Outcome.NXDOMAIN
     assert engine.pool.recorded == []
+
+
+
+# --- the recursion flag ---
+
+def test_a_resolver_says_it_resolves(stub):
+    assert ask(engine_for(stub), "nope.example.com").recursive is True      # a plain NXDOMAIN carries it too
+    assert ask(engine_for(stub), "hit-1.example.com").recursive is True
+
+
+def test_a_server_that_only_answers_for_its_own_zones_says_so():
+    with StubServer(behaviour="not_recursive") as server:
+        result = ask(engine_for(server), "nope.example.com")
+    assert (result.outcome, result.recursive) == (Outcome.NOERROR, False)
+
+
+def test_a_plain_nxdomain_keeps_the_flag_too():
+    # a plain NXDOMAIN is never parsed, so the flag has to come from the header: a referral-style server sends RA off
+    from Huginn.HuginnBench import build_response
+    from Huginn.HuginnWire import encode_query, encode_question, FLAG_RA
+    packet = bytearray(build_response(encode_query(7, encode_question("nope.example.com", A))))
+    flags = int.from_bytes(packet[2:4], "big") & ~FLAG_RA
+    packet[2:4] = flags.to_bytes(2, "big")
+    result = HuginnEngine(["127.0.0.1"], timeout=1.0)._classify(bytes(packet), "127.0.0.1")
+    assert (result.outcome, result.message, result.recursive) == (Outcome.NXDOMAIN, None, False)
+
+
+
+# --- compact denial (a zone hosted like Cloudflare's: NOERROR + NSEC with NXNAME instead of NXDOMAIN) ---
+
+@pytest.fixture(scope="module")
+def compact():
+    with StubServer(behaviour="compact") as server:
+        yield server
+
+
+def test_a_name_that_does_not_exist_in_a_compact_zone_is_nxdomain(compact):
+    result = ask(engine_for(compact), "nope.example.com")
+    assert (result.outcome, result.message) == (Outcome.NXDOMAIN, None)
+
+
+def test_a_name_that_exists_without_an_address_in_a_compact_zone_still_exists(compact):
+    result = ask(engine_for(compact), "txt-1.example.com")
+    assert result.outcome == Outcome.NOERROR and result.message.answer == []
+
+
+def test_a_hit_in_a_compact_zone_is_a_hit_and_its_other_types_exist(compact):
+    assert answer_values(ask(engine_for(compact), "hit-1.example.com")) == [("hit-1.example.com.", A, ["192.0.2.1"])]
+    assert ask(engine_for(compact), "hit-1.example.com", AAAA).outcome == Outcome.NOERROR
+
+
+def test_a_dangling_cname_into_a_compact_zone_is_nxdomain_with_the_chain(compact):
+    result = ask(engine_for(compact), "dangle-1.example.com")
+    assert result.outcome == Outcome.NXDOMAIN
+    assert answer_values(result) == [("dangle-1.example.com.", dns.rdatatype.CNAME, ["gone.compact.test."])]

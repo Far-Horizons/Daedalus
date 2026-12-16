@@ -7,8 +7,8 @@ import dns.rdatatype
 import dns.rrset
 import pytest
 from Huginn import HuginnResolverPool as pool_module
-from Huginn.HuginnResolverPool import (ResolverPool, CANARY_PARENT, CANARY_LABEL_LENGTH, KNOWN_NAME, HEALTH_WINDOW,
-                                       BENCH_FIRST, BENCH_MAX, EMPTY_POOL_LIMIT)
+from Huginn.HuginnResolverPool import (ResolverPool, CANARY_PARENT, CANARY_LABEL_LENGTH, KNOWN_NAME, TIMEOUTS_IN_A_ROW, ERROR, NO_ANSWER, REFUSED, INVENTED, WRONG_KNOWN,
+                                       NOT_RECURSIVE, CLAIMS_EXISTS, SERVER_FAILURE, OTHER_FAILURE)
 from Huginn.HuginnEngine import EngineResult, Outcome
 
 A = dns.rdatatype.A
@@ -42,6 +42,34 @@ class FakeResolvers:
         kind = self.kinds[server]
         if kind == "timeout":
             return EngineResult(Outcome.TIMEOUT, None, server)
+        if kind == "refused":
+            return EngineResult(Outcome.FAILED, None, server, rcode=5)
+        if kind == "servfail":
+            return EngineResult(Outcome.FAILED, None, server, rcode=2)
+        if kind == "unreachable":
+            return EngineResult(Outcome.FAILED, None, server)              # no answer code: the server couldn't be reached
+        if kind == "notimp":
+            return EngineResult(Outcome.FAILED, None, server, rcode=4)     # NOTIMP, an error code without a label of its own
+        if kind == "refused_known":
+            # the made-up name is answered, the known one refused
+            return EngineResult(Outcome.FAILED, None, server, rcode=5) if name == KNOWN_NAME else EngineResult(Outcome.NXDOMAIN, None, server)
+        if kind == "half_timeout" and name == KNOWN_NAME:
+            return EngineResult(Outcome.TIMEOUT, None, server)      # the made-up name is answered, the known one isn't
+        if kind == "not_recursive":
+            # a server that only answers for its own zones: RA off, an empty NOERROR (a referral) for anything
+            return EngineResult(Outcome.NOERROR, message(name), server, recursive=False)
+        if kind == "nodata":
+            # a resolver that says the made-up name exists, without records
+            if name != KNOWN_NAME:
+                return EngineResult(Outcome.NOERROR, message(name), server)
+        if kind == "right_without_ra":
+            # both answers right, but RA left off: passes, the flag only labels failures
+            if name == KNOWN_NAME:
+                return EngineResult(Outcome.NOERROR, message(name, ["1.1.1.1"]), server, recursive=False)
+            return EngineResult(Outcome.NXDOMAIN, None, server, recursive=False)
+        if kind == "timeout_and_refused":
+            # the known name times out, the made-up one is refused
+            return EngineResult(Outcome.TIMEOUT if name == KNOWN_NAME else Outcome.FAILED, None, server)
         if kind == "bug":
             raise ValueError("simulated bug")
         if name == KNOWN_NAME:
@@ -67,6 +95,8 @@ class FakeClock:
 
 
 def make_pool(kinds, rate=10, **kwargs):
+    # the turn order stays the list order (no shuffle), so tests can check it; test_the_turn_order_is_shuffled covers the shuffle
+    kwargs.setdefault("shuffle", lambda servers: None)
     fake = FakeResolvers(kinds)
     clock = FakeClock()
     pool = ResolverPool(list(kinds), rate, ask=fake.ask, clock=clock, sleep=clock.sleep, **kwargs)
@@ -79,25 +109,35 @@ def run(coroutine):
 
 # --- the canaries ---
 
-@pytest.mark.parametrize("kind, passes", [
-    ("honest", True),
-    ("only_one", True),     # one of the two known addresses is enough
-    ("hijack", False),      # invents an address for a name that doesn't exist
-    ("chain", False),       # a CNAME for the made-up name: no wildcard there, so that's made up too
-    ("wrong", False),       # the known name with a wrong address
-    ("extra", False),       # the right addresses plus one that isn't
-    ("empty", False),       # the known name without any address
-    ("timeout", False),
-    ("bug", False),
+@pytest.mark.parametrize("kind, reason", [
+    ("honest", None),
+    ("only_one", None),         # one of the two known addresses is enough
+    ("hijack", INVENTED),       # invents an address for a name that doesn't exist
+    ("nodata", CLAIMS_EXISTS),  # says the made-up name exists, without any records
+    ("not_recursive", NOT_RECURSIVE),   # RA off: not a resolver, whatever it answered
+    ("right_without_ra", None), # RA off, but both answers right: the flag only labels failures
+    ("chain", INVENTED),        # a CNAME for the made-up name: no wildcard there, so that's made up too
+    ("wrong", WRONG_KNOWN),     # the known name with a wrong address
+    ("extra", WRONG_KNOWN),     # the right addresses plus one that isn't
+    ("empty", WRONG_KNOWN),     # the known name without any address
+    ("timeout", NO_ANSWER),
+    ("half_timeout", NO_ANSWER),    # one of the two unanswered is enough
+    ("timeout_and_refused", NO_ANSWER),     # a timeout counts first: no answer at all says the most about the connection
+    ("refused", REFUSED),
+    ("refused_known", REFUSED),     # one of the two refused is enough
+    ("servfail", SERVER_FAILURE),
+    ("unreachable", OTHER_FAILURE),
+    ("notimp", OTHER_FAILURE),
+    ("bug", ERROR),
 ])
-def test_canaries(kind, passes):
+def test_canaries(kind, reason):
     pool, _, _ = make_pool({"192.0.2.1": kind})
-    assert run(pool.passes_canaries("192.0.2.1")) is passes
+    assert run(pool.canary_failure("192.0.2.1")) == reason
 
 
 def test_the_canaries_ask_only_a_made_up_name_under_example_com_and_the_known_name():
     pool, fake, _ = make_pool({"192.0.2.1": "honest"})
-    run(pool.passes_canaries("192.0.2.1"))
+    run(pool.canary_failure("192.0.2.1"))
     names = [name for _, name in fake.asked]
     assert KNOWN_NAME in names and len(names) == 2
     other = next(name for name in names if name != KNOWN_NAME)
@@ -107,8 +147,8 @@ def test_the_canaries_ask_only_a_made_up_name_under_example_com_and_the_known_na
 
 def test_each_check_makes_up_a_new_name():
     pool, fake, _ = make_pool({"192.0.2.1": "honest"})
-    run(pool.passes_canaries("192.0.2.1"))
-    run(pool.passes_canaries("192.0.2.1"))
+    run(pool.canary_failure("192.0.2.1"))
+    run(pool.canary_failure("192.0.2.1"))
     made_up = [name for _, name in fake.asked if name != KNOWN_NAME]
     assert len(set(made_up)) == 2
 
@@ -120,7 +160,24 @@ def test_check_all_keeps_the_ones_that_pass_in_list_order():
     assert run(pool.check_all(on_checked=checked.append)) == 2
     assert pool.active == ["192.0.2.1", "192.0.2.3"]
     assert set(pool.states) == {"192.0.2.1", "192.0.2.3"}     # the failing ones are gone for good
-    assert sorted(checked) == [False, False, True, True]
+    assert sorted(checked, key=str) == sorted([None, None, INVENTED, NO_ANSWER], key=str)
+
+
+def test_check_all_counts_the_failures_by_reason():
+    kinds = {"192.0.2.1": "honest", "192.0.2.2": "hijack", "192.0.2.3": "timeout", "192.0.2.4": "timeout",
+             "192.0.2.5": "wrong", "192.0.2.6": "refused", "192.0.2.7": "servfail", "192.0.2.8": "servfail", "192.0.2.9": "unreachable"}
+    pool, _, _ = make_pool(kinds)
+    run(pool.check_all())
+    assert dict(pool.failures) == {INVENTED: 1, NO_ANSWER: 2, WRONG_KNOWN: 1, REFUSED: 1, SERVER_FAILURE: 2, OTHER_FAILURE: 1}
+    # the summary order is fixed, and only reasons that occurred are listed
+    assert pool.describe_failures() == ("2 no answer, 1 refused, 2 server failure, 1 other failure, 1 invented an answer, "
+                                        "1 wrong known answer")
+
+
+def test_nothing_failed_means_nothing_to_describe():
+    pool, _, _ = make_pool({"192.0.2.1": "honest"})
+    run(pool.check_all())
+    assert (dict(pool.failures), pool.describe_failures()) == ({}, "")
 
 
 # --- taking turns ---
@@ -148,7 +205,25 @@ def test_a_resolver_gets_at_most_its_rate():
         [("192.0.2.1", 0.0), ("192.0.2.2", 0.0), ("192.0.2.1", 0.1), ("192.0.2.2", 0.1), ("192.0.2.1", 0.2)]
 
 
-# --- health: benching ---
+
+def test_the_turn_order_is_shuffled_after_the_canaries():
+    # a real shuffle: the list's order (often sorted by address, so network by network) is not the turn order
+    servers = [f"192.0.2.{i}" for i in range(1, 51)]
+    fake = FakeResolvers({server: "honest" for server in servers})
+    clock = FakeClock()
+    pool = ResolverPool(servers, 10, ask=fake.ask, clock=clock, sleep=clock.sleep)
+    run(pool.check_all())
+    assert sorted(pool.active) == sorted(servers) and pool.active != servers   # same 50 (1 in 50! to fail by chance)
+
+
+def test_only_the_ones_that_passed_are_shuffled():
+    pool, _, _ = make_pool({"192.0.2.1": "honest", "192.0.2.2": "hijack", "192.0.2.3": "honest", "192.0.2.4": "honest"},
+                           shuffle=lambda servers: servers.reverse())
+    run(pool.check_all())
+    assert pool.active == ["192.0.2.4", "192.0.2.3", "192.0.2.1"]
+
+
+# --- the referee's verdicts: dropping resolvers ---
 
 def checked_pool(count=2, **kwargs):
     pool, fake, clock = make_pool({f"192.0.2.{i}": "honest" for i in range(1, count + 1)}, **kwargs)
@@ -156,140 +231,170 @@ def checked_pool(count=2, **kwargs):
     return pool, fake, clock
 
 
-def test_half_of_the_last_queries_unanswered_benches_a_resolver():
-    pool, _, clock = checked_pool()
-    for answered in [True] * (HEALTH_WINDOW // 2) + [False] * (HEALTH_WINDOW // 2):
-        pool.record("192.0.2.1", answered)
+def failed(server, rcode=None, ede=None):
+    return EngineResult(Outcome.FAILED, None, server, rcode=rcode, ede=ede)
+
+
+def timeout(server):
+    return EngineResult(Outcome.TIMEOUT, None, server)
+
+
+@pytest.mark.parametrize("rcode", [5, 2, 4, None])     # refused, server failure, another code, unreachable
+def test_an_error_answer_the_referee_answered_drops_a_resolver_at_once(rcode):
+    pool, _, _ = checked_pool()
+    pool.at_fault(failed("192.0.2.1", rcode=rcode))
+    assert pool.active == ["192.0.2.2"] and pool.states["192.0.2.1"].dropped
+    assert pool.dropped() == 1
+
+
+def test_one_timeout_is_forgiven_the_second_in_a_row_drops():
+    assert TIMEOUTS_IN_A_ROW == 2
+    pool, _, _ = checked_pool()
+    pool.at_fault(timeout("192.0.2.1"))
+    assert "192.0.2.1" in pool.active
+    pool.at_fault(timeout("192.0.2.1"))
     assert pool.active == ["192.0.2.2"]
-    assert pool.states["192.0.2.1"].benched_until == clock.now + BENCH_FIRST
-    assert pool.benched() == 1
 
 
-def test_just_under_half_keeps_it():
+def test_an_answered_query_between_timeouts_starts_the_count_over():
     pool, _, _ = checked_pool()
-    for answered in [True] * (HEALTH_WINDOW // 2 + 1) + [False] * (HEALTH_WINDOW // 2 - 1):
-        pool.record("192.0.2.1", answered)
+    pool.at_fault(timeout("192.0.2.1"))
+    pool.record(EngineResult(Outcome.NXDOMAIN, None, "192.0.2.1"))
+    pool.at_fault(timeout("192.0.2.1"))
     assert "192.0.2.1" in pool.active
-
-
-def test_a_resolver_is_only_judged_on_a_full_window():
-    pool, _, _ = checked_pool()
-    for _ in range(HEALTH_WINDOW - 1):
-        pool.record("192.0.2.1", False)
-    assert "192.0.2.1" in pool.active
-    pool.record("192.0.2.1", False)
+    pool.at_fault(timeout("192.0.2.1"))
     assert "192.0.2.1" not in pool.active
+
+
+def test_a_failure_the_referee_could_not_answer_either_neither_counts_nor_resets():
+    pool, _, _ = checked_pool()
+    pool.at_fault(timeout("192.0.2.1"))
+    pool.record(timeout("192.0.2.1"))                       # the referee failed too: no verdict, and not an answer
+    pool.record(failed("192.0.2.1", rcode=2))
+    assert pool.states["192.0.2.1"].timeouts_in_a_row == 1 and "192.0.2.1" in pool.active
+    pool.at_fault(timeout("192.0.2.1"))
+    assert "192.0.2.1" not in pool.active
+
+
+def test_failures_alone_never_drop_a_resolver():
+    # without the referee's verdict a failure could be the target's: only at_fault drops
+    pool, _, _ = checked_pool()
+    for _ in range(100):
+        pool.record(timeout("192.0.2.1"))
+        pool.record(failed("192.0.2.1", rcode=5))
+    assert pool.active == ["192.0.2.1", "192.0.2.2"]
+
+
+def test_a_fault_after_the_drop_is_counted_and_nothing_more():
+    # an answer still on its way when the resolver was dropped
+    warnings = []
+    pool, _, _ = checked_pool(warn=warnings.append)
+    pool.at_fault(failed("192.0.2.1", rcode=5))
+    pool.at_fault(failed("192.0.2.1", rcode=5))
+    pool.at_fault(timeout("192.0.2.1"))
+    pool.at_fault(timeout("192.0.2.1"))
+    assert pool.states["192.0.2.1"].faults == 4 and pool.active == ["192.0.2.2"] and warnings == []
 
 
 def test_answers_for_a_resolver_not_in_the_pool_are_ignored():
     pool, _, _ = checked_pool()
-    pool.record("203.0.113.1", False)       # not on the list
-    assert pool.active == ["192.0.2.1", "192.0.2.2"]
+    pool.record(timeout("203.0.113.1"))       # not on the list
+    assert pool.active == ["192.0.2.1", "192.0.2.2"] and pool.unanswered == {}
 
 
-def test_a_warning_when_fewer_than_a_tenth_are_left():
+def test_warnings_when_fewer_than_a_tenth_are_left_and_when_none_are():
     warnings = []
-    pool, _, _ = checked_pool(count=20, warn=warnings.append)
-    for server in [f"192.0.2.{i}" for i in range(1, 19)]:       # 18 benched, 2 left: 10%, not fewer yet
-        for _ in range(HEALTH_WINDOW):
-            pool.record(server, False)
+    pool, _, _ = checked_pool(count=30, warn=warnings.append)
+    for server in [f"192.0.2.{i}" for i in range(1, 28)]:       # 27 dropped, 3 left: 10%, not fewer yet
+        pool.at_fault(failed(server, rcode=5))
     assert warnings == []
-    for _ in range(HEALTH_WINDOW):
-        pool.record("192.0.2.19", False)                       # 1 left
-    assert len(warnings) == 1 and "only 1 of the 20" in warnings[0]
-    for _ in range(HEALTH_WINDOW):
-        pool.record("192.0.2.20", False)
-    assert len(warnings) == 1                                   # once
+    pool.at_fault(failed("192.0.2.28", rcode=5))                # 2 left
+    assert len(warnings) == 1 and warnings[0].startswith("only 2 of the 30 resolvers that passed the canaries are left")
+    pool.at_fault(failed("192.0.2.29", rcode=5))                # 1 left: warned once already
+    assert len(warnings) == 1
+    pool.at_fault(failed("192.0.2.30", rcode=5))                # none left
+    assert len(warnings) == 2
+    assert warnings[1] == ("every one of the 30 resolvers that passed the canaries has been dropped (the referee found each "
+                           "at fault); carrying on through the trusted resolvers alone")
 
 
-# --- re-checks ---
-
-def bench(pool, server):
-    for _ in range(HEALTH_WINDOW):
-        pool.record(server, False)
-
-
-def test_a_benched_resolver_that_passes_its_recheck_is_back_with_a_clean_slate():
-    pool, fake, clock = checked_pool()
-    bench(pool, "192.0.2.1")
-    run(pool._recheck(pool.states["192.0.2.1"]))
-    state = pool.states["192.0.2.1"]
-    assert pool.active == ["192.0.2.2", "192.0.2.1"]
-    assert (state.benched_until, state.bench_time, len(state.recent)) == (None, BENCH_FIRST, 0)
+def test_picking_from_an_empty_pool_is_a_bug():
+    # the resolver goes to the trusted resolvers before it would ever ask an empty pool
+    pool, _, _ = checked_pool(count=1)
+    pool.at_fault(failed("192.0.2.1", rcode=5))
+    with pytest.raises(RuntimeError, match="no resolver left"):
+        run(pool.pick())
 
 
-def test_a_failed_recheck_doubles_the_wait_up_to_the_maximum():
-    pool, fake, clock = checked_pool()
-    bench(pool, "192.0.2.1")
-    fake.kinds["192.0.2.1"] = "timeout"
-    waits = []
-    for _ in range(8):
-        run(pool._recheck(pool.states["192.0.2.1"]))
-        state = pool.states["192.0.2.1"]
-        waits.append(state.benched_until - clock.now)
-    assert waits == [20, 40, 80, 160, 300, 300, 300, 300]
-    assert BENCH_MAX == 300 and "192.0.2.1" not in pool.active
+# --- the usage summary ---
+
+def test_every_query_is_counted_per_resolver_and_failures_by_kind():
+    pool, _, _ = checked_pool()
+    for result in [EngineResult(Outcome.NOERROR, None, "192.0.2.1"), EngineResult(Outcome.NXDOMAIN, None, "192.0.2.1"),
+                   EngineResult(Outcome.TIMEOUT, None, "192.0.2.1"), EngineResult(Outcome.TIMEOUT, None, "192.0.2.1"),
+                   failed("192.0.2.1", rcode=5), failed("192.0.2.2", rcode=2), failed("192.0.2.2"), failed("192.0.2.2", rcode=4)]:
+        pool.record(result)
+    assert (pool.states["192.0.2.1"].asked, pool.states["192.0.2.1"].unanswered) == (5, 3)
+    assert (pool.states["192.0.2.2"].asked, pool.states["192.0.2.2"].unanswered) == (3, 3)
+    assert dict(pool.unanswered) == {NO_ANSWER: 2, REFUSED: 1, SERVER_FAILURE: 1, OTHER_FAILURE: 2}
 
 
-def test_the_recheck_loop_rechecks_only_when_the_bench_is_over():
-    pool, fake, clock = checked_pool()
-    bench(pool, "192.0.2.1")
-    asked_before = len(fake.asked)
-
-    async def loop_until(seconds_or_back):
-        # the fake loop advances the clock 1 s per round; stop at that clock time, or once the resolver is back
-        pool.start_rechecks()
-        end = clock.now + seconds_or_back
-        for _ in range(10_000):
-            await asyncio.sleep(0)
-            if "192.0.2.1" in pool.active or (clock.now >= end and not pool.states["192.0.2.1"].rechecking):
-                break
-        await pool.stop()
-
-    run(loop_until(BENCH_FIRST - 2))        # too early: nothing asked
-    assert len(fake.asked) == asked_before
-    run(loop_until(30))
-    assert "192.0.2.1" in pool.active
-    # a re-check only ever uses the canaries
-    assert {name for _, name in fake.asked[asked_before:]} - {KNOWN_NAME} and \
-        all(name == KNOWN_NAME or name.endswith("." + CANARY_PARENT) for _, name in fake.asked[asked_before:])
+def test_reasons_are_counted_for_error_answers_only():
+    pool, _, _ = checked_pool()
+    pool.record(failed("192.0.2.1", rcode=5, ede=15))
+    pool.record(failed("192.0.2.1", rcode=5, ede=15))
+    pool.record(failed("192.0.2.2", rcode=5))
+    pool.record(failed("192.0.2.2", rcode=2, ede=22))
+    pool.record(EngineResult(Outcome.TIMEOUT, None, "192.0.2.1"))      # a timeout has no reason to give
+    assert dict(pool.reasons_given) == {(REFUSED, 15): 2, (REFUSED, None): 1, (SERVER_FAILURE, 22): 1}
+    assert pool.describe_reasons() == "refused: 2 blocked, 1 none; server failure: 1 no reachable authority"
 
 
-# --- an empty pool ---
-
-def test_with_every_resolver_benched_a_query_waits_and_the_run_is_stopped_after_two_minutes():
-    stops = []
-    pool, fake, clock = checked_pool(count=1, on_exhausted=stops.append)
-    bench(pool, "192.0.2.1")
-    start = clock.now
-
-    async def pick_until_stopped():
-        task = asyncio.create_task(pool.pick())
-        for _ in range(100_000):        # a limit, so a regression fails instead of hanging
-            if stops:
-                break
-            await asyncio.sleep(0)
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-    run(pick_until_stopped())
-    assert len(stops) == 1 and "no resolver in the pool" in stops[0]
-    assert clock.now - start >= EMPTY_POOL_LIMIT
+def test_the_usage_summary_splits_the_unanswered_by_resolver():
+    pool, _, _ = checked_pool(count=4)
+    for result in [EngineResult(Outcome.TIMEOUT, None, "192.0.2.1"), failed("192.0.2.1", rcode=5, ede=15),
+                   EngineResult(Outcome.TIMEOUT, None, "192.0.2.1")]:          # never answered: 3 unanswered
+        pool.record(result)
+    for outcome in [Outcome.NOERROR, Outcome.TIMEOUT, Outcome.NXDOMAIN]:     # answered some: 1 unanswered
+        pool.record(EngineResult(outcome, None, "192.0.2.2"))
+    for outcome in [Outcome.NOERROR, Outcome.NXDOMAIN]:                      # answered every lookup
+        pool.record(EngineResult(outcome, None, "192.0.2.3"))
+    # 192.0.2.4 was never asked: left out
+    assert pool.describe_usage() == [
+        "resolver pool: 8 lookups to 3 resolvers (about 2.7 each); 4 unanswered (50%: 3 no answer, 1 refused, 0 server failure, 0 other failure)",
+        "resolver pool: 1 resolvers never answered (3 of the unanswered), 1 answered some (1), 1 answered every lookup",
+        "resolver pool: reasons given: refused: 1 blocked",
+    ]
 
 
-def test_a_waiting_query_goes_on_when_a_resolver_comes_back():
-    pool, fake, clock = checked_pool(count=1)
-    bench(pool, "192.0.2.1")
+def test_the_usage_summary_without_unanswered_lookups_is_one_line():
+    pool, _, _ = checked_pool()
+    pool.record(EngineResult(Outcome.NOERROR, None, "192.0.2.1"))
+    pool.record(EngineResult(Outcome.NXDOMAIN, None, "192.0.2.2"))
+    assert pool.describe_usage() == ["resolver pool: 2 lookups to 2 resolvers (about 1.0 each); 0 unanswered (0%: 0 no answer, 0 refused, 0 server failure, 0 other failure)"]
 
-    async def pick_after_comeback():
-        task = asyncio.create_task(pool.pick())
-        for _ in range(5):
-            await asyncio.sleep(0)
-        assert not task.done()
-        await pool._recheck(pool.states["192.0.2.1"])
-        return await task
 
-    assert run(pick_after_comeback()) == "192.0.2.1"
+def test_no_usage_summary_when_the_pool_was_never_asked():
+    pool, _, _ = checked_pool()
+    assert pool.describe_usage() == []
+
+
+# --- the referee's verdicts ---
+
+def test_a_fault_is_counted_for_the_resolver_and_by_kind():
+    pool, _, _ = checked_pool()
+    pool.at_fault(failed("192.0.2.1", rcode=5))
+    pool.at_fault(failed("192.0.2.1", rcode=5))
+    pool.at_fault(EngineResult(Outcome.TIMEOUT, None, "192.0.2.2"))
+    assert (pool.states["192.0.2.1"].faults, pool.states["192.0.2.2"].faults) == (2, 1)
+    assert dict(pool.faults) == {REFUSED: 2, NO_ANSWER: 1}
+    assert pool.describe_faults() == "1 no answer, 2 refused"
+
+
+def test_a_fault_for_a_resolver_not_in_the_pool_is_ignored():
+    pool, _, _ = checked_pool()
+    pool.at_fault(failed("203.0.113.1", rcode=5))
+    assert pool.faults == {} and pool.describe_faults() == ""
 
 
 # --- whole runs with a resolver list, on real sockets against stubs on 127.0.0.x (all on one port) ---
@@ -311,18 +416,20 @@ def stubs(stack, behaviours):
         yield stub
 
 
-def pool_run(tmp_path, behaviours, names, extra_lines=(), **settings):
+def pool_run(tmp_path, behaviours, names, extra_lines=(), input_names=(), unlisted=0, **settings):
+    # unlisted: the first stubs are only there as trusted resolvers, not on the list
     resolvers = tmp_path / "resolvers.txt"
-    resolvers.write_text("\n".join(list(extra_lines) + [f"127.0.0.{i}" for i in range(1, len(behaviours) + 1)]) + "\n")
+    resolvers.write_text("\n".join(list(extra_lines) + [f"127.0.0.{i}" for i in range(unlisted + 1, len(behaviours) + 1)]) + "\n")
     with ExitStack() as stack:
         servers = list(stubs(stack, behaviours))
+        # a per-resolver rate as high as the total, so even one resolver can carry it (only the capacity test lowers it)
         settings = {"scope": ["example.com"], "resolvers_path": resolvers, "resolver_rate": 1_000_000, "resolver_workers": 20,
-                    "per_resolver_rate": 10_000, "resolver_timeout": 0.3, **settings}
+                    "per_resolver_rate": 1_000_000, "resolver_timeout": 0.3, "trusted_resolvers": ["127.0.0.1"], **settings}
         resolver = HuginnResolver(HuginnConfig(**settings))
         resolver.engine.port = servers[0].port      # the stubs listen on a high port, not 53
         resolver.retry_cooldown = 0
         try:
-            result = resolver.resolve_all(names)
+            result = resolver.resolve_all(names, input_names=input_names)
         finally:
             pass
     return result, servers
@@ -341,10 +448,70 @@ def test_a_run_through_a_pool_uses_only_resolvers_that_passed(tmp_path, capsys):
     assert {d.name for d in result.resolved} == {f"hit-{i}.bench.example.com" for i in range(3)}
     assert [(d.name, d.target) for d in result.dangling] == [("dangle-1.bench.example.com", DANGLING_TARGET)]
     err = capsys.readouterr().err
-    assert "2 of 5 resolvers passed the canary checks" in err
-    assert "warning: 60% of the resolvers failed the canary checks" in err      # more than 30%: the list may be stale
-    assert "resolvers: 2 in use, 0 benched" in err
+    assert "2 of 5 resolvers passed the canary checks; failed: 1 no answer, 1 invented an answer, 1 wrong known answer" in err
+    assert "failed the canary checks;" not in err      # a share of failures alone is no reason to warn
+    assert "resolvers: 2 in use, 0 dropped" in err
     assert "resolver checks" in err.splitlines()[-1]                           # its own timer in the summary brackets
+
+
+
+def test_a_run_through_a_pool_ends_with_the_usage_summary(tmp_path, capsys):
+    # every stub answers fail- names with SERVFAIL, noauth- with SERVFAIL plus a reason, refused- with REFUSED plus "blocked";
+    # spread over both resolvers (they answer the rest). Each of the 3 names is tried 3 times: 9 error answers
+    names = NAMES + ["fail-1.bench.example.com", "noauth-1.bench.example.com", "refused-1.bench.example.com"]
+    pool_run(tmp_path, ["honest", "honest"], names, resolver_rtypes=["A"])
+    lines = capsys.readouterr().err.splitlines()
+    usage = [line for line in lines if line.startswith("resolver pool: ")]
+    assert len(usage) == 3
+    assert "to 2 resolvers" in usage[0] and usage[0].endswith(": 0 no answer, 3 refused, 6 server failure, 0 other failure)")
+    assert "0 resolvers never answered" in usage[1] and "2 answered some" in usage[1]
+    assert usage[2] == "resolver pool: reasons given: refused: 3 blocked; server failure: 3 no reachable authority, 3 none"
+    # the trusted resolver (127.0.0.1, the same stub) fails them too: the referee can't blame the pool
+    assert lines[-2] == "referee: 9 pool failures asked again through the trusted resolvers: 0 answered there, 9 failed there too"
+    assert lines[-1].startswith("done in ")         # the summary line stays last
+    assert lines[-5:-2] == usage
+
+
+def test_the_trusted_checks_status_line_shows_the_share_without_an_answer(tmp_path, capsys):
+    pool_run(tmp_path, ["honest"], NAMES)
+    confirming = [line for line in capsys.readouterr().err.splitlines() if line.startswith("confirming with trusted resolvers:")]
+    assert confirming and ", no answer: 0%, " in confirming[-1]
+
+def test_a_resolver_that_refuses_the_target_is_overruled_by_the_referee(tmp_path, capsys):
+    # 127.0.0.2 passes the canaries but refuses every name of the target ("blocked"); 127.0.0.1 is honest and also the
+    # trusted resolver. The referee answers what it refused, so the results are right, the pacer never hears of a failure
+    # (no slowing down; 150 names: more than a pacer window), and its first refusal drops it
+    names = NAMES + [f"m{i}.bench.example.com" for i in range(150)]
+    result, (honest, refusing) = pool_run(tmp_path, ["honest", "refuse_target"], names, resolver_rtypes=["A"])
+    assert {d.name for d in result.resolved} == {f"hit-{i}.bench.example.com" for i in range(3)}
+    assert [(d.name, d.target) for d in result.dangling] == [("dangle-1.bench.example.com", DANGLING_TARGET)]
+    assert result.failed == [] and result.unverified == []
+    lines = capsys.readouterr().err.splitlines()
+    assert not any(line.startswith("slowing down") for line in lines)
+    referee = next(line for line in lines if line.startswith("referee: "))
+    refused = refusing.counts["received"] - 2           # all but its two canaries
+    # dropped at its first refusal; the queries already on their way to it (at most one per worker) are refused too
+    assert 1 <= refused <= 20
+    assert referee == (f"referee: {refused} pool failures asked again through the trusted resolvers: {refused} answered there "
+                       f"(the pool resolver's fault: {refused} refused; 1 resolvers dropped), 0 failed there too")
+    assert any("resolvers: 1 in use, 1 dropped" in line for line in lines)
+    assert f"reasons given: refused: {refused} blocked" in "\n".join(lines)
+
+
+
+def test_when_every_pool_resolver_is_dropped_the_run_carries_on_through_the_trusted_resolvers(tmp_path, capsys):
+    # the list holds only 127.0.0.2, which refuses the target; 127.0.0.1 (honest) is only the trusted resolver
+    names = NAMES + [f"m{i}.bench.example.com" for i in range(150)]
+    result, (trusted, refusing) = pool_run(tmp_path, ["honest", "refuse_target"], names, resolver_rtypes=["A"], unlisted=1)
+    assert result.complete and result.failed == [] and result.unverified == []
+    assert {d.name for d in result.resolved} == {f"hit-{i}.bench.example.com" for i in range(3)}
+    assert [(d.name, d.target) for d in result.dangling] == [("dangle-1.bench.example.com", DANGLING_TARGET)]
+    assert refusing.counts["received"] - 2 <= 20         # its canaries, then only what was on its way when it was dropped
+    lines = capsys.readouterr().err.splitlines()
+    assert ("warning: every one of the 1 resolvers that passed the canaries has been dropped (the referee found each at "
+            "fault); carrying on through the trusted resolvers alone") in lines
+    assert not any(line.startswith("slowing down") for line in lines)
+    assert any("resolvers: 0 in use, 1 dropped" in line for line in lines)
 
 
 def test_a_run_where_no_resolver_passes_stops_before_the_target_hears_anything(tmp_path):
@@ -364,7 +531,8 @@ def test_an_old_list_gets_a_warning(tmp_path, capsys):
     os.utime(resolvers, (ten_days_ago, ten_days_ago))
     with StubServer() as stub:
         resolver = HuginnResolver(HuginnConfig(scope=["example.com"], resolvers_path=resolvers, resolver_rate=1_000_000,
-                                               resolver_workers=20, per_resolver_rate=10_000, resolver_timeout=0.3))
+                                               resolver_workers=20, per_resolver_rate=10_000, resolver_timeout=0.3,
+                                               trusted_resolvers=["127.0.0.1"]))
         resolver.engine.port = stub.port
         resolver.resolve_all(NAMES[:2])
     assert "is 10 days old; public resolver lists go stale quickly" in capsys.readouterr().err
@@ -372,7 +540,9 @@ def test_an_old_list_gets_a_warning(tmp_path, capsys):
 
 def test_a_fresh_list_that_mostly_passes_gets_no_warning(tmp_path, capsys):
     pool_run(tmp_path, ["honest", "honest", "honest"], NAMES[:3])
-    assert "warning" not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "warning" not in err
+    assert "3 of 3 resolvers passed the canary checks\n" in err      # no "failed:" part when nothing failed
 
 
 def test_a_list_without_any_address_is_refused_at_startup(tmp_path):
@@ -380,3 +550,87 @@ def test_a_list_without_any_address_is_refused_at_startup(tmp_path):
     resolvers.write_text("# nothing here\nnot-an-ip\n")
     with pytest.raises(ValueError, match="holds no resolver IP addresses"):
         HuginnResolver(HuginnConfig(scope=["example.com"], resolvers_path=resolvers))
+
+
+# --- the trusted resolvers as a fixed pool ---
+
+def test_a_fixed_pool_takes_turns_without_canaries():
+    clock = FakeClock()
+    pool = ResolverPool.fixed(["192.0.2.1", "192.0.2.2"], 10, clock=clock, sleep=clock.sleep)
+    start = clock.now
+
+    async def picks():
+        return [(await pool.pick(), round(clock.now - start, 3)) for _ in range(3)]
+
+    assert run(picks()) == [("192.0.2.1", 0.0), ("192.0.2.2", 0.0), ("192.0.2.1", 0.1)]
+    assert pool.passed == 2
+
+
+# --- a liar on the pool, an honest trusted resolver: whole runs on real sockets ---
+
+def test_lies_from_the_pool_are_caught_by_the_trusted_resolver(tmp_path, capsys):
+    # 127.0.0.1 is the honest trusted resolver, 127.0.0.2 the pool: it passes both canaries, but claims lie-* names exist
+    # and denies hit-* names
+    resolvers = tmp_path / "resolvers.txt"
+    resolvers.write_text("127.0.0.2\n")
+    with StubServer(host="127.0.0.1") as trusted:
+        with StubServer(host="127.0.0.2", port=trusted.port, behaviour="liar") as liar:
+            resolver = HuginnResolver(HuginnConfig(scope=["example.com"], resolvers_path=resolvers, trusted_resolvers=["127.0.0.1"],
+                                                   resolver_rate=1_000_000, resolver_workers=20, per_resolver_rate=10_000, resolver_timeout=0.3))
+            resolver.engine.port = trusted.port
+            resolver.retry_cooldown = 0
+            result = resolver.resolve_all(["lie-1.bench.example.com", "hit-1.bench.example.com"],
+                                          input_names=["hit-2.bench.example.com", "nope.bench.example.com", "lie-2.bench.example.com"])
+    # the invented one is not a find; the generated hit the liar denied is lost (misses aren't asked again: the price of speed)
+    assert [d.name for d in result.unverified] == ["lie-1.bench.example.com"]
+    assert result.resolved and [(d.name, d.source.value) for d in result.resolved] == [("hit-2.bench.example.com", "input")]
+    # known names: the one the liar denied is back, the ones that really don't exist are gone
+    assert sorted(result.gone) == ["lie-2.bench.example.com", "nope.bench.example.com"]
+    # the liar never got a wildcard probe: probes only go to the trusted resolver
+    # 2 canaries; A and AAAA for its two invented names; one A for each of the three it calls NXDOMAIN. No probe
+    assert liar.counts["received"] == 2 + 2 * 2 + 3
+
+
+def test_trusted_resolvers_must_be_ip_addresses():
+    with pytest.raises(ValueError, match="aren't an IP address"):
+        HuginnConfig(scope=["example.com"], trusted_resolvers=["dns.google"])
+    with pytest.raises(ValueError, match="at least one"):
+        HuginnConfig(scope=["example.com"], trusted_resolvers=[])
+    with pytest.raises(ValueError, match="trusted_rate"):
+        HuginnConfig(scope=["example.com"], trusted_rate=0)
+
+
+def test_a_warning_when_the_resolvers_that_passed_cannot_carry_the_rate(tmp_path, capsys):
+    # 2 resolvers pass, at 10/s each: at most 20 lookups/s, less than the 50 asked for
+    pool_run(tmp_path, ["honest", "honest", "hijack"], NAMES[:3], resolver_rate=50, per_resolver_rate=10)
+    assert "warning: the 2 resolvers that passed can carry at most 20 lookups/s (10 each), less than resolver_rate (50)" in capsys.readouterr().err
+
+
+def test_no_capacity_warning_when_they_can(tmp_path, capsys):
+    # exactly enough: 2 x 25 = 50
+    pool_run(tmp_path, ["honest", "honest"], NAMES[:3], resolver_rate=50, per_resolver_rate=25)
+    assert "can carry at most" not in capsys.readouterr().err
+
+
+def test_the_breakdown_names_servers_that_are_not_resolvers(tmp_path, capsys):
+    pool_run(tmp_path, ["honest", "not_recursive", "not_recursive"], NAMES[:3])
+    assert "1 of 3 resolvers passed the canary checks; failed: 2 not recursive" in capsys.readouterr().err
+
+
+
+# --- compact denial: resolvers in front of a zone like example.com on Cloudflare ---
+
+def test_a_resolver_passing_on_compact_denial_passes_the_canaries(tmp_path, capsys):
+    pool_run(tmp_path, ["compact", "compact"], NAMES[:3])
+    assert "2 of 2 resolvers passed the canary checks" in capsys.readouterr().err
+
+
+def test_a_whole_run_against_a_compact_zone(tmp_path):
+    # everything on the compact stub (pool and trusted): made-up names are gone, not "exists without IP"
+    names = ["nope-1.bench.example.com", "nope-2.bench.example.com", "hit-1.bench.example.com", "txt-1.bench.example.com", "dangle-1.bench.example.com"]
+    result, _ = pool_run(tmp_path, ["compact"], names, input_names=["old-1.bench.example.com"])
+    assert [d.name for d in result.resolved] == ["hit-1.bench.example.com"]
+    assert [d.name for d in result.exist_without_ip] == ["txt-1.bench.example.com"]
+    assert [(d.name, d.target) for d in result.dangling] == [("dangle-1.bench.example.com", "gone.compact.test")]
+    assert result.unverified == [] and result.wildcards == {}
+    assert result.gone == ["old-1.bench.example.com"]       # a known name that doesn't exist, confirmed the compact way

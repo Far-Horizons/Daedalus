@@ -13,37 +13,50 @@ STALL_SHARE = 0.50          # this share or more got no answer while already at 
 class Pacer:
     """Lets at most `rate` lookups start per second, and adapts the rate to how many recent lookups got no answer:
     halve it when many did (a quick, strong reaction), raise it by a small step when (almost) none did (a slow recovery).
-    One Pacer per run, so the resolver object itself keeps no per-run state."""
+    One Pacer per run, so the resolver object itself keeps no per-run state.
+    Only lookups that started after the last rate change count: the ones started before it tell how the old rate went,
+    and that has already been acted on (with a 2 s timeout, their failures would otherwise arrive seconds after the change
+    and halve the new rate for the same trouble)."""
 
-    def __init__(self, max_rate: float, min_rate: float, report=None, on_stall=None, clock=time.monotonic, sleep=asyncio.sleep):
+    def __init__(self, max_rate: float, min_rate: float, report=None, on_stall=None, clock=time.monotonic, sleep=asyncio.sleep,
+                 context=None):
         self.max_rate = max_rate
         self.min_rate = min_rate
         self.rate = max_rate
         self.report = report if report is not None else Console().info   # report is where rate changes are told
         self.on_stall = on_stall    # called with a message when the target has stalled; the caller decides what to do
+        self.context = context      # context() -> where the run is (e.g. "resolving 2m31s, 1,204/13,230"), put in the messages
         self.stalled = False
         self.clock = clock          # clock and sleep can be replaced, so tests don't have to wait in real time
         self.sleep = sleep
         self.next_start = 0.0       # the earliest moment the next lookup may start
         self.window: list[bool] = []    # one entry per finished lookup: did it get an answer?
         self.lookups = 0                # finished lookups in this run, for the status line
+        self.unanswered = 0             # ... of which got no answer, for the status line too
+        self.rate_changes = 0           # how many times the rate changed, to tell which lookups started at the current rate
 
-    async def wait_turn(self) -> None:
+    async def wait_turn(self) -> int:
         # claim the next free start time, then wait for it. There is no await between reading and updating
-        # next_start, so two workers can never claim the same start time
+        # next_start, so two workers can never claim the same start time.
+        # Returns rate_changes at the start: hand it back to record() when the lookup has finished
         now = self.clock()
         start = max(now, self.next_start)
         self.next_start = start + 1 / self.rate
         if start > now:
             await self.sleep(start - now)
+        return self.rate_changes
 
-    def record(self, got_answer: bool) -> None:
+    def record(self, got_answer: bool, started_with: int) -> None:
+        # started_with: what wait_turn returned for this lookup
         self.lookups += 1
+        self.unanswered += not got_answer
+        if started_with != self.rate_changes:
+            return      # started before the last rate change: about the old rate, which has already been acted on
         self.window.append(got_answer)
         if len(self.window) < PACE_WINDOW:
             return
         no_answer_share = self.window.count(False) / len(self.window)
-        self.window = []    # the next decision only looks at lookups made after this one
+        self.window = []    # the next decision only looks at lookups that finish after this one
         if no_answer_share >= SLOW_DOWN_SHARE:
             if self.rate > self.min_rate:
                 self._change_rate(max(self.min_rate, self.rate / 2), "slowing down", no_answer_share)
@@ -51,11 +64,17 @@ class Pacer:
                 # already as slow as allowed, and still most lookups get no answer
                 self.stalled = True
                 if self.on_stall is not None:
-                    self.on_stall(f"stalled: {no_answer_share:.0%} of the last {PACE_WINDOW} lookups got no answer, "
+                    self.on_stall(f"stalled{self._where()}: {no_answer_share:.0%} of the last {PACE_WINDOW} lookups got no answer, "
                                   f"even at the minimum rate of {self.min_rate:.3g} lookups/s")
         elif no_answer_share <= SPEED_UP_SHARE and self.rate < self.max_rate:
             self._change_rate(min(self.max_rate, self.rate + SPEED_UP_STEP * self.max_rate), "speeding up", no_answer_share)
 
+    def _where(self) -> str:
+        # " (resolving 2m31s, 1,204/13,230)" for the messages, or nothing without a context
+        where = self.context() if self.context is not None else ""
+        return f" ({where})" if where else ""
+
     def _change_rate(self, new_rate: float, what: str, no_answer_share: float) -> None:
-        self.report(f"{what}: {self.rate:.3g} -> {new_rate:.3g} lookups/s ({no_answer_share:.0%} of the last {PACE_WINDOW} lookups got no answer)")
+        self.report(f"{what}{self._where()}: {self.rate:.3g} -> {new_rate:.3g} lookups/s ({no_answer_share:.0%} of the last {PACE_WINDOW} lookups got no answer)")
         self.rate = new_rate
+        self.rate_changes += 1

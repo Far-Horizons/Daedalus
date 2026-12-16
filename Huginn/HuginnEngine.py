@@ -12,7 +12,7 @@
 # Sockets are opened on the first query of a run and closed by close(); a run (asyncio.run) gets fresh ones.
 from dataclasses import dataclass
 from enum import Enum
-from Huginn.HuginnWire import encode_question, encode_query, read_header, matches_question, is_plain_nxdomain, parse
+from Huginn.HuginnWire import encode_question, encode_query, read_header, matches_question, is_plain_nxdomain, parse, compact_denial, extended_error
 from Huginn.HuginnWire import RCODE_NOERROR, RCODE_NXDOMAIN
 import asyncio
 import random
@@ -38,6 +38,9 @@ class EngineResult:
     outcome: Outcome
     message: dns.message.Message | None     # the parsed answer, only when it holds records; never for a plain NXDOMAIN
     server: str                              # which server was asked
+    recursive: bool = True                   # the answer's RA flag: False means the server doesn't resolve for others
+    rcode: int | None = None                 # the answer's response code (REFUSED, SERVFAIL, ...); None without an answer
+    ede: int | None = None                   # an error answer's Extended DNS Error code (RFC 8914), if it gave one
 
 
 @dataclass
@@ -90,7 +93,7 @@ class HuginnEngine:
         if self.pool is not None:
             server = await self.pool.pick()
             result = await self._ask(server, name, rtype)
-            self.pool.record(server, result.outcome in (Outcome.NOERROR, Outcome.NXDOMAIN))
+            self.pool.record(result)
             return result
         return await self._ask(self.servers[attempt % len(self.servers)], name, rtype)
 
@@ -124,20 +127,27 @@ class HuginnEngine:
                 return EngineResult(Outcome.TIMEOUT, None, server)
             if not matches_question(packet, question) or read_header(packet).query_id != query_id:
                 return EngineResult(Outcome.FAILED, None, server)
-        return self._classify(packet, server)
+        return self._classify(packet, server, name, rtype)
 
-    def _classify(self, packet: bytes, server: str) -> EngineResult:
+    def _classify(self, packet: bytes, server: str, name: str = "", rtype: int = 0) -> EngineResult:
+        # name and rtype: what was asked, to recognise compact denial (an NXDOMAIN that comes as NOERROR)
         header = read_header(packet)
+        recursive, rcode = header.recursion_available, header.rcode
         if is_plain_nxdomain(header):
-            return EngineResult(Outcome.NXDOMAIN, None, server)     # the common case: nothing to parse
-        if header.rcode not in (RCODE_NOERROR, RCODE_NXDOMAIN):
-            return EngineResult(Outcome.FAILED, None, server)       # SERVFAIL, REFUSED, ...: says nothing about the name
+            return EngineResult(Outcome.NXDOMAIN, None, server, recursive, rcode)  # the common case: nothing to parse
+        if rcode not in (RCODE_NOERROR, RCODE_NXDOMAIN):
+            # SERVFAIL, REFUSED, ...: says nothing about the name. The reason the resolver gave, if any, is kept for the summary
+            return EngineResult(Outcome.FAILED, None, server, recursive, rcode, extended_error(packet))
         try:
             message = parse(packet)
         except dns.exception.DNSException:
-            return EngineResult(Outcome.FAILED, None, server)       # a malformed answer is as good as none
-        outcome = Outcome.NOERROR if header.rcode == RCODE_NOERROR else Outcome.NXDOMAIN
-        return EngineResult(outcome, message, server)
+            return EngineResult(Outcome.FAILED, None, server, recursive, rcode)   # a malformed answer is as good as none
+        if rcode == RCODE_NOERROR and name and compact_denial(message, name, rtype):
+            # "doesn't exist", said the compact way: an NXDOMAIN like any other. With a CNAME chain in front the chain is
+            # kept (a dangling CNAME); without one there's nothing to keep, like a plain NXDOMAIN
+            return EngineResult(Outcome.NXDOMAIN, message if message.answer else None, server, recursive, rcode)
+        outcome = Outcome.NOERROR if rcode == RCODE_NOERROR else Outcome.NXDOMAIN
+        return EngineResult(outcome, message, server, recursive, rcode)
 
     def _free_id(self, family: int, socket_index: int, key_server: tuple) -> int:
         # a random 16-bit ID that isn't in flight for this socket and server yet (65,536 IDs per socket and server)

@@ -9,7 +9,9 @@ import dns.rdatatype
 import dns.rrset
 import pytest
 from Huginn.HuginnWire import (encode_question, encode_query, read_header, matches_question, is_plain_nxdomain, parse,
-                               Header, HEADER_SIZE, RCODE_NXDOMAIN, RCODE_NOERROR, RCODE_SERVFAIL)
+                               Header, HEADER_SIZE, RCODE_NXDOMAIN, RCODE_NOERROR, RCODE_SERVFAIL, RCODE_REFUSED,
+                               extended_error, extended_error_name)
+import dns.edns
 
 # Everything here is checked against dnspython, in both directions: dnspython reads what HuginnWire builds,
 # and HuginnWire reads what dnspython builds. No sockets.
@@ -18,7 +20,8 @@ A, AAAA, MX, CNAME = dns.rdatatype.A, dns.rdatatype.AAAA, dns.rdatatype.MX, dns.
 
 
 def dnspython_query(name, rtype, query_id):
-    query = dns.message.make_query(name, rtype)
+    # with DNSSEC records requested (DO), which means EDNS (1,232 bytes, dnspython's default too)
+    query = dns.message.make_query(name, rtype, want_dnssec=True)
     query.id = query_id
     return query.to_wire()
 
@@ -45,7 +48,7 @@ def response_to(name, rtype=A, query_id=4242, rcode=dns.rcode.NOERROR, records=(
 
 @pytest.mark.parametrize("name, rtype", [("api.example.com", A), ("x.example.co.uk", AAAA), ("mail.example.com", MX), ("example.com", A)])
 def test_a_query_is_byte_for_byte_what_dnspython_sends(name, rtype):
-    # dnspython's resolver sends a plain query (RD set, no EDNS); so does Huginn, so nothing changes for the resolver
+    # RD set, one question, and an EDNS record with DO set: dnspython's make_query(..., want_dnssec=True), byte for byte
     assert query_bytes(name, rtype, query_id=4242) == dnspython_query(name, rtype, 4242)
 
 
@@ -53,6 +56,7 @@ def test_dnspython_reads_the_query_back():
     message = dns.message.from_wire(query_bytes("api.example.com", AAAA, query_id=7))
     assert message.id == 7
     assert message.flags & dns.flags.RD and not message.flags & dns.flags.QR
+    assert (message.edns, message.payload, bool(message.ednsflags & dns.flags.DO)) == (0, 1232, True)
     assert [question.to_text() for question in message.question] == ["api.example.com. IN AAAA"]
 
 
@@ -106,8 +110,9 @@ def test_a_record_type_outside_16_bits_raises(rtype):
 def test_read_header_of_an_answer():
     packet = response_to("api.example.com", query_id=999, records=[("api.example.com.", "A", "192.0.2.1"), ("api.example.com.", "A", "192.0.2.2")])
     # one record set holding two records: the header counts records, so 2
-    assert read_header(packet) == Header(query_id=999, is_response=True, opcode=0, truncated=False, rcode=RCODE_NOERROR,
-                                         question_count=1, answer_count=2, authority_count=0, additional_count=0)
+    # dnspython's make_response leaves RA off unless asked
+    assert read_header(packet) == Header(query_id=999, is_response=True, opcode=0, truncated=False, recursion_available=False,
+                                         rcode=RCODE_NOERROR, question_count=1, answer_count=2, authority_count=0, additional_count=0)
 
 
 def test_answer_count_counts_records():
@@ -197,3 +202,109 @@ def test_parse_gives_dnspythons_message_with_the_chain():
 def test_parse_of_a_malformed_packet_raises_a_dns_exception():
     with pytest.raises(dns.exception.DNSException):
         parse(response_to("api.example.com")[:20])
+
+
+def test_read_header_recursion_available():
+    query = dns.message.make_query("api.example.com", "A")
+    assert read_header(dns.message.make_response(query, recursion_available=True).to_wire()).recursion_available is True
+    assert read_header(dns.message.make_response(query, recursion_available=False).to_wire()).recursion_available is False
+
+
+
+# --- compact denial of existence (RFC 9824): NOERROR + an NSEC listing NXNAME means "doesn't exist" ---
+
+from Huginn.HuginnWire import compact_denial
+
+
+def compact_response(name, rtype="A", answer=(), nsec_owner=None, nsec_types="RRSIG NSEC NXNAME"):
+    query = dns.message.make_query(name, rtype, want_dnssec=True)
+    response = dns.message.make_response(query)
+    for owner, record_type, value in answer:
+        response.answer.append(dns.rrset.from_text(owner, 60, "IN", record_type, value))
+    if nsec_owner:
+        response.authority.append(dns.rrset.from_text(nsec_owner, 60, "IN", "NSEC", f"\\000.{nsec_owner} {nsec_types}"))
+    return response
+
+
+def test_an_nsec_listing_nxname_for_the_name_means_it_does_not_exist():
+    assert compact_denial(compact_response("nope.example.com", nsec_owner="nope.example.com."), "nope.example.com", A)
+
+
+def test_an_nsec_without_nxname_means_it_exists_without_that_type():
+    response = compact_response("txt.example.com", nsec_owner="txt.example.com.", nsec_types="TXT RRSIG NSEC")
+    assert not compact_denial(response, "txt.example.com", A)
+
+
+def test_no_nsec_at_all_says_nothing():
+    # what a resolver passes on when DNSSEC records weren't asked for: no proof either way
+    assert not compact_denial(compact_response("nope.example.com"), "nope.example.com", A)
+
+
+def test_an_nsec_for_another_name_says_nothing_about_this_one():
+    assert not compact_denial(compact_response("nope.example.com", nsec_owner="other.example.com."), "nope.example.com", A)
+
+
+def test_the_owner_is_compared_without_regard_to_case():
+    assert compact_denial(compact_response("Nope.Example.com", nsec_owner="nope.example.com."), "nope.example.com", A)
+
+
+def test_a_cname_chain_into_a_name_that_does_not_exist_is_denied_at_its_end():
+    # shop -> gone.provider.test, and gone.provider.test doesn't exist: a dangling CNAME
+    response = compact_response("shop.example.com", answer=[("shop.example.com.", "CNAME", "gone.provider.test.")], nsec_owner="gone.provider.test.")
+    assert compact_denial(response, "shop.example.com", A)
+
+
+def test_an_answer_with_the_asked_type_is_never_a_denial():
+    response = compact_response("api.example.com", answer=[("api.example.com.", "A", "192.0.2.1")], nsec_owner="api.example.com.")
+    assert not compact_denial(response, "api.example.com", A)
+
+
+def test_a_high_type_number_in_another_window_is_read_too():
+    # types above 255 live in their own window of the bitmap; NXNAME (128) is in window 0, a type like 65280 in window 255
+    response = compact_response("nope.example.com", nsec_owner="nope.example.com.", nsec_types="RRSIG NSEC NXNAME TYPE65280")
+    assert compact_denial(response, "nope.example.com", A)
+    response = compact_response("nope.example.com", nsec_owner="nope.example.com.", nsec_types="RRSIG NSEC TYPE65280")
+    assert not compact_denial(response, "nope.example.com", A)
+    # type 384 sits in window 1 at the spot NXNAME (128) has in window 0: read without its window, it would look like NXNAME
+    response = compact_response("nope.example.com", nsec_owner="nope.example.com.", nsec_types="RRSIG NSEC TYPE384")
+    assert not compact_denial(response, "nope.example.com", A)
+
+
+# --- Extended DNS Errors ---
+
+def error_answer(rcode, *ede_codes, edns=True):
+    query = dns.message.make_query("x.example.com", "A", want_dnssec=True)
+    response = dns.message.make_response(query)
+    response.set_rcode(rcode)
+    if edns:
+        response.use_edns(0, 0, 1232, options=[dns.edns.EDEOption(code, "") for code in ede_codes])
+    else:
+        response.use_edns(False)
+    return response.to_wire()
+
+
+def test_the_refused_code_is_dnspythons():
+    assert RCODE_REFUSED == dns.rcode.REFUSED
+
+
+def test_the_reason_an_error_answer_gives_is_read():
+    assert extended_error(error_answer(dns.rcode.REFUSED, dns.edns.EDECode.BLOCKED)) == 15
+    assert extended_error(error_answer(dns.rcode.SERVFAIL, dns.edns.EDECode.NO_REACHABLE_AUTHORITY)) == 22
+
+
+def test_the_first_reason_counts_when_there_are_several():
+    assert extended_error(error_answer(dns.rcode.SERVFAIL, dns.edns.EDECode.NETWORK_ERROR, dns.edns.EDECode.NO_REACHABLE_AUTHORITY)) == 23
+
+
+@pytest.mark.parametrize("packet", [
+    error_answer(dns.rcode.REFUSED),                    # EDNS, but no reason
+    error_answer(dns.rcode.REFUSED, edns=False),        # no EDNS at all
+    b"\x00\x01\x81",                                    # not a DNS message
+])
+def test_no_reason_is_none(packet):
+    assert extended_error(packet) is None
+
+
+@pytest.mark.parametrize("code, name", [(15, "blocked"), (22, "no reachable authority"), (6, "dnssec bogus"), (999, "code 999")])
+def test_reasons_have_readable_names(code, name):
+    assert extended_error_name(code) == name
