@@ -183,7 +183,8 @@ class FakeEngine:
             result = outcome(kind, name, rtype)
         finally:
             self.in_flight -= 1
-        return to_engine_result(result)
+        # like the real engine: the server that was asked (a named one), or "fake" for the pool / system resolvers
+        return to_engine_result(result, server or "fake")
 
     async def close(self):
         pass
@@ -2762,11 +2763,11 @@ def test_the_trusted_answer_decides_where_a_name_ends_up():
     assert [r.value for r in result.resolved[0].records] == ["192.0.2.99"]
 
 
-def test_a_positive_the_trusted_resolvers_deny_is_unverified_with_what_the_pool_said():
+def test_a_positive_the_trusted_resolvers_deny_is_dropped_like_any_miss():
+    # the pool said it exists, the trusted resolvers say it doesn't: the pool resolver lied (checkpoint G, decision G2)
     plan = {"lie.example.com": {"A": "hit", "AAAA": "noanswer"}}
     result = make_trusted_resolver(plan, {"lie.example.com": {"A": "nxdomain"}}, wildcard_detection=False).resolve_all(list(plan))
-    assert result.resolved == []
-    assert [(d.name, [r.value for r in d.records]) for d in result.unverified] == [("lie.example.com", ["192.0.2.1"])]
+    assert (result.resolved, result.exist_without_ip, result.unverified) == ([], [], [])
 
 
 def test_a_positive_the_trusted_resolvers_never_answer_for_is_unverified():
@@ -2809,8 +2810,8 @@ def test_the_summary_mentions_unverified_and_gone_names(capsys):
     resolver = make_trusted_resolver(plan, {"lie.example.com": {"A": "nxdomain"}}, wildcard_detection=False)
     resolver.resolve_all(["lie.example.com"], input_names=["old.example.com"])
     summary = err_lines(capsys)[-1]
-    assert summary.endswith("; 1 names unverified; 1 known names gone")
-    assert "trusted checks" in summary
+    assert summary.endswith("; 0 wildcards (0 names rejected); 1 known names gone")     # the lie is dropped, not unverified
+    assert "trusted checks" not in summary      # confirmed straight away: no phase at the end
 
 
 def test_without_unverified_or_gone_names_the_summary_says_nothing_about_them(capsys):
@@ -2839,6 +2840,7 @@ def test_a_run_stopped_before_the_trusted_checks_leaves_positives_unverified(sig
     assert [d.name for d in result.unverified] == ["api.example.com"]       # the pool's word alone isn't enough
     assert {f.name for f in result.failed} == {"slow.example.com"}          # a known name keeps the pool's failures
     assert result.resolved == []
+    assert result.unchecked == 0        # both names were checked: api's confirmation was cut off, not its lookups
 
 
 
@@ -2948,8 +2950,11 @@ def test_the_summary_says_what_the_referee_did(capsys):
                                       resolver_workers=1)
     resolver.resolve_all(list(plan))
     lines = err_lines(capsys)
-    assert lines[-2] == ("referee: 3 pool failures asked again through the trusted resolvers: 2 answered there "
+    assert lines[-4] == ("referee: 3 pool failures asked again through the trusted resolvers: 2 answered there "
                          "(the pool resolver's fault: 1 no answer, 1 other failure; 1 resolvers dropped), 1 failed there too")
+    assert lines[-3].startswith("confirmed: 1 names")       # a: the referee's answer, confirmed like any positive
+    # the trusted resolver: 3 referee lookups (c's failed) and the trusted check of the positive a
+    assert lines[-2] == f"trusted resolvers: {TRUSTED}: 4 lookups, 25% unanswered (1 no answer)"
     assert lines[-1].startswith("done in ")
 
 
@@ -2983,3 +2988,280 @@ def test_with_resolvers_left_lookups_still_go_through_the_pool():
     resolver = make_refereed_resolver({"a.example.com": {"A": "nxdomain"}})
     asyncio.run(resolver._lookup("a.example.com", [A]))
     assert servers_for(resolver.engine, "a.example.com") == [None]
+
+
+
+# --- counting per trusted resolver ---
+
+def test_every_lookup_through_the_trusted_resolvers_is_counted():
+    # probes, the referee and the trusted check: every one that went to TRUSTED is counted for it
+    plan = {"a.p1.example.com": {"A": "timeout"}}
+    resolver = make_refereed_resolver(plan, {"a.p1.example.com": {"A": "hit"}}, resolver_rtypes=["A"])
+    trusted = resolver.trusted
+    resolver.resolve_all(list(plan))
+    asked = sum(1 for _, _, server in resolver.engine.servers_asked if server == TRUSTED)
+    assert asked > 3                        # probes, the referee, the trusted check
+    assert trusted.states[TRUSTED].asked == asked
+
+
+def test_lookups_once_the_pool_is_empty_are_counted_too():
+    resolver = make_refereed_resolver({}, {"a.example.com": {"A": "timeout"}})
+    resolver.engine.pool.at_fault(EngineResult(Outcome.FAILED, None, "fake", rcode=5))
+    asyncio.run(resolver._lookup("a.example.com", [A]))
+    state = resolver.trusted.states[TRUSTED]
+    assert (state.asked, state.unanswered, dict(state.failure_kinds)) == (1, 1, {NO_ANSWER: 1})
+
+
+def test_without_a_resolver_list_there_is_no_trusted_line(capsys):
+    resolve(all_hit(["a.example.com"]))
+    assert not any(line.startswith("trusted resolvers:") for line in err_lines(capsys))
+
+
+
+# --- confirming right away (checkpoint G-b) ---
+
+def asked_in_order(fake):
+    return [(name, server) for name, _, server in fake.servers_asked]
+
+
+def test_a_positive_is_confirmed_straight_away_by_the_same_worker():
+    # one worker: a's confirmation comes before b's first lookup, not in a phase at the end
+    plan = {"a.example.com": {"A": "hit"}, "b.example.com": {"A": "nxdomain"}}
+    resolver = make_refereed_resolver(plan, resolver_rtypes=["A"], wildcard_detection=False, resolver_workers=1)
+    result = resolver.resolve_all(list(plan))
+    assert asked_in_order(resolver.engine) == [("a.example.com", None), ("a.example.com", TRUSTED), ("b.example.com", None)]
+    assert [d.name for d in result.resolved] == ["a.example.com"]
+
+
+def test_a_positive_the_trusted_resolvers_deny_drops_the_resolver_that_claimed_it():
+    plan = {"lie.example.com": {"A": "hit", "AAAA": "noanswer"}}
+    resolver = make_refereed_resolver(plan, {"lie.example.com": {"A": "nxdomain"}}, wildcard_detection=False)
+    pool = resolver.engine.pool
+    result = resolver.resolve_all(list(plan))
+    assert (result.resolved, result.unverified) == ([], [])
+    assert pool.liars == 1 and pool.states["fake"].dropped and pool.states["fake"].lies == 1
+    assert resolver.confirmations == {"contradicted": 1}
+
+
+def test_different_addresses_are_no_lie():
+    # a CDN answers differently per resolver: the trusted records are used, nobody is blamed
+    plan = {"cdn.example.com": {"A": "hit", "AAAA": "noanswer"}}
+    resolver = make_refereed_resolver(plan, {"cdn.example.com": {"A": "other_hit", "AAAA": "noanswer"}}, wildcard_detection=False)
+    pool = resolver.engine.pool
+    result = resolver.resolve_all(list(plan))
+    assert [r.value for r in result.resolved[0].records] == ["192.0.2.99"]
+    assert pool.liars == 0 and resolver.confirmations == {"agreed": 1}
+
+
+def test_a_known_name_hidden_behind_nxdomain_drops_the_resolver_and_is_found():
+    plan = {"old.example.com": {"A": "nxdomain"}}
+    resolver = make_refereed_resolver(plan, {"old.example.com": {"A": "hit", "AAAA": "noanswer"}}, wildcard_detection=False)
+    pool = resolver.engine.pool
+    result = resolver.resolve_all([], input_names=list(plan))
+    assert [d.name for d in result.resolved] == ["old.example.com"] and result.gone == []
+    assert pool.liars == 1 and resolver.confirmations == {"contradicted": 1}
+
+
+def test_a_known_name_both_call_gone_is_gone_and_nobody_is_blamed():
+    plan = {"old.example.com": {"A": "nxdomain"}}
+    resolver = make_refereed_resolver(plan, wildcard_detection=False)
+    pool = resolver.engine.pool
+    result = resolver.resolve_all([], input_names=list(plan))
+    assert result.gone == ["old.example.com"]
+    assert pool.liars == 0 and resolver.confirmations == {"agreed": 1}
+
+
+def test_a_dangling_name_the_trusted_resolvers_deny_is_a_lie_too():
+    plan = {"shop.example.com": {"A": "dangling"}}
+    resolver = make_refereed_resolver(plan, {"shop.example.com": {"A": "nxdomain"}}, wildcard_detection=False)
+    pool = resolver.engine.pool
+    result = resolver.resolve_all(list(plan))
+    assert result.dangling == [] and pool.liars == 1
+
+
+def test_a_known_wildcard_answer_is_rejected_without_a_confirmation():
+    # the pool's answer is the wildcard's own address: rejected either way, so the trusted resolvers aren't asked
+    names = ["guess.wild.example.com"]
+    resolver = make_resolver({}, wildcards=WILD)
+    resolver.engine.trusted_plan = {}
+    resolver.trusted = ResolverPool.fixed([TRUSTED], 1_000_000)
+    resolver.engine.pool = ResolverPool.fixed(["fake"], 1_000_000)
+    result = resolver.resolve_all(names)
+    assert result.wildcards["wild.example.com"].rejected == 1
+    assert servers_for(resolver.engine, "guess.wild.example.com") == [None, None]      # A and AAAA through the pool only
+    assert resolver.confirmations == {}
+
+
+def test_a_confirmed_name_under_an_unknown_parent_is_judged_once():
+    # p1's probes keep failing (unknown parent): x.p1 is confirmed first, then held, then placed after the re-probe
+    plan = {"x.p1.example.com": {"A": "hit", "AAAA": "noanswer"}}
+    resolver = make_resolver(plan, wildcards={"p1.example.com": {"A": "timeout", "AAAA": "timeout"}}, resolver_max_attempts=1)
+    resolver.trusted = ResolverPool.fixed([TRUSTED], 1_000_000)
+    resolver.engine.pool = ResolverPool.fixed(["fake"], 1_000_000)
+    result = resolver.resolve_all(list(plan))
+    assert result.unknown_parents == {"p1.example.com"}
+    assert [d.name for d in result.unverified] == ["x.p1.example.com"]      # its parent is still unknown
+    assert resolver.confirmations == {"agreed": 1}
+
+
+def test_a_known_name_that_failed_everywhere_gets_one_late_try_at_the_end(capsys):
+    # the pool and the referee both time out; minutes later the trusted resolvers answer (H2)
+    plan = {"known.example.com": {"A": "timeout"}}
+    # the fake counts attempts per name over all servers: 0 the pool, 1 the referee, 2 the late try
+    resolver = make_refereed_resolver(plan, {"known.example.com": {"A": ["timeout", "timeout", "hit"]}}, resolver_rtypes=["A"],
+                                      wildcard_detection=False, resolver_max_attempts=1)
+    result = resolver.resolve_all([], input_names=list(plan))
+    assert [d.name for d in result.resolved] == ["known.example.com"]
+    assert "trusted checks" in err_lines(capsys)[-1]
+
+
+def test_a_generated_name_that_failed_everywhere_gets_no_late_try():
+    plan = {"guess.example.com": {"A": "timeout"}}
+    resolver = make_refereed_resolver(plan, plan, resolver_rtypes=["A"], wildcard_detection=False, resolver_max_attempts=1)
+    result = resolver.resolve_all(list(plan))
+    assert [f.name for f in result.failed] == ["guess.example.com"]
+    assert servers_for(resolver.engine, "guess.example.com") == [None, TRUSTED]     # the pool and the referee, nothing more
+
+
+def test_the_confirmed_line_counts_unanswered_confirmations(capsys):
+    plan = {"a.example.com": {"A": "hit"}, "b.example.com": {"A": "hit"}}
+    resolver = make_refereed_resolver(plan, {"b.example.com": {"A": "timeout"}}, resolver_rtypes=["A"],
+                                      wildcard_detection=False, resolver_max_attempts=1)
+    result = resolver.resolve_all(list(plan))
+    assert [d.name for d in result.unverified] == ["b.example.com"]        # the trusted resolvers never answered for it
+    line = next(line for line in err_lines(capsys) if line.startswith("confirmed: "))
+    assert line == ("confirmed: 2 names the pool said exist or are gone, asked through the trusted resolvers: 1 agreed, "
+                    "0 contradicted (0 resolvers dropped for lying), 1 unanswered")
+
+
+# --- who said what ---
+
+def test_a_pool_answer_says_who_claimed_the_name_exists():
+    resolver = make_refereed_resolver({"a.example.com": {"A": "hit"}})
+    result = asyncio.run(resolver._lookup("a.example.com", [A]))
+    assert (result.claimed_by, result.denied_by) == ({"fake"}, None)
+
+
+def test_a_pool_nxdomain_says_who_denied_it():
+    resolver = make_refereed_resolver({"a.example.com": {"A": "nxdomain"}})
+    result = asyncio.run(resolver._lookup("a.example.com", [A]))
+    assert (result.claimed_by, result.denied_by) == (set(), "fake")
+
+
+def test_a_pool_dangling_answer_is_a_claim_too():
+    resolver = make_refereed_resolver({"a.example.com": {"A": "dangling"}})
+    result = asyncio.run(resolver._lookup("a.example.com", [A]))
+    assert result.dangling_target is not None and result.claimed_by == {"fake"}
+
+
+def test_answers_from_the_referee_or_the_trusted_resolvers_claim_nothing_for_the_pool():
+    resolver = make_refereed_resolver({"a.example.com": {"A": "timeout"}}, {"a.example.com": {"A": "hit"}})
+    refereed = asyncio.run(resolver._lookup("a.example.com", [A]))
+    trusted = asyncio.run(resolver._lookup("a.example.com", [A], trusted=True))
+    assert refereed.answered_types == [A] and (refereed.claimed_by, trusted.claimed_by) == (set(), set())
+
+
+def test_without_a_pool_nothing_is_claimed():
+    resolver = make_resolver({"a.example.com": {"A": "nxdomain"}, "b.example.com": {"A": "hit"}})
+    a = asyncio.run(resolver._lookup("a.example.com", [A]))
+    b = asyncio.run(resolver._lookup("b.example.com", [A]))
+    assert (a.denied_by, b.claimed_by) == (None, set())
+
+
+
+# --- NXDOMAINs under known wildcards (checkpoint G-c) ---
+
+DWILD = {"dwild.example.com": {"A": "dangling"}}       # *.dwild: a CNAME into a name that doesn't exist
+
+
+def make_wildcard_checked_resolver(plan, trusted_plan=None, **settings):
+    # a run with a pool (one resolver, "fake") and the trusted resolvers, and *.dwild as a dangling wildcard
+    settings.setdefault("resolver_rtypes", ["A"])
+    resolver = make_resolver(plan, wildcards=DWILD, **settings)
+    resolver.engine.trusted_plan = trusted_plan or {}
+    resolver.trusted = ResolverPool.fixed([TRUSTED], 1_000_000)
+    resolver.engine.pool = ResolverPool.fixed(["fake"], 1_000_000)
+    return resolver
+
+
+def test_a_pool_nxdomain_under_a_known_wildcard_is_checked_and_a_hidden_name_drops_the_resolver():
+    # the pool says guess.dwild doesn't exist (a resolver that drops CNAME chains); the trusted resolver gives the chain
+    plan = {"guess.dwild.example.com": {"A": "nxdomain"}}
+    resolver = make_wildcard_checked_resolver(plan, {"guess.dwild.example.com": {"A": "dangling"}})
+    pool = resolver.engine.pool
+    result = resolver.resolve_all(list(plan))
+    assert servers_for(resolver.engine, "guess.dwild.example.com") == [None, TRUSTED]
+    assert result.wildcards["dwild.example.com"].rejected == 1      # the trusted answer is the wildcard's: rejected, not lost
+    assert pool.liars == 1 and pool.states["fake"].dropped
+    assert resolver.wildcard_checks == {"contradicted": 1} and resolver.confirmations == {}
+
+
+def test_when_the_trusted_resolvers_agree_on_nxdomain_nobody_is_blamed():
+    # the zone may have changed since the probes: only the trusted answer gives a verdict
+    plan = {"guess.dwild.example.com": {"A": "nxdomain"}}
+    resolver = make_wildcard_checked_resolver(plan, {"guess.dwild.example.com": {"A": "nxdomain"}})
+    pool = resolver.engine.pool
+    result = resolver.resolve_all(list(plan))
+    assert result.wildcards["dwild.example.com"].rejected == 0 and result.dangling == []
+    assert pool.liars == 0 and resolver.wildcard_checks == {"agreed": 1}
+
+
+def test_below_a_name_that_exists_under_a_wildcard_nxdomain_is_right_and_not_checked():
+    # *.dwild and a real arecord.dwild: the wildcard stops at arecord.dwild, so noexist.arecord.dwild is rightly NXDOMAIN.
+    # Its direct parent (arecord.dwild) found no wildcard with its own probes, so the check doesn't even fire
+    plan = {"arecord.dwild.example.com": {"A": "hit"}, "noexist.arecord.dwild.example.com": {"A": "nxdomain"}}
+    resolver = make_wildcard_checked_resolver(plan)
+    result = resolver.resolve_all(["noexist.arecord.dwild.example.com"], input_names=["arecord.dwild.example.com"])
+    assert "arecord.dwild.example.com" not in result.wildcards
+    assert servers_for(resolver.engine, "noexist.arecord.dwild.example.com") == [None]
+    assert resolver.wildcard_checks == {}
+
+
+def test_an_nxdomain_from_the_referee_is_not_checked_again():
+    # the pool timed out and the referee (a trusted resolver) said NXDOMAIN: asking a trusted resolver again adds nothing
+    plan = {"guess.dwild.example.com": {"A": "timeout"}}
+    resolver = make_wildcard_checked_resolver(plan, {"guess.dwild.example.com": {"A": "nxdomain"}})
+    resolver.resolve_all(list(plan))
+    assert servers_for(resolver.engine, "guess.dwild.example.com") == [None, TRUSTED]
+    assert resolver.wildcard_checks == {}
+
+
+def test_an_nxdomain_outside_any_wildcard_is_not_checked():
+    plan = {"guess.example.com": {"A": "nxdomain"}}
+    resolver = make_wildcard_checked_resolver(plan)
+    resolver.resolve_all(list(plan))
+    assert servers_for(resolver.engine, "guess.example.com") == [None]
+    assert resolver.wildcard_checks == {}
+
+
+def test_the_wildcard_checks_have_their_own_summary_line(capsys):
+    # one agreed (the trusted resolver says NXDOMAIN too), one it never answers: nobody lied, the pool resolver stays
+    plan = {"guess.dwild.example.com": {"A": "nxdomain"}, "other.dwild.example.com": {"A": "nxdomain"}}
+    trusted = {"guess.dwild.example.com": {"A": "nxdomain"}, "other.dwild.example.com": {"A": "timeout"}}
+    resolver = make_wildcard_checked_resolver(plan, trusted, resolver_max_attempts=1)
+    resolver.resolve_all(list(plan))
+    lines = err_lines(capsys)
+    assert lines[-3] == ("under known wildcards: 2 pool NXDOMAINs asked again through the trusted resolvers: 1 agreed, "
+                         "0 contradicted, 1 unanswered")
+    assert lines[-4] == ("confirmed: 0 names the pool said exist or are gone, asked through the trusted resolvers: 0 agreed, "
+                         "0 contradicted (0 resolvers dropped for lying)")
+
+
+def test_resolvers_caught_by_a_wildcard_check_count_as_dropped_for_lying(capsys):
+    plan = {"guess.dwild.example.com": {"A": "nxdomain"}}
+    resolver = make_wildcard_checked_resolver(plan, {"guess.dwild.example.com": {"A": "dangling"}})
+    resolver.resolve_all(list(plan))
+    lines = err_lines(capsys)
+    assert lines[-3] == "under known wildcards: 1 pool NXDOMAINs asked again through the trusted resolvers: 0 agreed, 1 contradicted"
+    assert lines[-4].endswith("(1 resolvers dropped for lying)")
+
+
+def test_each_run_counts_its_own_confirmations_and_wildcard_checks():
+    plan = {"guess.dwild.example.com": {"A": "nxdomain"}, "api.example.com": {"A": "hit"}}
+    resolver = make_wildcard_checked_resolver(plan, {"guess.dwild.example.com": {"A": "nxdomain"}})
+    for _ in range(2):
+        # a run ends by putting its pool and trusted resolvers away: a new run with a list sets them up again
+        resolver.trusted = ResolverPool.fixed([TRUSTED], 1_000_000)
+        resolver.engine.pool = ResolverPool.fixed(["fake"], 1_000_000)
+        resolver.resolve_all(list(plan))
+    assert (resolver.confirmations, resolver.wildcard_checks) == ({"agreed": 1}, {"agreed": 1})

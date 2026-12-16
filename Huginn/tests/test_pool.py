@@ -1,4 +1,5 @@
 import asyncio
+import re
 import os
 import time
 import dns.message
@@ -314,8 +315,8 @@ def test_warnings_when_fewer_than_a_tenth_are_left_and_when_none_are():
     assert len(warnings) == 1
     pool.at_fault(failed("192.0.2.30", rcode=5))                # none left
     assert len(warnings) == 2
-    assert warnings[1] == ("every one of the 30 resolvers that passed the canaries has been dropped (the referee found each "
-                           "at fault); carrying on through the trusted resolvers alone")
+    assert warnings[1] == ("every one of the 30 resolvers that passed the canaries has been dropped (failures the trusted "
+                           "resolvers could answer, or lies); carrying on through the trusted resolvers alone")
 
 
 def test_picking_from_an_empty_pool_is_a_bug():
@@ -467,15 +468,22 @@ def test_a_run_through_a_pool_ends_with_the_usage_summary(tmp_path, capsys):
     assert "0 resolvers never answered" in usage[1] and "2 answered some" in usage[1]
     assert usage[2] == "resolver pool: reasons given: refused: 3 blocked; server failure: 3 no reachable authority, 3 none"
     # the trusted resolver (127.0.0.1, the same stub) fails them too: the referee can't blame the pool
-    assert lines[-2] == "referee: 9 pool failures asked again through the trusted resolvers: 0 answered there, 9 failed there too"
+    assert lines[-4] == "referee: 9 pool failures asked again through the trusted resolvers: 0 answered there, 9 failed there too"
+    # the hits and the dangling name were confirmed by the trusted resolver, which agreed
+    assert lines[-3] == ("confirmed: 4 names the pool said exist or are gone, asked through the trusted resolvers: 4 agreed, "
+                         "0 contradicted (0 resolvers dropped for lying)")
+    # the trusted resolver: its 9 referee lookups failed (SERVFAIL, the same stub), plus every probe and confirmation it answered
+    # kinds in the summary's order: refused before server failure
+    assert re.fullmatch(r"trusted resolvers: 127\.0\.0\.1: [\d,]+ lookups, \d+% unanswered \(3 refused, 6 server failure\)", lines[-2])
     assert lines[-1].startswith("done in ")         # the summary line stays last
-    assert lines[-5:-2] == usage
+    assert lines[-7:-4] == usage
 
 
 def test_the_trusted_checks_status_line_shows_the_share_without_an_answer(tmp_path, capsys):
-    pool_run(tmp_path, ["honest"], NAMES)
+    # a known name that fails everywhere (SERVFAIL from every stub) gets the late try at the end: the phase with this line
+    pool_run(tmp_path, ["honest"], NAMES, input_names=["fail-9.bench.example.com"])
     confirming = [line for line in capsys.readouterr().err.splitlines() if line.startswith("confirming with trusted resolvers:")]
-    assert confirming and ", no answer: 0%, " in confirming[-1]
+    assert confirming and re.search(r", no answer: \d+%, ", confirming[-1])      # it fails there too: 100%
 
 def test_a_resolver_that_refuses_the_target_is_overruled_by_the_referee(tmp_path, capsys):
     # 127.0.0.2 passes the canaries but refuses every name of the target ("blocked"); 127.0.0.1 is honest and also the
@@ -508,11 +516,29 @@ def test_when_every_pool_resolver_is_dropped_the_run_carries_on_through_the_trus
     assert [(d.name, d.target) for d in result.dangling] == [("dangle-1.bench.example.com", DANGLING_TARGET)]
     assert refusing.counts["received"] - 2 <= 20         # its canaries, then only what was on its way when it was dropped
     lines = capsys.readouterr().err.splitlines()
-    assert ("warning: every one of the 1 resolvers that passed the canaries has been dropped (the referee found each at "
-            "fault); carrying on through the trusted resolvers alone") in lines
+    assert ("warning: every one of the 1 resolvers that passed the canaries has been dropped (failures the trusted resolvers "
+            "could answer, or lies); carrying on through the trusted resolvers alone") in lines
     assert not any(line.startswith("slowing down") for line in lines)
     assert any("resolvers: 0 in use, 1 dropped" in line for line in lines)
 
+
+
+def test_a_resolver_that_drops_cname_chains_is_caught_under_a_dangling_wildcard(tmp_path, capsys):
+    # the list holds only 127.0.0.2, which answers dangling CNAMEs with a plain NXDOMAIN; 127.0.0.1 (honest) is the trusted
+    # resolver. Probing finds *.dwild.bench through it. The x*.dwild names the stripper calls NXDOMAIN are checked, the
+    # trusted resolver gives the chain: the stripper is dropped, and every x*.dwild name is rejected as the wildcard's
+    # answer, none lost (before checkpoint G-c, each one it answered was silently dropped)
+    dwild = [f"x{i}.dwild.bench.example.com" for i in range(30)]
+    hits = [f"hit-{i}.bench.example.com" for i in range(3)]
+    names = dwild + hits + [f"n{i}.bench.example.com" for i in range(20)]
+    result, _ = pool_run(tmp_path, ["honest", "strip_chains"], names, resolver_rtypes=["A"], unlisted=1)
+    assert result.wildcards["dwild.bench.example.com"].rejected == len(dwild)
+    assert {d.name for d in result.resolved} == set(hits)
+    assert (result.unverified, result.failed, result.dangling) == ([], [], [])
+    lines = capsys.readouterr().err.splitlines()
+    checks = next(line for line in lines if line.startswith("under known wildcards: "))
+    assert re.fullmatch(r"under known wildcards: (\d+) pool NXDOMAINs asked again through the trusted resolvers: 0 agreed, \1 contradicted", checks)
+    assert next(line for line in lines if line.startswith("confirmed: ")).endswith("(1 resolvers dropped for lying)")
 
 def test_a_run_where_no_resolver_passes_stops_before_the_target_hears_anything(tmp_path):
     with pytest.raises(RuntimeError, match="none of the 2 resolvers"):
@@ -581,14 +607,20 @@ def test_lies_from_the_pool_are_caught_by_the_trusted_resolver(tmp_path, capsys)
             resolver.retry_cooldown = 0
             result = resolver.resolve_all(["lie-1.bench.example.com", "hit-1.bench.example.com"],
                                           input_names=["hit-2.bench.example.com", "nope.bench.example.com", "lie-2.bench.example.com"])
-    # the invented one is not a find; the generated hit the liar denied is lost (misses aren't asked again: the price of speed)
-    assert [d.name for d in result.unverified] == ["lie-1.bench.example.com"]
+    # the invented one is no find and not even unverified: the trusted resolver denies it, so it's dropped like any miss.
+    # The generated hit the liar denied is lost (generated misses aren't asked again: the price of speed)
+    assert result.unverified == []
     assert result.resolved and [(d.name, d.source.value) for d in result.resolved] == [("hit-2.bench.example.com", "input")]
     # known names: the one the liar denied is back, the ones that really don't exist are gone
     assert sorted(result.gone) == ["lie-2.bench.example.com", "nope.bench.example.com"]
-    # the liar never got a wildcard probe: probes only go to the trusted resolver
-    # 2 canaries; A and AAAA for its two invented names; one A for each of the three it calls NXDOMAIN. No probe
-    assert liar.counts["received"] == 2 + 2 * 2 + 3
+    # its first lie confirmed as one dropped it; then the run carried on through the trusted resolver alone
+    lines = capsys.readouterr().err.splitlines()
+    confirmed = next(line for line in lines if line.startswith("confirmed: "))
+    assert confirmed.endswith("(1 resolvers dropped for lying)") and " 0 contradicted" not in confirmed
+    assert any("resolvers: 0 in use, 1 dropped" in line for line in lines)
+    # it never got a wildcard probe (probes only go to the trusted resolver), and nothing after it was dropped: at most
+    # 2 canaries, A and AAAA for its two invented names, and one A for each of the three it calls NXDOMAIN
+    assert liar.counts["received"] <= 2 + 2 * 2 + 3
 
 
 def test_trusted_resolvers_must_be_ip_addresses():
@@ -634,3 +666,19 @@ def test_a_whole_run_against_a_compact_zone(tmp_path):
     assert [(d.name, d.target) for d in result.dangling] == [("dangle-1.bench.example.com", "gone.compact.test")]
     assert result.unverified == [] and result.wildcards == {}
     assert result.gone == ["old-1.bench.example.com"]       # a known name that doesn't exist, confirmed the compact way
+
+
+
+# --- each resolver on its own (the trusted resolvers' line) ---
+
+def test_each_resolver_is_described_in_list_order_with_its_failures_by_kind():
+    pool = ResolverPool.fixed(["1.1.1.1", "8.8.8.8", "9.9.9.9"], 50)
+    for _ in range(3):
+        pool.record(EngineResult(Outcome.NXDOMAIN, None, "1.1.1.1"))
+    pool.record(EngineResult(Outcome.NOERROR, None, "9.9.9.9"))
+    pool.record(failed("9.9.9.9", rcode=2))
+    pool.record(failed("9.9.9.9", rcode=2))
+    pool.record(timeout("9.9.9.9"))
+    pool.record(failed("9.9.9.9"))                  # other failure: listed last, as in the summaries (not alphabetically)
+    assert pool.describe_each() == ("1.1.1.1: 3 lookups, 0% unanswered; 8.8.8.8: 0 lookups; "
+                                    "9.9.9.9: 5 lookups, 80% unanswered (1 no answer, 2 server failure, 1 other failure)")

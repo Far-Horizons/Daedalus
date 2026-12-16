@@ -10,6 +10,7 @@
 #   - "refused-...": REFUSED, with the reason "Blocked" (an Extended DNS Error, code 15);
 #   - "noauth-...": SERVFAIL, with the reason "No Reachable Authority" (code 22);
 #   - "dangle-...": a CNAME to gone.test, which doesn't exist (NXDOMAIN with the chain: a dangling CNAME);
+#   - anything directly under a parent named "dwild" (x.dwild.bench.example.com): the same, like a dangling wildcard;
 #   - "big-...": over UDP an empty answer with TC (truncated) set, over TCP the A record, like an answer too big for UDP;
 #   - "forge-...": first a forged answer (the right ID, another question), then the real NXDOMAIN 50 ms later;
 #   - "one.one.one.one": 1.1.1.1 and 1.0.0.1, so the resolver pool's canary checks pass;
@@ -20,7 +21,8 @@
 # address for "lie-..." names (which don't exist) and NXDOMAIN for "hit-..." names (which do). "not_recursive" acts like a
 # server that only answers for its own zones: RA off, and an empty NOERROR (a referral) for everything. "refuse_target"
 # passes both canaries (one.one.one.one, and a made-up name right under example.com) but refuses everything else with the
-# reason "Blocked", like a resolver that filters the target's domain. "compact" answers
+# reason "Blocked", like a resolver that filters the target's domain. "strip_chains" answers a dangling CNAME with a plain
+# NXDOMAIN, dropping the chain (so the name looks like it doesn't exist), and everything else honestly. "compact" answers
 # like a resolver in front of Cloudflare's nameservers (compact denial of existence, RFC 9824): a name that doesn't exist
 # gets NOERROR, and only when the query asks for DNSSEC records (DO) an NSEC for that name listing NXNAME; "txt-..." exists
 # without an address (its NSEC lists TXT); "dangle-..." is a CNAME to gone.compact.test, denied the same way.
@@ -86,6 +88,13 @@ def _split_query(query: bytes) -> tuple[int, int, bytes, bytes, int] | None:
     return query_id, flags, labels[0], query[12:question_end], query_type
 
 
+def _second_label(question: bytes) -> bytes:
+    # the label after the first one (b"" if there is none): the question starts with the name's length-prefixed labels
+    first_length = question[0]
+    position = 1 + first_length
+    return question[position + 1:position + 1 + question[position]]
+
+
 def build_response(query: bytes, over_tcp: bool = False, behaviour: str = "honest") -> bytes | None:
     # the answer to one query, built by hand: header + the question copied back (+ records). None for junk
     split = _split_query(query)
@@ -132,7 +141,9 @@ def build_response(query: bytes, over_tcp: bool = False, behaviour: str = "hones
         return error_with_reason(RCODE_REFUSED, EDE_BLOCKED)
     if first_label.startswith(b"noauth-"):
         return error_with_reason(RCODE_SERVFAIL, EDE_NO_REACHABLE_AUTHORITY)
-    if first_label.startswith(b"dangle-"):
+    if first_label.startswith(b"dangle-") or _second_label(question) == b"dwild":
+        if behaviour == "strip_chains":
+            return header(rcode=RCODE_NXDOMAIN) + question     # the chain left out: "doesn't exist"
         target = _name_bytes(DANGLING_TARGET)
         cname = b"\xc0\x0c" + struct.pack("!HHIH", TYPE_CNAME, 1, 60, len(target)) + target
         return header(rcode=RCODE_NXDOMAIN, answers=1) + question + cname

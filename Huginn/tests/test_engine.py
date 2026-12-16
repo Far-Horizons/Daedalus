@@ -327,3 +327,19 @@ def test_a_dangling_cname_into_a_compact_zone_is_nxdomain_with_the_chain(compact
     result = ask(engine_for(compact), "dangle-1.example.com")
     assert result.outcome == Outcome.NXDOMAIN
     assert answer_values(result) == [("dangle-1.example.com.", dns.rdatatype.CNAME, ["gone.compact.test."])]
+
+
+
+def test_a_name_under_a_dwild_parent_is_a_dangling_cname_like_a_dangling_wildcard(stub):
+    result = ask(engine_for(stub), "x1.dwild.bench.example.com")
+    assert result.outcome == Outcome.NXDOMAIN
+    assert answer_values(result) == [("x1.dwild.bench.example.com.", dns.rdatatype.CNAME, [DANGLING_TARGET + "."])]
+
+
+@pytest.mark.parametrize("name", ["x1.dwild.bench.example.com", "dangle-1.example.com"])
+def test_a_resolver_that_strips_chains_answers_a_plain_nxdomain(name):
+    with StubServer(behaviour="strip_chains") as stripper:
+        result = ask(engine_for(stripper), name)
+        hit = ask(engine_for(stripper), "hit-1.example.com")
+    assert (result.outcome, result.message) == (Outcome.NXDOMAIN, None)
+    assert hit.outcome == Outcome.NOERROR       # everything else honestly

@@ -11,6 +11,8 @@
 #   one answers, the failure was this resolver's (at_fault): an error answer (refused, server failure, ...) drops it for the
 #   rest of the run, a timeout after 2 in a row (an answered query in between resets the count; a lost packet happens).
 #   Dropped resolvers don't come back: the canaries can't tell a resolver that refuses this target's domain from a good one.
+# - When the trusted resolvers contradict what a resolver said about whether a name exists (a made-up address or "exists",
+#   or a name hidden behind NXDOMAIN), it lied (lied) and is dropped at once.
 # - If every resolver is dropped, the resolver carries on through the trusted resolvers alone (with a warning).
 # - Every query through the pool is counted per resolver; at the end of a run, describe_usage() tells whether the unanswered
 #   ones sit with a few resolvers that never answer (bad resolvers) or are spread over most of them (more likely the target),
@@ -18,7 +20,7 @@
 #   (Extended DNS Errors, e.g. "blocked").
 # The canaries go to the resolvers and are about example.com and one.one.one.one: never about the target.
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from Huginn.HuginnEngine import EngineResult, Outcome
 from Huginn.HuginnWire import RCODE_REFUSED, RCODE_SERVFAIL, extended_error_name
 import asyncio
@@ -73,8 +75,10 @@ class ResolverState:
     dropped: bool = False               # out of the pool for the rest of the run (see at_fault)
     faults: int = 0                     # failures the referee (a trusted resolver) answered: this resolver's fault, not the target's
     timeouts_in_a_row: int = 0          # timeouts the referee answered since its last answered query
+    lies: int = 0                       # answers the trusted resolvers contradicted on whether a name exists (see lied)
     asked: int = 0                      # queries through the pool, for the usage summary (dropped or not)
-    unanswered: int = 0                 # ... of which got no answer or an error (kinds counted in the pool's `unanswered`)
+    unanswered: int = 0                 # ... of which got no answer or an error
+    failure_kinds: Counter = field(default_factory=Counter)    # those by kind (failure_kind), for describe_each
 
 
 class ResolverPool:
@@ -95,6 +99,7 @@ class ResolverPool:
         self.unanswered: Counter = Counter()        # queries through the pool that failed, by kind (failure_kind)
         self.reasons_given: Counter = Counter()     # error answers by (kind, Extended DNS Error code or None)
         self.faults: Counter = Counter()            # failures the referee answered, by kind (see at_fault)
+        self.liars = 0                              # resolvers dropped for lying (see lied)
         self.low_warned = False
 
     @classmethod
@@ -186,6 +191,7 @@ class ResolverPool:
         kind = failure_kind(result)
         if kind is not None:
             state.unanswered += 1
+            state.failure_kinds[kind] += 1
             self.unanswered[kind] += 1
             if kind in ERROR_ANSWERS:
                 self.reasons_given[(kind, result.ede)] += 1
@@ -209,6 +215,18 @@ class ResolverPool:
                 return
         self._drop(state)
 
+    def lied(self, server: str) -> None:
+        # the trusted resolvers contradicted what this resolver said about whether a name exists: a made-up address or
+        # "exists" (a block page), or a name that exists hidden behind NXDOMAIN. Different addresses are no lie (CDNs answer
+        # differently per resolver), so the resolver only hears this for a contradiction on existence. Dropped at once
+        state = self.states.get(server)
+        if state is None:
+            return
+        state.lies += 1
+        if not state.dropped:
+            self.liars += 1
+            self._drop(state)
+
     def describe_faults(self) -> str:
         # e.g. "3,500 refused, 250 no answer": the failures the referee answered, by kind, in the summary's order
         return ", ".join(f"{self.faults[kind]:,} {kind}" for kind in [NO_ANSWER, *ERROR_ANSWERS] if self.faults[kind])
@@ -217,12 +235,12 @@ class ResolverPool:
         state.dropped = True
         self.active.remove(state.server)
         if not self.active:
-            self.warn(f"every one of the {self.passed:,} resolvers that passed the canaries has been dropped (the referee found each "
-                      f"at fault); carrying on through the trusted resolvers alone")
+            self.warn(f"every one of the {self.passed:,} resolvers that passed the canaries has been dropped (failures the trusted "
+                      f"resolvers could answer, or lies); carrying on through the trusted resolvers alone")
         elif not self.low_warned and len(self.active) < self.passed * LOW_POOL_SHARE:
             self.low_warned = True
             self.warn(f"only {len(self.active):,} of the {self.passed:,} resolvers that passed the canaries are left in the pool; "
-                      f"the rest were dropped (the referee found them at fault)")
+                      f"the rest were dropped (failures the trusted resolvers could answer, or lies)")
 
     def describe_failures(self) -> str:
         # e.g. "7,912 no answer, 301 invented an answer"; only the reasons that occurred, in a fixed order
@@ -261,6 +279,20 @@ class ResolverPool:
             if counts:
                 listed = ", ".join(f"{count:,} {reason}" for reason, count in sorted(counts.items(), key=lambda item: (-item[1], item[0])))
                 parts.append(f"{kind}: {listed}")
+        return "; ".join(parts)
+
+    def describe_each(self) -> str:
+        # every resolver on its own, in list order: for the few trusted resolvers, to see which one has trouble. e.g.
+        # "1.1.1.1: 4,210 lookups, 0% unanswered; 9.9.9.9: 4,200 lookups, 31% unanswered (1,250 server failure, 50 no answer)"
+        parts = []
+        for state in self.states.values():
+            part = f"{state.server}: {state.asked:,} lookups"
+            if state.asked:
+                part += f", {state.unanswered / state.asked:.0%} unanswered"
+            kinds = ", ".join(f"{state.failure_kinds[kind]:,} {kind}" for kind in [NO_ANSWER, *ERROR_ANSWERS] if state.failure_kinds[kind])
+            if kinds:
+                part += f" ({kinds})"
+            parts.append(part)
         return "; ".join(parts)
 
     def dropped(self) -> int:
