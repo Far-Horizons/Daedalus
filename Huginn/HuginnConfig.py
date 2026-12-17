@@ -44,6 +44,20 @@ class HuginnConfig:
     trusted_resolvers       : list[str] = field(default_factory=lambda: ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"])
     trusted_rate            : int       = 50    # the most lookups per second any one trusted resolver gets
 
+    # Advanced tuning: how the run reacts and how it reports. The defaults come from real runs; change them with care
+    pacer_window            : int       = 100   # lookups per rate decision (the run's pacer and each trusted resolver's)
+    pacer_slow_down_share   : float     = 0.20  # this share or more of a window unanswered: halve the rate
+    pacer_speed_up_share    : float     = 0.05  # this share or less unanswered: raise the rate
+    pacer_speed_up_step     : float     = 0.10  # raise it by this share of the maximum rate
+    pacer_stall_share       : float     = 0.50  # this share or more unanswered while already at the minimum rate: the run stops
+    retry_cooldown          : float     = 2.0   # seconds a failed name (or probe parent) waits before its next try, doubled each time
+    canary_in_flight        : int       = 200   # resolvers on the list checked with the canaries at the same time
+    pool_timeouts_in_a_row  : int       = 2     # timeouts the trusted resolvers could answer, in a row, that drop a pool resolver
+    pool_low_share          : float     = 0.10  # warn when fewer than this share of the resolvers that passed are left
+    trusted_min_rate        : int       = 1     # the slowest a trusted resolver's pacer goes, in lookups per second
+    resolver_list_stale_days: int       = 7     # a resolver list older than this many days gets a warning
+    progress_interval       : float     = 5.0   # seconds between status lines
+
     def __post_init__(self):
         self.enforce_consistency()
 
@@ -135,6 +149,8 @@ class HuginnConfig:
         if self.trusted_rate < 1:
             raise ValueError(f"trusted_rate ({self.trusted_rate}) needs to be at least 1 lookup per second")
 
+        self.check_tuning()
+
         if self.wildcard_detection:
             if self.wildcard_probes < 1:
                 raise ValueError(f"wildcard_probes ({self.wildcard_probes}) needs to be at least 1 when wildcard detection is enabled. To turn off the wildcard detection, set wildcard_detection to False")
@@ -142,6 +158,38 @@ class HuginnConfig:
             if self.wildcard_probe_length < 1 or self.wildcard_probe_length > LABEL_CHAR_LIMIT:
                 raise ValueError(f"wildcard_probe_length ({self.wildcard_probe_length}) needs to be between 1 and {LABEL_CHAR_LIMIT}")
 
+
+    def check_tuning(self) -> None:
+        # the advanced tuning settings
+        if self.pacer_window < 1:
+            raise ValueError(f"pacer_window ({self.pacer_window}) needs to be at least 1 lookup")
+        for name in ("pacer_slow_down_share", "pacer_speed_up_share", "pacer_speed_up_step", "pacer_stall_share", "pool_low_share"):
+            value = getattr(self, name)
+            if not 0 <= value <= 1:
+                raise ValueError(f"{name} ({value}) is a share: it needs to be between 0 and 1")
+        if self.pacer_speed_up_step == 0:
+            raise ValueError("pacer_speed_up_step (0) needs to be larger than 0, or the rate could never recover after slowing down")
+        if not self.pacer_speed_up_share < self.pacer_slow_down_share <= self.pacer_stall_share:
+            raise ValueError(f"the pacer shares need pacer_speed_up_share ({self.pacer_speed_up_share}) < pacer_slow_down_share "
+                             f"({self.pacer_slow_down_share}) <= pacer_stall_share ({self.pacer_stall_share}): speeding up must take "
+                             f"fewer failures than slowing down, and a stall at least as many")
+        if self.retry_cooldown < 0:
+            raise ValueError(f"retry_cooldown ({self.retry_cooldown}) can't be negative")
+        if self.canary_in_flight < 1:
+            raise ValueError(f"canary_in_flight ({self.canary_in_flight}) needs to be at least 1")
+        if self.pool_timeouts_in_a_row < 1:
+            raise ValueError(f"pool_timeouts_in_a_row ({self.pool_timeouts_in_a_row}) needs to be at least 1")
+        if not 1 <= self.trusted_min_rate <= self.trusted_rate:
+            raise ValueError(f"trusted_min_rate ({self.trusted_min_rate}) needs to be between 1 and trusted_rate ({self.trusted_rate}) lookups per second")
+        if self.resolver_list_stale_days < 0:
+            raise ValueError(f"resolver_list_stale_days ({self.resolver_list_stale_days}) can't be negative")
+        if self.progress_interval <= 0:
+            raise ValueError(f"progress_interval ({self.progress_interval}) needs to be larger than 0 seconds")
+
+    def pacer_settings(self) -> dict:
+        # the pacer thresholds as the Pacer takes them, for the run's pacer and each trusted resolver's
+        return {"window_size": self.pacer_window, "slow_down_share": self.pacer_slow_down_share, "speed_up_share": self.pacer_speed_up_share,
+                "speed_up_step": self.pacer_speed_up_step, "stall_share": self.pacer_stall_share}
 
     def lookups_in_flight(self) -> int:
         # How many lookups may wait for an answer at once. The rate says how many start per second, and in the worst case

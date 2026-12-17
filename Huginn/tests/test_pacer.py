@@ -308,3 +308,35 @@ def test_a_stall_without_a_callback_only_sets_the_flag():
     pacer, _ = make_pacer(max_rate=1)
     feed(pacer, 0, PACE_WINDOW)
     assert pacer.stalled
+
+
+
+# --- thresholds as parameters (checkpoint I) ---
+
+def test_the_window_and_shares_can_be_set():
+    messages = []
+    clock = FakeClock()
+    pacer = Pacer(50, 1, report=messages.append, clock=clock, sleep=clock.sleep, window_size=10, slow_down_share=0.5,
+                  speed_up_share=0.2, speed_up_step=0.5)
+    for _ in range(5):                       # 5 of 10 unanswered: 50%, at the slow-down share
+        pacer.record(False, pacer.rate_changes)
+    for _ in range(5):
+        pacer.record(True, pacer.rate_changes)
+    assert pacer.rate == 25 and messages == ["slowing down: 50 -> 25 lookups/s (50% of the last 10 lookups got no answer)"]
+    for _ in range(8):                       # 2 of 10: 20%, at the speed-up share: + half the maximum
+        pacer.record(True, pacer.rate_changes)
+    for _ in range(2):
+        pacer.record(False, pacer.rate_changes)
+    assert pacer.rate == 50
+
+
+def test_the_stall_share_can_be_set():
+    stalls = []
+    clock = FakeClock()
+    pacer = Pacer(1, 1, report=lambda message: None, on_stall=stalls.append, clock=clock, sleep=clock.sleep, window_size=10,
+                  slow_down_share=0.2, stall_share=0.3)
+    for _ in range(3):
+        pacer.record(False, pacer.rate_changes)
+    for _ in range(7):
+        pacer.record(True, pacer.rate_changes)
+    assert stalls == ["stalled: 30% of the last 10 lookups got no answer, even at the minimum rate of 1 lookups/s"]

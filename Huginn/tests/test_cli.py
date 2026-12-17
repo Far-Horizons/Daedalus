@@ -108,3 +108,20 @@ def test_bad_flag_value_is_rejected_by_the_config():
 def test_there_is_no_lifetime_flag_anymore():
     with pytest.raises(SystemExit):
         parse_args(["--known", "k.txt", "--resolver-lifetime", "5"])
+
+
+
+def test_the_tuning_flags_have_their_own_section_in_the_help(capsys):
+    with pytest.raises(SystemExit):
+        parse_args(["--help"])
+    help_text = capsys.readouterr().out
+    section = help_text[help_text.index("Advanced tuning (Huginn)"):]
+    for flag in ("--pacer-window", "--pacer-stall-share", "--retry-cooldown", "--canary-in-flight", "--pool-timeouts-in-a-row",
+                 "--pool-low-share", "--trusted-min-rate", "--resolver-list-stale-days", "--progress-interval"):
+        assert flag in section
+    assert "--resolver-rate" not in section
+
+
+def test_tuning_flags_end_up_in_the_config():
+    config = config_from(["--pacer-window", "50", "--retry-cooldown", "0.5", "--canary-in-flight", "20", "--pool-low-share", "0.3"])
+    assert (config.pacer_window, config.retry_cooldown, config.canary_in_flight, config.pool_low_share) == (50, 0.5, 20, 0.3)

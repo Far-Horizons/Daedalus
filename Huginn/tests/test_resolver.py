@@ -1751,9 +1751,8 @@ def test_the_moment_is_the_latest_phase_with_its_time_and_count():
 
 def test_a_status_line_appears_every_interval(capsys, monkeypatch):
     # a slow fake resolver and one worker, so the run lasts several intervals
-    monkeypatch.setattr(resolver_module, "PROGRESS_INTERVAL", 0.02)
     names = [f"n{i}.example.com" for i in range(10)]
-    resolver = make_resolver(all_hit(names), delay=0.01, resolver_workers=1, wildcard_detection=False)
+    resolver = make_resolver(all_hit(names), delay=0.01, resolver_workers=1, wildcard_detection=False, progress_interval=0.02)
     resolver.resolve_all(names)
     resolving = [line for line in err_lines(capsys) if line.startswith("resolving names:")]
     assert len(resolving) >= 3                       # several on the way, plus the final one
@@ -1840,9 +1839,8 @@ def test_progress_count_shows_the_percentage(done, total, shown):
 
 def test_the_percentage_goes_up_on_the_status_lines(capsys, monkeypatch):
     # a slow run with one worker: the lines on the way show the percentage climbing
-    monkeypatch.setattr(resolver_module, "PROGRESS_INTERVAL", 0.02)
     names = [f"n{i}.example.com" for i in range(10)]
-    make_resolver(all_hit(names), delay=0.01, resolver_workers=1, wildcard_detection=False).resolve_all(names)
+    make_resolver(all_hit(names), delay=0.01, resolver_workers=1, wildcard_detection=False, progress_interval=0.02).resolve_all(names)
     resolving = [line for line in err_lines(capsys) if line.startswith("resolving names:")]
     percents = [int(line.split("(")[1].split("%")[0]) for line in resolving]
     assert percents == sorted(percents) and percents[-1] == 100
@@ -3301,6 +3299,44 @@ def test_a_run_with_a_list_gives_the_trusted_resolvers_their_pacers(tmp_path):
     trusted = asyncio.run(prepare())
     assert isinstance(trusted, TrustedResolvers) and list(trusted.pacers) == ["192.0.2.53", "192.0.2.54"]
     assert {p.max_rate for p in trusted.pacers.values()} == {30}
+
+
+def test_a_run_with_a_list_passes_the_tuning_settings_to_the_pool_and_the_trusted_resolvers(tmp_path):
+    resolvers = tmp_path / "resolvers.txt"
+    resolvers.write_text("192.0.2.10\n")
+    resolver = HuginnResolver(HuginnConfig(scope=["example.com"], resolvers_path=resolvers, trusted_resolvers=["192.0.2.53"],
+                                           resolver_workers=WORKERS, canary_in_flight=7, pool_timeouts_in_a_row=3, pool_low_share=0.25,
+                                           trusted_min_rate=4, pacer_window=30, pacer_stall_share=0.7))
+
+    async def passes(self, on_checked=None):
+        self.active, self.passed = list(self.states), len(self.states)
+        return self.passed
+
+    async def prepare():
+        from unittest import mock
+        from common.console import Console
+        from Huginn.HuginnResolver import RunStop
+        with mock.patch.object(ResolverPool, "check_all", passes):
+            await resolver._prepare_pool(Console(silent=True), RunStop(), [])
+        return resolver.engine.pool, resolver.trusted
+
+    pool, trusted = asyncio.run(prepare())
+    assert (pool.canary_in_flight, pool.timeouts_in_a_row, pool.low_share) == (7, 3, 0.25)
+    pacer = trusted.pacers["192.0.2.53"]
+    assert (pacer.min_rate, pacer.window_size, pacer.stall_share) == (4, 30, 0.7)
+
+
+def test_the_runs_pacer_gets_the_tuning_settings(recording_pacer):
+    resolver = make_resolver(all_hit(["a.example.com"]), pacer_window=40, pacer_slow_down_share=0.3, pacer_speed_up_share=0.1,
+                             pacer_speed_up_step=0.2, pacer_stall_share=0.6)
+    resolver.resolve_all(["a.example.com"])
+    pacer = recording_pacer[0]
+    assert (pacer.window_size, pacer.slow_down_share, pacer.speed_up_share, pacer.speed_up_step, pacer.stall_share) == (40, 0.3, 0.1, 0.2, 0.6)
+
+
+def test_the_retry_cooldown_comes_from_the_settings():
+    assert make_resolver({}, retry_cooldown=0.5).config.retry_cooldown == 0.5
+    assert HuginnResolver(HuginnConfig(scope=TEST_SCOPE, retry_cooldown=0.5)).retry_cooldown == 0.5
 
 
 

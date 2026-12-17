@@ -784,3 +784,61 @@ def test_a_rate_limited_trusted_resolver_slows_down_and_the_other_takes_over(tmp
     assert honest.counts["received"] > limited.counts["received"]
     final = next(line for line in lines if line.startswith("trusted resolvers: "))
     assert re.search(r"127\.0\.0\.1: [\d,]+ lookups, \d+% unanswered \([\d,]+ no answer\), ended at [\d.]+/s", final)
+
+
+
+# --- the pool's tuning values (checkpoint I) ---
+
+def test_one_timeout_can_be_enough_to_drop():
+    pool, _, _ = checked_pool(timeouts_in_a_row=1)
+    pool.at_fault(timeout("192.0.2.1"))
+    assert pool.active == ["192.0.2.2"]
+
+
+def test_the_low_pool_warning_share_can_be_set():
+    warnings = []
+    pool, _, _ = checked_pool(count=4, warn=warnings.append, low_share=0.6)
+    pool.at_fault(failed("192.0.2.1", rcode=5))      # 3 of 4 left: not fewer than 60% yet
+    assert warnings == []
+    pool.at_fault(failed("192.0.2.2", rcode=5))      # 2 of 4: fewer than 60%
+    assert len(warnings) == 1 and warnings[0].startswith("only 2 of the 4")
+
+
+def test_the_canaries_check_at_most_canary_in_flight_at_once():
+    kinds = {f"192.0.2.{i}": "honest" for i in range(1, 21)}
+    fake = FakeResolvers(kinds)
+    in_flight, most = 0, 0
+
+    async def counting_ask(server, name, rtype):
+        nonlocal in_flight, most
+        in_flight += 1
+        most = max(most, in_flight)
+        try:
+            await asyncio.sleep(0.001)
+            return await fake.ask(server, name, rtype)
+        finally:
+            in_flight -= 1
+
+    pool = ResolverPool(list(kinds), 10, ask=counting_ask, shuffle=lambda servers: None, canary_in_flight=3)
+    run(pool.check_all())
+    assert pool.passed == 20 and most == 3 * 2       # 3 resolvers at once, 2 canaries each
+
+
+def test_trusted_resolvers_take_their_minimum_rate_and_pacer_settings():
+    trusted = TrustedResolvers(["192.0.2.1"], 40, min_rate=5, pacer_settings={"window_size": 20, "slow_down_share": 0.4})
+    pacer = trusted.pacers["192.0.2.1"]
+    assert (pacer.max_rate, pacer.min_rate, pacer.window_size, pacer.slow_down_share) == (40, 5, 20, 0.4)
+
+
+def test_a_list_younger_than_the_stale_days_gets_no_warning(tmp_path, capsys):
+    resolvers = tmp_path / "resolvers.txt"
+    resolvers.write_text("127.0.0.1\n")
+    ten_days_ago = time.time() - 10 * 86400
+    os.utime(resolvers, (ten_days_ago, ten_days_ago))
+    with StubServer() as stub:
+        resolver = HuginnResolver(HuginnConfig(scope=["example.com"], resolvers_path=resolvers, resolver_rate=1_000_000,
+                                               resolver_workers=20, per_resolver_rate=10_000, resolver_timeout=0.3,
+                                               trusted_resolvers=["127.0.0.1"], resolver_list_stale_days=30))
+        resolver.engine.port = stub.port
+        resolver.resolve_all(NAMES[:2])
+    assert "days old" not in capsys.readouterr().err

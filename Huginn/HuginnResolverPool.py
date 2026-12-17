@@ -38,6 +38,8 @@ CANARY_PARENT = "example.com"           # reserved by IANA for examples; has no 
 CANARY_LABEL_LENGTH = 12
 KNOWN_NAME = "one.one.one.one"          # Cloudflare keeps this name's addresses fixed on purpose
 KNOWN_IPS = {"1.1.1.1", "1.0.0.1"}
+# The defaults for CANARY_IN_FLIGHT, TIMEOUTS_IN_A_ROW, LOW_POOL_SHARE and TRUSTED_MIN_RATE are used when no setting is
+# given (tests); a run passes HuginnConfig's canary_in_flight, pool_timeouts_in_a_row, pool_low_share and trusted_min_rate
 CANARY_IN_FLIGHT = 200                  # resolvers checked at the same time
 
 TIMEOUTS_IN_A_ROW = 2                   # timeouts the referee answered, with no answered query between, that drop a resolver
@@ -88,8 +90,12 @@ class ResolverState:
 
 class ResolverPool:
     def __init__(self, servers: list[str], per_resolver_rate: int, ask, clock=time.monotonic, sleep=asyncio.sleep,
-                 report=None, warn=None, shuffle=random.shuffle):
+                 report=None, warn=None, shuffle=random.shuffle, canary_in_flight: int = CANARY_IN_FLIGHT,
+                 timeouts_in_a_row: int = TIMEOUTS_IN_A_ROW, low_share: float = LOW_POOL_SHARE):
         # ask(server, name, rtype) -> EngineResult: one query to that very server (the engine, for the canaries)
+        self.canary_in_flight = canary_in_flight    # resolvers checked at the same time
+        self.timeouts_in_a_row = timeouts_in_a_row  # timeouts the referee answered, in a row, that drop a resolver
+        self.low_share = low_share                  # warn when fewer than this share of the resolvers that passed are left
         self.states = {server: ResolverState(server) for server in servers}
         self.active: list[str] = []         # the ones in use, in the order they take turns
         self.cursor = 0
@@ -147,9 +153,9 @@ class ResolverPool:
         return WRONG_KNOWN
 
     async def check_all(self, on_checked=None) -> int:
-        # every resolver on the list, CANARY_IN_FLIGHT at a time; the ones that pass take turns from now on, the others are dropped
+        # every resolver on the list, canary_in_flight at a time; the ones that pass take turns from now on, the others are dropped
         # and counted by reason (self.failures). on_checked(reason) is called after each one, None for a pass (for the status line)
-        limit = asyncio.Semaphore(CANARY_IN_FLIGHT)
+        limit = asyncio.Semaphore(self.canary_in_flight)
 
         async def check(server: str) -> tuple[str, str | None]:
             async with limit:
@@ -206,7 +212,7 @@ class ResolverPool:
     def at_fault(self, result: EngineResult) -> None:
         # the referee: a trusted resolver answered the question this resolver failed (result), so the failure was the
         # resolver's, not the target's. An error answer drops it at once: it won't or can't resolve this target. A timeout
-        # may be a lost packet, so only TIMEOUTS_IN_A_ROW of them drop it
+        # may be a lost packet, so only timeouts_in_a_row of them drop it
         state = self.states.get(result.server)
         if state is None:
             return
@@ -216,7 +222,7 @@ class ResolverPool:
             return      # an answer still on its way when it was dropped
         if result.outcome == Outcome.TIMEOUT:
             state.timeouts_in_a_row += 1
-            if state.timeouts_in_a_row < TIMEOUTS_IN_A_ROW:
+            if state.timeouts_in_a_row < self.timeouts_in_a_row:
                 return
         self._drop(state)
 
@@ -242,7 +248,7 @@ class ResolverPool:
         if not self.active:
             self.warn(f"every one of the {self.passed:,} resolvers that passed the canaries has been dropped (failures the trusted "
                       f"resolvers could answer, or lies); carrying on through the trusted resolvers alone")
-        elif not self.low_warned and len(self.active) < self.passed * LOW_POOL_SHARE:
+        elif not self.low_warned and len(self.active) < self.passed * self.low_share:
             self.low_warned = True
             self.warn(f"only {len(self.active):,} of the {self.passed:,} resolvers that passed the canaries are left in the pool; "
                       f"the rest were dropped (failures the trusted resolvers could answer, or lies)")
@@ -309,18 +315,20 @@ TRUSTED_MIN_RATE = 1        # the slowest a trusted resolver's pacer goes; one t
 
 class TrustedResolvers(ResolverPool):
     """The trusted resolvers: taken as they are (no canaries, never dropped), counted like the pool (record, describe_each).
-    Each has its own Pacer, from max_rate down to TRUSTED_MIN_RATE: it slows down on its own failures and speeds up again,
+    Each has its own Pacer, from max_rate down to min_rate: it slows down on its own failures and speeds up again,
     like the run's pacer. A lookup goes to whichever can go soonest (take_turn), so one that has to go slowly doesn't hold
     the others back, and takes most of the work off it."""
 
-    def __init__(self, servers: list[str], max_rate: float, report=None, context=None, clock=time.monotonic, sleep=asyncio.sleep):
-        # report(message): where the pacers' rate changes go, each prefixed with its resolver; context(): where the run is
+    def __init__(self, servers: list[str], max_rate: float, report=None, context=None, clock=time.monotonic, sleep=asyncio.sleep,
+                 min_rate: float = TRUSTED_MIN_RATE, pacer_settings: dict | None = None):
+        # report(message): where the pacers' rate changes go, each prefixed with its resolver; context(): where the run is.
+        # pacer_settings: the pacer thresholds (window_size, slow_down_share, ...), the same as the run's pacer
         super().__init__(servers, max_rate, ask=None, clock=clock, sleep=sleep)
         self.active = list(self.states)
         self.passed = len(self.active)
         report = report if report is not None else (lambda message: None)
-        self.pacers = {server: Pacer(max_rate, TRUSTED_MIN_RATE, report=self._prefixed(report, server), context=context,
-                                     clock=clock, sleep=sleep)
+        self.pacers = {server: Pacer(max_rate, min_rate, report=self._prefixed(report, server), context=context,
+                                     clock=clock, sleep=sleep, **(pacer_settings or {}))
                        for server in self.states}
 
     @staticmethod

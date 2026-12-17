@@ -32,6 +32,18 @@ EXPECTED_DEFAULTS = {
     "per_resolver_rate": 10,
     "trusted_resolvers": ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"],
     "trusted_rate": 50,
+    "pacer_window": 100,
+    "pacer_slow_down_share": 0.20,
+    "pacer_speed_up_share": 0.05,
+    "pacer_speed_up_step": 0.10,
+    "pacer_stall_share": 0.50,
+    "retry_cooldown": 2.0,
+    "canary_in_flight": 200,
+    "pool_timeouts_in_a_row": 2,
+    "pool_low_share": 0.10,
+    "trusted_min_rate": 1,
+    "resolver_list_stale_days": 7,
+    "progress_interval": 5.0,
 }
 
 # scope has no usable default (it's required), and resolved_path is checked separately below
@@ -375,3 +387,57 @@ def test_resolvers_path_must_be_a_file(tmp_path):
 def test_per_resolver_rate_below_one_raises(rate):
     with pytest.raises(ValueError, match="per_resolver_rate"):
         resolver_config(per_resolver_rate=rate)
+
+
+
+# --- advanced tuning (checkpoint I) ---
+
+@pytest.mark.parametrize("settings, message", [
+    ({"pacer_window": 0}, "pacer_window"),
+    ({"pacer_slow_down_share": 1.1}, "is a share"),
+    ({"pacer_speed_up_share": -0.1}, "is a share"),
+    ({"pacer_stall_share": 1.5}, "is a share"),
+    ({"pool_low_share": -0.5}, "is a share"),
+    ({"pacer_speed_up_step": 0}, "could never recover"),
+    ({"pacer_speed_up_step": 1.2}, "is a share"),
+    ({"pacer_speed_up_share": 0.3}, "speeding up must take fewer failures"),       # above the slow-down share (0.20)
+    ({"pacer_speed_up_share": 0.2}, "speeding up must take fewer failures"),       # equal to it
+    ({"pacer_slow_down_share": 0.6}, "speeding up must take fewer failures"),      # above the stall share (0.50)
+    ({"retry_cooldown": -1}, "retry_cooldown"),
+    ({"canary_in_flight": 0}, "canary_in_flight"),
+    ({"pool_timeouts_in_a_row": 0}, "pool_timeouts_in_a_row"),
+    ({"trusted_min_rate": 0}, "trusted_min_rate"),
+    ({"trusted_min_rate": 60}, "trusted_min_rate"),                                # above trusted_rate (50)
+    ({"resolver_list_stale_days": -1}, "resolver_list_stale_days"),
+    ({"progress_interval": 0}, "progress_interval"),
+])
+def test_bad_tuning_values_are_rejected(settings, message):
+    with pytest.raises(ValueError, match=message):
+        HuginnConfig(scope=SCOPE, **settings)
+
+
+@pytest.mark.parametrize("settings", [
+    {"retry_cooldown": 0}, {"resolver_list_stale_days": 0}, {"pacer_slow_down_share": 0.5},      # slow-down may equal the stall share
+    {"trusted_min_rate": 50}, {"pacer_window": 1}, {"pool_low_share": 0}, {"pacer_speed_up_share": 0},
+])
+def test_tuning_values_at_their_edges_are_accepted(settings):
+    HuginnConfig(scope=SCOPE, **settings)
+
+
+def test_pacer_settings_are_what_the_pacer_takes():
+    config = HuginnConfig(scope=SCOPE, pacer_window=50, pacer_slow_down_share=0.3, pacer_speed_up_share=0.1, pacer_speed_up_step=0.2,
+                          pacer_stall_share=0.6)
+    assert config.pacer_settings() == {"window_size": 50, "slow_down_share": 0.3, "speed_up_share": 0.1, "speed_up_step": 0.2,
+                                       "stall_share": 0.6}
+
+
+def test_the_defaults_are_the_components_own_defaults():
+    # the pacer and the pool keep their constants as defaults for use outside a run; a run's defaults must be the same
+    from Huginn import HuginnPacer, HuginnResolverPool
+    config = HuginnConfig(scope=SCOPE)
+    assert config.pacer_settings() == {"window_size": HuginnPacer.PACE_WINDOW, "slow_down_share": HuginnPacer.SLOW_DOWN_SHARE,
+                                       "speed_up_share": HuginnPacer.SPEED_UP_SHARE, "speed_up_step": HuginnPacer.SPEED_UP_STEP,
+                                       "stall_share": HuginnPacer.STALL_SHARE}
+    assert (config.canary_in_flight, config.pool_timeouts_in_a_row, config.pool_low_share, config.trusted_min_rate) == \
+        (HuginnResolverPool.CANARY_IN_FLIGHT, HuginnResolverPool.TIMEOUTS_IN_A_ROW, HuginnResolverPool.LOW_POOL_SHARE,
+         HuginnResolverPool.TRUSTED_MIN_RATE)

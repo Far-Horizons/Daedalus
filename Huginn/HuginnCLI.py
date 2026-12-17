@@ -25,6 +25,20 @@ def add_resolver_arguments(parser: argparse.ArgumentParser) -> None:
     resolver.add_argument("--trusted-resolvers", nargs="+", metavar="IP", help="with a resolver list: the resolvers whose answer counts (wildcard probes, re-checks); default 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 (Cloudflare and Google, both unfiltered)")
     resolver.add_argument("--trusted-rate", type=int, metavar="N", help="the most lookups per second any one trusted resolver gets (default 50)")
 
+    tuning = parser.add_argument_group("Advanced tuning (Huginn)", "how the run reacts and reports; the defaults come from real runs, change them with care")
+    tuning.add_argument("--pacer-window", type=int, metavar="N", help="lookups per rate decision (default 100)")
+    tuning.add_argument("--pacer-slow-down-share", type=float, metavar="SHARE", help="share of a window unanswered that halves the rate (default 0.20)")
+    tuning.add_argument("--pacer-speed-up-share", type=float, metavar="SHARE", help="share of a window unanswered at or below which the rate goes up (default 0.05)")
+    tuning.add_argument("--pacer-speed-up-step", type=float, metavar="SHARE", help="how much each speed-up adds, as a share of the maximum rate (default 0.10)")
+    tuning.add_argument("--pacer-stall-share", type=float, metavar="SHARE", help="share unanswered at the minimum rate that stops the run as stalled (default 0.50)")
+    tuning.add_argument("--retry-cooldown", type=float, metavar="SECONDS", help="wait before a failed name is tried again, doubled each time (default 2.0)")
+    tuning.add_argument("--canary-in-flight", type=int, metavar="N", help="resolvers on the list checked with the canaries at the same time (default 200)")
+    tuning.add_argument("--pool-timeouts-in-a-row", type=int, metavar="N", help="timeouts in a row the trusted resolvers could answer that drop a pool resolver (default 2)")
+    tuning.add_argument("--pool-low-share", type=float, metavar="SHARE", help="warn when fewer than this share of the resolvers that passed are left (default 0.10)")
+    tuning.add_argument("--trusted-min-rate", type=int, metavar="N", help="the slowest a trusted resolver's pacer goes, in lookups per second (default 1)")
+    tuning.add_argument("--resolver-list-stale-days", type=int, metavar="DAYS", help="a resolver list older than this gets a warning (default 7)")
+    tuning.add_argument("--progress-interval", type=float, metavar="SECONDS", help="seconds between status lines (default 5.0)")
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="huginn", description="Huginn: resolves lists of names inside a scope, with wildcard filtering and dangling CNAME detection")

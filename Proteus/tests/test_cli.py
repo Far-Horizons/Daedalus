@@ -44,11 +44,23 @@ INT_FLAGS = [
     ("--wildcard-probe-length", "wildcard_probe_length"),
     ("--per-resolver-rate", "per_resolver_rate"),
     ("--trusted-rate", "trusted_rate"),
+    ("--pacer-window", "pacer_window"),
+    ("--canary-in-flight", "canary_in_flight"),
+    ("--pool-timeouts-in-a-row", "pool_timeouts_in_a_row"),
+    ("--trusted-min-rate", "trusted_min_rate"),
+    ("--resolver-list-stale-days", "resolver_list_stale_days"),
 ]
 
 # Every setting that takes a number with a fraction (seconds).
 FLOAT_FLAGS = [
     ("--resolver-timeout", "resolver_timeout"),
+    ("--pacer-slow-down-share", "pacer_slow_down_share"),
+    ("--pacer-speed-up-share", "pacer_speed_up_share"),
+    ("--pacer-speed-up-step", "pacer_speed_up_step"),
+    ("--pacer-stall-share", "pacer_stall_share"),
+    ("--retry-cooldown", "retry_cooldown"),
+    ("--pool-low-share", "pool_low_share"),
+    ("--progress-interval", "progress_interval"),
 ]
 
 # Every setting that takes one or more values.
@@ -68,6 +80,8 @@ PATH_FLAGS = [
 ]
 
 ALL_FLAGS = BOOL_FLAGS + INT_FLAGS + FLOAT_FLAGS + LIST_FLAGS + PATH_FLAGS
+FLOAT_VALUES = {"pacer_slow_down_share": 0.3, "pacer_speed_up_share": 0.1, "pacer_speed_up_step": 0.25, "pacer_stall_share": 0.6,
+                "pool_low_share": 0.25}
 
 
 @pytest.fixture(autouse=True)
@@ -434,8 +448,10 @@ def test_float_flag_needs_a_value(flag, setting):
 
 @pytest.mark.parametrize("flag, setting", FLOAT_FLAGS)
 def test_every_float_setting_can_be_set_from_the_command_line(flag, setting):
-    # 2.5 is a value the timeout accepts on its own
-    assert setting_value(config_from(["known.txt", flag, "2.5"]), setting) == 2.5
+    # a value each one accepts on its own: 2.5 seconds, or for a share one that fits the other shares' defaults
+    # (speed-up 0.05 < slow-down 0.20 <= stall 0.50)
+    value = FLOAT_VALUES.get(setting, 2.5)
+    assert setting_value(config_from(["known.txt", flag, str(value)]), setting) == value
 
 
 def test_rtypes_flag_reads_several_values():

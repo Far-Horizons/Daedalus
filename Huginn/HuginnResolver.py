@@ -17,11 +17,8 @@ import signal
 import time
 import dns.rdatatype, dns.message
 
-PROGRESS_INTERVAL = 5.0     # seconds between status lines
 FEED_AHEAD_MIN = 1_000      # the name phase keeps twice the lookups in flight waiting in its queue, and at least this many
 FEED_INTERVAL = 0.01        # how often the feeder tops the queue up again (seconds)
-RETRY_COOLDOWN = 2.0        # a name (or probe parent) that failed waits this long before its next attempt, doubled after each failure
-STALE_AFTER_DAYS = 7        # a resolver list older than this gets a warning: public resolvers come and go
 
 
 class RunStop:
@@ -222,7 +219,7 @@ class HuginnResolver:
         self.confirmations: Counter = Counter()     # the pool's claims the trusted resolvers judged: agreed, contradicted, unanswered
         self.wildcard_checks: Counter = Counter()   # the same for pool NXDOMAINs right under a known wildcard
         self.clock = time.monotonic     # for the run's timers and the retry cool-downs; tests swap it for a fake clock
-        self.retry_cooldown = RETRY_COOLDOWN    # tests set it to 0, so a retry doesn't make them wait
+        self.retry_cooldown = self.config.retry_cooldown    # tests set it to 0, so a retry doesn't make them wait
 
     def resolve_all(self, generated: Iterable[str], input_names: Iterable[str] = (), inferred_names: Iterable[str] = ()) -> ResolverResult:
         return asyncio.run(self._resolve_all_async(generated, input_names, inferred_names))
@@ -254,7 +251,8 @@ class HuginnResolver:
             stop.request(StopReason.STALLED)
 
         # one pacer for the whole run: probes and names share the same rate
-        pacer = Pacer(max_rate=self.config.resolver_rate, min_rate=self.config.resolver_min_rate, report=console.info, on_stall=on_stall)
+        pacer = Pacer(max_rate=self.config.resolver_rate, min_rate=self.config.resolver_min_rate, report=console.info, on_stall=on_stall,
+                      **self.config.pacer_settings())
         restore_signals = self._catch_stop_signals(stop, console)
         try:
             return await self._run_phases(sources, results, pacer, stop, console, elapsed)
@@ -426,12 +424,14 @@ class HuginnResolver:
         if self.skipped_resolver_lines:
             console.info(f"Skipped {self.skipped_resolver_lines:,} lines in {path} that aren't an IP address")
         age = file_age_days(path)
-        if age > STALE_AFTER_DAYS:
+        if age > self.config.resolver_list_stale_days:
             console.error(f"warning: {path} is {age:.0f} days old; public resolver lists go stale quickly, a fresh one finds more")
 
         pool = ResolverPool(self.pool_servers, self.config.per_resolver_rate,
                             ask=lambda server, name, rtype: self.engine.query(name, rtype, server=server),
-                            report=console.info, warn=lambda message: console.error("warning: " + message))
+                            report=console.info, warn=lambda message: console.error("warning: " + message),
+                            canary_in_flight=self.config.canary_in_flight, timeouts_in_a_row=self.config.pool_timeouts_in_a_row,
+                            low_share=self.config.pool_low_share)
         canary_queries = _QueryCount()
         progress = Progress(total=len(self.pool_servers), pacer=canary_queries, clock=self.clock)
         phases.append(("resolver checks", progress))
@@ -476,7 +476,8 @@ class HuginnResolver:
         # the trusted resolvers: probes and re-checks go through them, taking turns at trusted_rate
         # each with its own pacer, from trusted_rate down; their rate changes are printed like the run's
         self.trusted = TrustedResolvers(self.config.trusted_resolvers, self.config.trusted_rate, report=console.info,
-                                        context=lambda: describe_moment(phases), clock=self.clock)
+                                        context=lambda: describe_moment(phases), clock=self.clock,
+                                        min_rate=self.config.trusted_min_rate, pacer_settings=self.config.pacer_settings())
 
     def _describe_referee(self) -> str:
         # e.g. "referee: 4,100 pool failures asked again through the trusted resolvers: 4,050 answered there (the pool
@@ -574,7 +575,7 @@ class HuginnResolver:
 
     async def _report_progress(self, describe, console: Console) -> None:
         while True:
-            await asyncio.sleep(PROGRESS_INTERVAL)
+            await asyncio.sleep(self.config.progress_interval)
             console.status(describe())
 
     def _check_scope(self, names: Iterable[str]) -> None:
