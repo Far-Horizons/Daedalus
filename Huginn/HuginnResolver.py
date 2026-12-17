@@ -3,7 +3,7 @@ from Huginn.HuginnConfig import HuginnConfig
 from Huginn.HuginnEngine import EngineResult, HuginnEngine, Outcome
 from Huginn.HuginnIO import load_resolver_list, file_age_days
 from Huginn.HuginnPacer import Pacer
-from Huginn.HuginnResolverPool import ResolverPool
+from Huginn.HuginnResolverPool import ResolverPool, TrustedResolvers
 from Huginn.HuginnResults import NameSource, DNSRecord, FailedQuery, ResolvedDomain, DanglingDomain, WildcardParent, ResolverResult, StopReason
 from collections import Counter
 from collections.abc import Iterable
@@ -18,6 +18,8 @@ import time
 import dns.rdatatype, dns.message
 
 PROGRESS_INTERVAL = 5.0     # seconds between status lines
+FEED_AHEAD_MIN = 1_000      # the name phase keeps twice the lookups in flight waiting in its queue, and at least this many
+FEED_INTERVAL = 0.01        # how often the feeder tops the queue up again (seconds)
 RETRY_COOLDOWN = 2.0        # a name (or probe parent) that failed waits this long before its next attempt, doubled after each failure
 STALE_AFTER_DAYS = 7        # a resolver list older than this gets a warning: public resolvers come and go
 
@@ -215,7 +217,7 @@ class HuginnResolver:
         else:
             self.engine = HuginnEngine.from_system(timeout=self.config.resolver_timeout)
         self.rtypes = [dns.rdatatype.from_text(rtype_string) for rtype_string in self.config.resolver_rtypes]
-        self.trusted: ResolverPool | None = None    # the trusted resolvers during a run with a resolver list (see _prepare_pool)
+        self.trusted: TrustedResolvers | None = None    # the trusted resolvers during a run with a resolver list (see _prepare_pool)
         self.refereed = 0                           # pool failures asked again through the trusted resolvers, this run (_referee)
         self.confirmations: Counter = Counter()     # the pool's claims the trusted resolvers judged: agreed, contradicted, unanswered
         self.wildcard_checks: Counter = Counter()   # the same for pool NXDOMAINs right under a known wildcard
@@ -310,9 +312,10 @@ class HuginnResolver:
 
         names_checked = 0
         if stop.reason is None:     # a run stopped while probing never starts on the names
+            # the queue starts empty: the feeder hands out the names as it drains, so only a few thousand PendingNames are
+            # alive at once, however many names there are (each one is ~1 KB; all at once, 5 million names took 5.9 GB)
             name_queue = asyncio.Queue()
-            for name, source in sources.items():
-                name_queue.put_nowait(PendingName(name=name, remaining_types=dict.fromkeys(self.rtypes, 0), records=[], given_up={}, source=source))
+            feeder = self._feed(name_queue, sources)
             name_progress = Progress(total=len(sources), pacer=pacer, clock=self.clock)
             phases.append(("resolving", name_progress))
 
@@ -322,7 +325,7 @@ class HuginnResolver:
                         f"{self._pool_status()}{name_progress.pace()}, {format_duration(name_progress.elapsed())}")
 
             await self._run_phase(name_queue, self._worker, describe_resolving, name_progress, console, stop, results, pacer,
-                                  name_progress, console, wildcard_for, held, late_checks, awaiting)
+                                  name_progress, console, wildcard_for, held, late_checks, awaiting, feeder=feeder)
             # a stop before a confirmation was done: what the pool said can't be trusted on its own. The name was checked
             for pending, confirmation in awaiting:
                 if not confirmation.done:
@@ -471,7 +474,9 @@ class HuginnResolver:
                           f"a bigger or fresher list, or a higher per_resolver_rate, would help")
         self.engine.pool = pool
         # the trusted resolvers: probes and re-checks go through them, taking turns at trusted_rate
-        self.trusted = ResolverPool.fixed(self.config.trusted_resolvers, self.config.trusted_rate)
+        # each with its own pacer, from trusted_rate down; their rate changes are printed like the run's
+        self.trusted = TrustedResolvers(self.config.trusted_resolvers, self.config.trusted_rate, report=console.info,
+                                        context=lambda: describe_moment(phases), clock=self.clock)
 
     def _describe_referee(self) -> str:
         # e.g. "referee: 4,100 pool failures asked again through the trusted resolvers: 4,050 answered there (the pool
@@ -544,16 +549,28 @@ class HuginnResolver:
         # failed holds one entry per record type that was given up, so count names, not entries
         return len({failed.name for failed in results.failed})
 
-    async def _run_phase(self, queue: asyncio.Queue, worker, describe, progress: Progress, console: Console, stop: RunStop, *worker_args) -> None:
+    async def _run_phase(self, queue: asyncio.Queue, worker, describe, progress: Progress, console: Console, stop: RunStop, *worker_args,
+                         feeder=None) -> None:
+        # feeder: a coroutine that fills the queue while the workers run (the name phase); without one, it's full already
         reporter = asyncio.create_task(self._report_progress(describe, console))
         try:
-            await self._run_workers(queue, worker, stop, *worker_args)
+            await self._run_workers(queue, worker, stop, *worker_args, feeder=feeder)
         finally:
             reporter.cancel()
             progress.finish()
         # the final state of the phase stays on screen
         console.status(describe())
         console.end_status()
+
+    async def _feed(self, queue: asyncio.Queue, sources: dict[str, NameSource]) -> None:
+        # hands out the names in order, a PendingName each, keeping twice the lookups in flight (at least FEED_AHEAD_MIN)
+        # waiting in the queue; when that many wait, it looks again every FEED_INTERVAL. Retries go to the same queue, from
+        # the workers, so it can hold a few more than that
+        ahead = max(FEED_AHEAD_MIN, 2 * self.config.lookups_in_flight())
+        for name, source in sources.items():
+            while queue.qsize() >= ahead:
+                await asyncio.sleep(FEED_INTERVAL)
+            queue.put_nowait(PendingName(name=name, remaining_types=dict.fromkeys(self.rtypes, 0), records=[], given_up={}, source=source))
 
     async def _report_progress(self, describe, console: Console) -> None:
         while True:
@@ -732,19 +749,31 @@ class HuginnResolver:
         if wait > 0:
             await asyncio.sleep(wait)
 
-    async def _run_workers(self, queue: asyncio.Queue, worker, stop: RunStop, *args) -> None:
+    async def _run_workers(self, queue: asyncio.Queue, worker, stop: RunStop, *args, feeder=None) -> None:
         tasks = []
         # as many workers as lookups may be in flight: resolver_workers, or worked out from the rate (see HuginnConfig)
         for _ in range(self.config.lookups_in_flight()):
             tasks.append(asyncio.create_task(worker(queue, *args)))
-        # the phase ends when the queue is empty, or earlier when the run has to stop
-        all_done = asyncio.create_task(queue.join())
+        feeding = asyncio.create_task(feeder) if feeder is not None else None
+
+        async def everything_done() -> None:
+            # with a feeder, the queue can be empty for a moment while it still has names to hand out: done only once the
+            # feeder has handed out the last one and the queue is empty
+            if feeding is not None:
+                await feeding
+            await queue.join()
+
+        # the phase ends when everything is done, or earlier when the run has to stop
+        all_done = asyncio.create_task(everything_done())
         stopped = asyncio.create_task(stop.event.wait())
         await asyncio.wait({all_done, stopped}, return_when=asyncio.FIRST_COMPLETED)
-        for task in tasks + [all_done, stopped]:
+        running = tasks + [all_done, stopped] + ([feeding] if feeding is not None else [])
+        for task in running:
             task.cancel()
-        # wait until the cancelled workers have really stopped, so nothing is still running when the results are read
-        await asyncio.gather(*tasks, return_exceptions=True)
+        # wait until the cancelled tasks have really stopped, so nothing is still running when the results are read
+        await asyncio.gather(*running, return_exceptions=True)
+        if all_done.done() and not all_done.cancelled():
+            all_done.result()       # a bug in the feeder shows up instead of ending the phase quietly
 
     def _add_records(self, response:dns.message.Message, records: list[DNSRecord]) -> None:
         for rrset in response.answer:
@@ -822,9 +851,11 @@ class HuginnResolver:
                             claimed_by=claimed_by)
 
     async def _ask_trusted(self, name: str, rtype: dns.rdatatype.RdataType) -> EngineResult:
-        # one lookup through the trusted resolvers, taking turns among them; counted per resolver for the summary
-        result = await self.engine.query(name, rtype, server=await self.trusted.pick())
-        self.trusted.record(result)
+        # one lookup through the trusted resolvers: whichever can go soonest, at its own pacer's rate. Counted per resolver
+        # for the summary, and told to its pacer
+        server, started_with = await self.trusted.take_turn()
+        result = await self.engine.query(name, rtype, server=server)
+        self.trusted.record(result, started_with)
         return result
 
     async def _referee(self, name: str, rtype: dns.rdatatype.RdataType, failed: EngineResult) -> EngineResult:

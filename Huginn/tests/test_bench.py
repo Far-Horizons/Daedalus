@@ -1,3 +1,4 @@
+import re
 import asyncio
 import struct
 import time
@@ -157,4 +158,11 @@ def test_main_runs_and_prints_the_table(capsys):
     HuginnBench.main(["--names", "100", "--in-flight", "10", "--delay-ms", "0", "--modes", "dnspython"])
     out = capsys.readouterr().out
     assert "100 names, 1 of them exist" in out
-    assert out.strip().splitlines()[-1].split()[0] == "dnspython"
+    lines = out.strip().splitlines()
+    assert lines[-2].split()[0] == "dnspython"
+    assert re.fullmatch(r"peak memory of this benchmark: [\d,]+ MB \(the whole process, every row; run one --names size at a time for a clear number\)", lines[-1])
+
+
+def test_peak_memory_is_this_processs_peak_in_mb():
+    import resource
+    assert HuginnBench.peak_memory_mb() == resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024 > 10

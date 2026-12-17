@@ -2711,7 +2711,7 @@ def test_a_whole_run_on_the_real_engine():
 
 # --- trusted resolvers: probes and re-checks go through them; known names that don't exist are gone ---
 
-from Huginn.HuginnResolverPool import ResolverPool, NO_ANSWER
+from Huginn.HuginnResolverPool import ResolverPool, TrustedResolvers, NO_ANSWER
 
 TRUSTED = "192.0.2.53"
 
@@ -2720,7 +2720,7 @@ def make_trusted_resolver(plan, trusted_plan=None, **settings):
     # a resolver as during a run with a resolver list: the trusted resolvers set (one, TRUSTED), the fake answering for both
     resolver = make_resolver(plan, **settings)
     resolver.engine.trusted_plan = trusted_plan or {}
-    resolver.trusted = ResolverPool.fixed([TRUSTED], 1_000_000)
+    resolver.trusted = TrustedResolvers([TRUSTED], 1_000_000)
     return resolver
 
 
@@ -2834,7 +2834,7 @@ def test_a_run_stopped_before_the_trusted_checks_leaves_positives_unverified(sig
     plan = {"api.example.com": {"A": "hit", "AAAA": "noanswer"}, "slow.example.com": {"A": "timeout", "AAAA": "timeout"}}
     resolver = make_resolver(plan, wildcard_detection=False)
     resolver.engine = StopsOnTrusted(plan)
-    resolver.trusted = ResolverPool.fixed([TRUSTED], 1_000_000)
+    resolver.trusted = TrustedResolvers([TRUSTED], 1_000_000)
     result = resolver.resolve_all(["api.example.com"], input_names=["slow.example.com"])
     assert result.stop_reason == StopReason.INTERRUPTED
     assert [d.name for d in result.unverified] == ["api.example.com"]       # the pool's word alone isn't enough
@@ -2954,7 +2954,7 @@ def test_the_summary_says_what_the_referee_did(capsys):
                          "(the pool resolver's fault: 1 no answer, 1 other failure; 1 resolvers dropped), 1 failed there too")
     assert lines[-3].startswith("confirmed: 1 names")       # a: the referee's answer, confirmed like any positive
     # the trusted resolver: 3 referee lookups (c's failed) and the trusted check of the positive a
-    assert lines[-2] == f"trusted resolvers: {TRUSTED}: 4 lookups, 25% unanswered (1 no answer)"
+    assert lines[-2] == f"trusted resolvers: {TRUSTED}: 4 lookups, 25% unanswered (1 no answer), ended at 1e+06/s"
     assert lines[-1].startswith("done in ")
 
 
@@ -2970,7 +2970,7 @@ def test_each_run_counts_its_own_referee_lookups():
     resolver.resolve_all(list(plan))
     # a run ends by putting its pool and trusted resolvers away: a new run with a list sets them up again
     resolver.engine.pool = ResolverPool.fixed(["fake"], 1_000_000)
-    resolver.trusted = ResolverPool.fixed([TRUSTED], 1_000_000)
+    resolver.trusted = TrustedResolvers([TRUSTED], 1_000_000)
     resolver.resolve_all(list(plan))
     assert resolver.refereed == 1
 
@@ -3084,7 +3084,7 @@ def test_a_known_wildcard_answer_is_rejected_without_a_confirmation():
     names = ["guess.wild.example.com"]
     resolver = make_resolver({}, wildcards=WILD)
     resolver.engine.trusted_plan = {}
-    resolver.trusted = ResolverPool.fixed([TRUSTED], 1_000_000)
+    resolver.trusted = TrustedResolvers([TRUSTED], 1_000_000)
     resolver.engine.pool = ResolverPool.fixed(["fake"], 1_000_000)
     result = resolver.resolve_all(names)
     assert result.wildcards["wild.example.com"].rejected == 1
@@ -3096,7 +3096,7 @@ def test_a_confirmed_name_under_an_unknown_parent_is_judged_once():
     # p1's probes keep failing (unknown parent): x.p1 is confirmed first, then held, then placed after the re-probe
     plan = {"x.p1.example.com": {"A": "hit", "AAAA": "noanswer"}}
     resolver = make_resolver(plan, wildcards={"p1.example.com": {"A": "timeout", "AAAA": "timeout"}}, resolver_max_attempts=1)
-    resolver.trusted = ResolverPool.fixed([TRUSTED], 1_000_000)
+    resolver.trusted = TrustedResolvers([TRUSTED], 1_000_000)
     resolver.engine.pool = ResolverPool.fixed(["fake"], 1_000_000)
     result = resolver.resolve_all(list(plan))
     assert result.unknown_parents == {"p1.example.com"}
@@ -3179,7 +3179,7 @@ def make_wildcard_checked_resolver(plan, trusted_plan=None, **settings):
     settings.setdefault("resolver_rtypes", ["A"])
     resolver = make_resolver(plan, wildcards=DWILD, **settings)
     resolver.engine.trusted_plan = trusted_plan or {}
-    resolver.trusted = ResolverPool.fixed([TRUSTED], 1_000_000)
+    resolver.trusted = TrustedResolvers([TRUSTED], 1_000_000)
     resolver.engine.pool = ResolverPool.fixed(["fake"], 1_000_000)
     return resolver
 
@@ -3261,7 +3261,152 @@ def test_each_run_counts_its_own_confirmations_and_wildcard_checks():
     resolver = make_wildcard_checked_resolver(plan, {"guess.dwild.example.com": {"A": "nxdomain"}})
     for _ in range(2):
         # a run ends by putting its pool and trusted resolvers away: a new run with a list sets them up again
-        resolver.trusted = ResolverPool.fixed([TRUSTED], 1_000_000)
+        resolver.trusted = TrustedResolvers([TRUSTED], 1_000_000)
         resolver.engine.pool = ResolverPool.fixed(["fake"], 1_000_000)
         resolver.resolve_all(list(plan))
     assert (resolver.confirmations, resolver.wildcard_checks) == ({"agreed": 1}, {"agreed": 1})
+
+
+
+# --- the trusted resolvers' pacers (checkpoint G-d) ---
+
+def test_every_trusted_lookup_is_told_to_that_resolvers_pacer():
+    plan = {"a.p1.example.com": {"A": "timeout"}}
+    resolver = make_refereed_resolver(plan, {"a.p1.example.com": {"A": "hit"}}, resolver_rtypes=["A"])
+    trusted = resolver.trusted
+    resolver.resolve_all(list(plan))
+    asked = sum(1 for _, _, server in resolver.engine.servers_asked if server == TRUSTED)
+    assert trusted.pacers[TRUSTED].lookups == asked > 3
+
+
+def test_a_run_with_a_list_gives_the_trusted_resolvers_their_pacers(tmp_path):
+    # set up the way a real run does it (no stubs needed: the canary phase is replaced)
+    resolvers = tmp_path / "resolvers.txt"
+    resolvers.write_text("192.0.2.10\n")
+    resolver = HuginnResolver(HuginnConfig(scope=["example.com"], resolvers_path=resolvers, trusted_resolvers=["192.0.2.53", "192.0.2.54"],
+                                           trusted_rate=30, resolver_workers=WORKERS))
+
+    async def passes(self, on_checked=None):
+        self.active, self.passed = list(self.states), len(self.states)
+        return self.passed
+
+    async def prepare():
+        from unittest import mock
+        from common.console import Console
+        from Huginn.HuginnResolver import RunStop
+        with mock.patch.object(ResolverPool, "check_all", passes):
+            await resolver._prepare_pool(Console(silent=True), RunStop(), [])
+        return resolver.trusted
+
+    trusted = asyncio.run(prepare())
+    assert isinstance(trusted, TrustedResolvers) and list(trusted.pacers) == ["192.0.2.53", "192.0.2.54"]
+    assert {p.max_rate for p in trusted.pacers.values()} == {30}
+
+
+
+# --- the feeder: names handed out as the queue drains (checkpoint H) ---
+
+class QueueSpy(asyncio.Queue):
+    """An asyncio.Queue that remembers the most items it ever held."""
+    most = 0
+
+    def put_nowait(self, item):
+        super().put_nowait(item)
+        QueueSpy.most = max(QueueSpy.most, self.qsize())
+
+
+@pytest.fixture
+def queue_spy(monkeypatch):
+    QueueSpy.most = 0
+    monkeypatch.setattr(resolver_module.asyncio, "Queue", QueueSpy)
+    return QueueSpy
+
+
+def test_the_queue_holds_only_a_few_names_ahead_whatever_the_total(queue_spy, monkeypatch):
+    # 3,000 names, 20 workers, at least 50 waiting: never more than 50 plus a retry per worker in the queue
+    monkeypatch.setattr(resolver_module, "FEED_AHEAD_MIN", 50)
+    names = [f"n{i}.example.com" for i in range(3_000)]
+    resolver = make_resolver({}, wildcard_detection=False, resolver_rtypes=["A"])
+    resolver.resolve_all(names)
+    assert 50 <= queue_spy.most <= 50 + WORKERS
+    assert len(resolver.engine.asked) == len(names)       # every name was still asked
+
+
+def test_the_feeder_keeps_twice_the_lookups_in_flight_waiting(queue_spy):
+    # 20 workers: twice that is 40, below the minimum of 1,000: the minimum counts
+    names = [f"n{i}.example.com" for i in range(1_500)]
+    make_resolver({}, wildcard_detection=False, resolver_rtypes=["A"]).resolve_all(names)
+    assert queue_spy.most == resolver_module.FEED_AHEAD_MIN
+
+
+def test_more_lookups_in_flight_keep_more_waiting(queue_spy, monkeypatch):
+    monkeypatch.setattr(resolver_module, "FEED_AHEAD_MIN", 10)
+    names = [f"n{i}.example.com" for i in range(500)]
+    make_resolver({}, wildcard_detection=False, resolver_rtypes=["A"], resolver_workers=60).resolve_all(names)
+    assert queue_spy.most >= 2 * 60
+
+
+def test_the_phase_does_not_end_while_the_feeder_still_has_names(monkeypatch):
+    # with only 5 waiting and slow answers, the queue runs empty again and again before the feeder is done: every name is
+    # still checked, and the count reaches the total
+    monkeypatch.setattr(resolver_module, "FEED_AHEAD_MIN", 5)
+    names = [f"n{i}.example.com" for i in range(300)]
+    resolver = make_resolver({}, delay=0.001, wildcard_detection=False, resolver_rtypes=["A"])
+    result = resolver.resolve_all(names)
+    assert len(resolver.engine.asked) == len(names)
+    assert result.complete and result.unchecked == 0
+
+
+def test_names_are_handed_out_in_their_order(monkeypatch):
+    monkeypatch.setattr(resolver_module, "FEED_AHEAD_MIN", 5)
+    names = [f"n{i}.example.com" for i in range(200)]
+    resolver = make_resolver({}, wildcard_detection=False, resolver_rtypes=["A"], resolver_workers=1)
+    resolver.resolve_all(names)
+    assert [name for name, _ in resolver.engine.asked] == names
+
+
+def test_retries_still_go_through_the_queue_with_the_feeder(monkeypatch):
+    monkeypatch.setattr(resolver_module, "FEED_AHEAD_MIN", 5)
+    names = [f"n{i}.example.com" for i in range(100)]
+    plan = {name: {"A": ["timeout", "nxdomain"]} for name in names}      # every name fails once, then answers
+    resolver = make_resolver(plan, wildcard_detection=False, resolver_rtypes=["A"])
+    result = resolver.resolve_all(names)
+    assert len(resolver.engine.asked) == 2 * len(names) and result.failed == []
+
+
+def test_a_bug_in_the_feeder_is_not_swallowed(monkeypatch):
+    async def broken_feed(self, queue, sources):
+        raise ValueError("feeder bug")
+    monkeypatch.setattr(HuginnResolver, "_feed", broken_feed)
+    resolver = make_resolver({}, wildcard_detection=False, resolver_rtypes=["A"])
+    with pytest.raises(ValueError, match="feeder bug"):
+        resolver.resolve_all(["a.example.com"])
+
+
+def test_a_stop_ends_the_feeder_with_the_workers():
+    # the phase returns with the feeder already ended, not left waiting on a queue nobody reads any more
+    from Huginn.HuginnResolver import RunStop
+    resolver = make_resolver({})
+
+    async def scenario():
+        ended = []
+
+        async def endless_feed():
+            try:
+                while True:
+                    await asyncio.sleep(0.01)
+            except asyncio.CancelledError:
+                ended.append("feeder")
+                raise
+
+        async def idle_worker(queue):
+            await asyncio.sleep(3600)
+
+        stop = RunStop()
+        phase = asyncio.create_task(resolver._run_workers(asyncio.Queue(), idle_worker, stop, feeder=endless_feed()))
+        await asyncio.sleep(0.05)
+        stop.request(StopReason.INTERRUPTED)
+        await phase
+        return list(ended)      # a copy: what had ended when the phase returned (asyncio.run cancels leftovers later)
+
+    assert asyncio.run(scenario()) == ["feeder"]

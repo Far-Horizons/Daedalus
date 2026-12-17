@@ -15,7 +15,8 @@
 #   - "forge-...": first a forged answer (the right ID, another question), then the real NXDOMAIN 50 ms later;
 #   - "one.one.one.one": 1.1.1.1 and 1.0.0.1, so the resolver pool's canary checks pass;
 #   - everything else: NXDOMAIN.
-# It can also drop a share of the UDP queries (loss) and wait before answering (delay), to imitate a real network,
+# It can also drop a share of the UDP queries (loss), answer at most rate_limit of them per second and drop the rest (like
+# a resolver that limits how fast one client may ask), and wait before answering (delay), to imitate a real network,
 # and behave like a bad public resolver: "hijack" answers 198.51.100.7 for names that don't exist (NXDOMAIN hijacking),
 # "wrong_known" gives one.one.one.one a wrong address, and "liar" passes both canaries but lies about some names: an
 # address for "lie-..." names (which don't exist) and NXDOMAIN for "hit-..." names (which do). "not_recursive" acts like a
@@ -37,6 +38,7 @@ import multiprocessing
 import os
 import platform
 import random
+import resource
 import socket
 import struct
 import time
@@ -205,9 +207,11 @@ def build_forgery(query: bytes) -> bytes | None:
 
 
 class _StubProtocol(asyncio.DatagramProtocol):
-    def __init__(self, loss: float, delay: float, seed: int, behaviour: str = "honest"):
+    def __init__(self, loss: float, delay: float, seed: int, behaviour: str = "honest", rate_limit: float | None = None):
         self.behaviour = behaviour
         self.loss = loss
+        self.rate_limit = rate_limit
+        self.window_start, self.in_window = 0.0, 0      # the current one-second window and how many queries came in it
         self.delay = delay
         self.random = random.Random(seed)
         self.counts = {"received": 0, "answered": 0, "dropped": 0, "tcp": 0}
@@ -219,7 +223,7 @@ class _StubProtocol(asyncio.DatagramProtocol):
     def datagram_received(self, data, addr):
         self.counts["received"] += 1
         response = build_compact_response(data) if self.behaviour == "compact" else build_response(data, behaviour=self.behaviour)
-        if response is None or self.random.random() < self.loss:
+        if response is None or self.random.random() < self.loss or self._over_the_limit():
             self.counts["dropped"] += 1
             return
         self.counts["answered"] += 1
@@ -232,6 +236,16 @@ class _StubProtocol(asyncio.DatagramProtocol):
             asyncio.get_running_loop().call_later(delay, self.transport.sendto, response, addr)
         else:
             self.transport.sendto(response, addr)
+
+    def _over_the_limit(self) -> bool:
+        # with a rate_limit: more queries than that in the current one-second window are dropped
+        if self.rate_limit is None:
+            return False
+        now = time.monotonic()
+        if now - self.window_start >= 1.0:
+            self.window_start, self.in_window = now, 0
+        self.in_window += 1
+        return self.in_window > self.rate_limit
 
     async def handle_tcp(self, reader, writer):
         # over TCP every message is preceded by its length in 2 bytes
@@ -249,13 +263,14 @@ class _StubProtocol(asyncio.DatagramProtocol):
             writer.close()
 
 
-def _serve(ready, stop, counts_out, loss: float, delay: float, seed: int, host: str, wanted_port: int, behaviour: str) -> None:
+def _serve(ready, stop, counts_out, loss: float, delay: float, seed: int, host: str, wanted_port: int, behaviour: str,
+           rate_limit: float | None = None) -> None:
     # runs in its own process, so the stub never competes with the code being measured for the same CPU core
     async def main():
         loop = asyncio.get_running_loop()
         # a free port for UDP (or the one asked for), then TCP on the same port number (UDP and TCP ports are separate)
         for _ in range(20):
-            transport, protocol = await loop.create_datagram_endpoint(lambda: _StubProtocol(loss, delay, seed, behaviour), local_addr=(host, wanted_port))
+            transport, protocol = await loop.create_datagram_endpoint(lambda: _StubProtocol(loss, delay, seed, behaviour, rate_limit), local_addr=(host, wanted_port))
             port = transport.get_extra_info("sockname")[1]
             try:
                 tcp_server = await asyncio.start_server(protocol.handle_tcp, host, port)
@@ -279,17 +294,19 @@ class StubServer:
     and after the with-block stub.counts says how many UDP queries it received, answered and dropped, and how many came over TCP."""
 
     def __init__(self, loss: float = 0.0, delay: float = 0.0, seed: int = 0, host: str = "127.0.0.1", port: int = 0,
-                 behaviour: str = "honest"):
+                 behaviour: str = "honest", rate_limit: float | None = None):
         # host: any 127.x.x.x address (all of them are this machine); port 0 means a free one, chosen by the system.
         # behaviour: "honest", or a bad public resolver: "hijack" or "wrong_known" (see the top of this file)
         self.loss, self.delay, self.seed, self.behaviour = loss, delay, seed, behaviour
+        self.rate_limit = rate_limit    # answer at most this many UDP queries per second, drop the rest (None: no limit)
         self.host, self.port = host, port
         self.counts = None
 
     def __enter__(self) -> "StubServer":
         context = multiprocessing.get_context("spawn")     # a fresh Python process, no state copied from this one
         self._ready, self._counts, self._stop = context.Queue(), context.Queue(), context.Event()
-        self._process = context.Process(target=_serve, args=(self._ready, self._stop, self._counts, self.loss, self.delay, self.seed, self.host, self.port, self.behaviour), daemon=True)
+        self._process = context.Process(target=_serve, args=(self._ready, self._stop, self._counts, self.loss, self.delay, self.seed, self.host, self.port, self.behaviour,
+                                                                    self.rate_limit), daemon=True)
         self._process.start()
         self.port = self._ready.get(timeout=30)
         return self
@@ -406,6 +423,12 @@ def bench_dnspython(names: list[str], expected: set[str], concurrency: int, dela
 
 # --- output ---
 
+def peak_memory_mb() -> float:
+    # the most memory this process has used so far (its peak resident size); Linux reports it in KB. Python can't reset it,
+    # so it covers everything since the start, not one benchmark row
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+
+
 def format_table(results: list[BenchResult]) -> str:
     header = f"{'mode':<10} {'in flight':>9} {'delay':>7} {'loss':>5} {'names':>7} {'seconds':>8} {'names/s':>9} {'queries/s':>10} {'found':>9} {'failed':>7}"
     lines = [header, "-" * len(header)]
@@ -436,6 +459,8 @@ def main(argv: list[str] | None = None) -> None:
                 print(format_table(results[-1:]).splitlines()[-1], flush=True)
     print()
     print(format_table(results))
+    print(f"peak memory of this benchmark: {peak_memory_mb():,.0f} MB (the whole process, every row; run one --names size at a "
+          f"time for a clear number)")
 
 
 if __name__ == "__main__":

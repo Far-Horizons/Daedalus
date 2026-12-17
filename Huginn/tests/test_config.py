@@ -30,7 +30,7 @@ EXPECTED_DEFAULTS = {
     "wildcard_probe_length": 8,
     "resolvers_path": None,         # no list: this machine's DNS servers, no pool
     "per_resolver_rate": 10,
-    "trusted_resolvers": ["1.1.1.1", "8.8.8.8", "9.9.9.9"],
+    "trusted_resolvers": ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"],
     "trusted_rate": 50,
 }
 

@@ -22,7 +22,7 @@ def add_resolver_arguments(parser: argparse.ArgumentParser) -> None:
     resolver.add_argument("--resolvers-path", metavar="PATH", help="file with public DNS resolvers to spread the queries over, one IP address per line (default: this machine's DNS servers)")
     resolver.add_argument("--per-resolver-rate", type=int, metavar="N", help="the most lookups per second any one resolver on that list gets (default 10)")
     # nargs="+" takes every following argument that isn't a flag, so a positional argument has to come before this flag
-    resolver.add_argument("--trusted-resolvers", nargs="+", metavar="IP", help="with a resolver list: the resolvers whose answer counts (wildcard probes, re-checks); default 1.1.1.1 8.8.8.8 9.9.9.9")
+    resolver.add_argument("--trusted-resolvers", nargs="+", metavar="IP", help="with a resolver list: the resolvers whose answer counts (wildcard probes, re-checks); default 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 (Cloudflare and Google, both unfiltered)")
     resolver.add_argument("--trusted-rate", type=int, metavar="N", help="the most lookups per second any one trusted resolver gets (default 50)")
 
 

@@ -19,9 +19,14 @@
 #   which kind they were (no answer, refused, server failure, other failure), and the reasons resolvers gave for their errors
 #   (Extended DNS Errors, e.g. "blocked").
 # The canaries go to the resolvers and are about example.com and one.one.one.one: never about the target.
+#
+# TrustedResolvers, at the bottom: the few trusted resolvers (probes, the referee, confirmations). No canaries, never dropped;
+# each has its own pacer, because each can have its own limit (9.9.9.9 drops our queries past roughly 20-30/s, while
+# 1.1.1.1 and 8.8.8.8 carry 50/s), and a lookup goes to whichever can go soonest.
 from collections import Counter
 from dataclasses import dataclass, field
 from Huginn.HuginnEngine import EngineResult, Outcome
+from Huginn.HuginnPacer import Pacer
 from Huginn.HuginnWire import RCODE_REFUSED, RCODE_SERVFAIL, extended_error_name
 import asyncio
 import random
@@ -284,16 +289,59 @@ class ResolverPool:
     def describe_each(self) -> str:
         # every resolver on its own, in list order: for the few trusted resolvers, to see which one has trouble. e.g.
         # "1.1.1.1: 4,210 lookups, 0% unanswered; 9.9.9.9: 4,200 lookups, 31% unanswered (1,250 server failure, 50 no answer)"
-        parts = []
-        for state in self.states.values():
-            part = f"{state.server}: {state.asked:,} lookups"
-            if state.asked:
-                part += f", {state.unanswered / state.asked:.0%} unanswered"
-            kinds = ", ".join(f"{state.failure_kinds[kind]:,} {kind}" for kind in [NO_ANSWER, *ERROR_ANSWERS] if state.failure_kinds[kind])
-            if kinds:
-                part += f" ({kinds})"
-            parts.append(part)
-        return "; ".join(parts)
+        return "; ".join(self._describe_one(state) for state in self.states.values())
+
+    def _describe_one(self, state: ResolverState) -> str:
+        part = f"{state.server}: {state.asked:,} lookups"
+        if state.asked:
+            part += f", {state.unanswered / state.asked:.0%} unanswered"
+        kinds = ", ".join(f"{state.failure_kinds[kind]:,} {kind}" for kind in [NO_ANSWER, *ERROR_ANSWERS] if state.failure_kinds[kind])
+        if kinds:
+            part += f" ({kinds})"
+        return part
 
     def dropped(self) -> int:
         return len(self.states) - len(self.active)
+
+
+TRUSTED_MIN_RATE = 1        # the slowest a trusted resolver's pacer goes; one that stops answering then gets almost nothing
+
+
+class TrustedResolvers(ResolverPool):
+    """The trusted resolvers: taken as they are (no canaries, never dropped), counted like the pool (record, describe_each).
+    Each has its own Pacer, from max_rate down to TRUSTED_MIN_RATE: it slows down on its own failures and speeds up again,
+    like the run's pacer. A lookup goes to whichever can go soonest (take_turn), so one that has to go slowly doesn't hold
+    the others back, and takes most of the work off it."""
+
+    def __init__(self, servers: list[str], max_rate: float, report=None, context=None, clock=time.monotonic, sleep=asyncio.sleep):
+        # report(message): where the pacers' rate changes go, each prefixed with its resolver; context(): where the run is
+        super().__init__(servers, max_rate, ask=None, clock=clock, sleep=sleep)
+        self.active = list(self.states)
+        self.passed = len(self.active)
+        report = report if report is not None else (lambda message: None)
+        self.pacers = {server: Pacer(max_rate, TRUSTED_MIN_RATE, report=self._prefixed(report, server), context=context,
+                                     clock=clock, sleep=sleep)
+                       for server in self.states}
+
+    @staticmethod
+    def _prefixed(report, server: str):
+        return lambda message: report(f"trusted {server}: {message}")
+
+    async def take_turn(self) -> tuple[str, int]:
+        # the trusted resolver whose next free slot comes first (the first in list order on a tie), and its turn: waits for
+        # it, and returns the server with what its pacer's wait_turn returned (hand that back to record). No await between
+        # choosing and claiming the slot, so two lookups can't both count on the same free slot
+        server = min(self.active, key=lambda each: self.pacers[each].next_start)
+        started_with = await self.pacers[server].wait_turn()
+        return server, started_with
+
+    def record(self, result: EngineResult, started_with: int | None = None) -> None:
+        # counted like the pool's, and told to that resolver's pacer: an answer (NOERROR, NXDOMAIN) or not
+        super().record(result)
+        pacer = self.pacers.get(result.server)
+        if pacer is not None and started_with is not None:
+            pacer.record(failure_kind(result) is None, started_with)
+
+    def _describe_one(self, state: ResolverState) -> str:
+        # e.g. "9.9.9.9: 3,987 lookups, 3% unanswered (120 no answer), ended at 25/s"
+        return f"{super()._describe_one(state)}, ended at {self.pacers[state.server].rate:.3g}/s"

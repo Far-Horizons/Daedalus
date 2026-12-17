@@ -38,8 +38,10 @@ class HuginnConfig:
     resolvers_path          : str | pathlib.Path | None = None  # a file with one resolver IP per line. None: this machine's DNS servers, no pool
     per_resolver_rate       : int       = 10    # the most lookups per second any one resolver in the pool gets
     # Trusted resolvers: only used with a resolver list. Wildcard probes go through them, and every positive from the pool
-    # (and every known name the pool says is gone) is asked again through them; their answer is the one that counts
-    trusted_resolvers       : list[str] = field(default_factory=lambda: ["1.1.1.1", "8.8.8.8", "9.9.9.9"])
+    # (and every known name the pool says is gone) is asked again through them; their answer is the one that counts.
+    # Only unfiltered resolvers: a filtering one (like Quad9's 9.9.9.9) answers NXDOMAIN for names on its blocklists, which
+    # would drop real names and blame honest pool resolvers for lying. Cloudflare's and Google's two addresses each
+    trusted_resolvers       : list[str] = field(default_factory=lambda: ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"])
     trusted_rate            : int       = 50    # the most lookups per second any one trusted resolver gets
 
     def __post_init__(self):

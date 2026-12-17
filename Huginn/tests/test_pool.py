@@ -8,7 +8,7 @@ import dns.rdatatype
 import dns.rrset
 import pytest
 from Huginn import HuginnResolverPool as pool_module
-from Huginn.HuginnResolverPool import (ResolverPool, CANARY_PARENT, CANARY_LABEL_LENGTH, KNOWN_NAME, TIMEOUTS_IN_A_ROW, ERROR, NO_ANSWER, REFUSED, INVENTED, WRONG_KNOWN,
+from Huginn.HuginnResolverPool import (ResolverPool, TrustedResolvers, TRUSTED_MIN_RATE, CANARY_PARENT, CANARY_LABEL_LENGTH, KNOWN_NAME, TIMEOUTS_IN_A_ROW, ERROR, NO_ANSWER, REFUSED, INVENTED, WRONG_KNOWN,
                                        NOT_RECURSIVE, CLAIMS_EXISTS, SERVER_FAILURE, OTHER_FAILURE)
 from Huginn.HuginnEngine import EngineResult, Outcome
 
@@ -407,14 +407,19 @@ from Huginn.HuginnResolver import HuginnResolver
 
 
 def stubs(stack, behaviours):
-    # behaviours: one per stub, on 127.0.0.1, 127.0.0.2, ...; "dead" drops everything
+    # behaviours: one per stub, on 127.0.0.1, 127.0.0.2, ...; "dead" drops everything, "limited" answers at most
+    # LIMITED_RATE queries a second (honestly) and drops the rest
     first = None
     for index, behaviour in enumerate(behaviours, start=1):
         loss = 1.0 if behaviour == "dead" else 0.0
         stub = stack.enter_context(StubServer(host=f"127.0.0.{index}", port=first.port if first else 0, loss=loss,
-                                              behaviour="honest" if behaviour == "dead" else behaviour))
+                                              behaviour="honest" if behaviour in ("dead", "limited") else behaviour,
+                                              rate_limit=LIMITED_RATE if behaviour == "limited" else None))
         first = first or stub
         yield stub
+
+
+LIMITED_RATE = 20
 
 
 def pool_run(tmp_path, behaviours, names, extra_lines=(), input_names=(), unlisted=0, **settings):
@@ -474,7 +479,7 @@ def test_a_run_through_a_pool_ends_with_the_usage_summary(tmp_path, capsys):
                          "0 contradicted (0 resolvers dropped for lying)")
     # the trusted resolver: its 9 referee lookups failed (SERVFAIL, the same stub), plus every probe and confirmation it answered
     # kinds in the summary's order: refused before server failure
-    assert re.fullmatch(r"trusted resolvers: 127\.0\.0\.1: [\d,]+ lookups, \d+% unanswered \(3 refused, 6 server failure\)", lines[-2])
+    assert re.fullmatch(r"trusted resolvers: 127\.0\.0\.1: [\d,]+ lookups, \d+% unanswered \(3 refused, 6 server failure\), ended at 50/s", lines[-2])
     assert lines[-1].startswith("done in ")         # the summary line stays last
     assert lines[-7:-4] == usage
 
@@ -682,3 +687,100 @@ def test_each_resolver_is_described_in_list_order_with_its_failures_by_kind():
     pool.record(failed("9.9.9.9"))                  # other failure: listed last, as in the summaries (not alphabetically)
     assert pool.describe_each() == ("1.1.1.1: 3 lookups, 0% unanswered; 8.8.8.8: 0 lookups; "
                                     "9.9.9.9: 5 lookups, 80% unanswered (1 no answer, 2 server failure, 1 other failure)")
+
+
+
+# --- the trusted resolvers: a pacer each, and whoever can go soonest (checkpoint G-d) ---
+
+def make_trusted(servers=("192.0.2.1", "192.0.2.2"), max_rate=10, messages=None, context=None):
+    clock = FakeClock()
+    trusted = TrustedResolvers(list(servers), max_rate, report=messages.append if messages is not None else None,
+                               context=context, clock=clock, sleep=clock.sleep)
+    return trusted, clock
+
+
+def test_each_trusted_resolver_has_its_own_pacer_from_the_maximum_down_to_one():
+    trusted, _ = make_trusted(max_rate=50)
+    assert [(p.max_rate, p.min_rate, p.rate) for p in trusted.pacers.values()] == [(50, TRUSTED_MIN_RATE, 50)] * 2
+    assert TRUSTED_MIN_RATE == 1 and trusted.active == ["192.0.2.1", "192.0.2.2"]
+
+
+def test_a_slow_trusted_resolver_does_not_hold_the_others_back():
+    # 192.0.2.2 has slowed down to 1/s: lookups go to 192.0.2.1 meanwhile, instead of waiting a second for every second one
+    trusted, clock = make_trusted(max_rate=10)
+    trusted.pacers["192.0.2.2"].rate = 1
+    start = clock.now
+
+    async def turns(count):
+        return [(await trusted.take_turn())[0] for _ in range(count)]
+
+    servers = run(turns(12))
+    assert servers.count("192.0.2.2") <= 2 and servers.count("192.0.2.1") >= 10
+    assert clock.now - start <= 1.0 + 1e-9      # in strict turns, 12 lookups would take about 6 s
+
+
+def test_with_equal_rates_they_share_the_lookups():
+    trusted, _ = make_trusted(max_rate=10)
+
+    async def turns(count):
+        return [(await trusted.take_turn())[0] for _ in range(count)]
+
+    servers = run(turns(10))
+    assert servers.count("192.0.2.1") == servers.count("192.0.2.2") == 5
+
+
+def test_a_trusted_resolver_slows_down_on_its_own_failures():
+    messages = []
+    trusted, _ = make_trusted(max_rate=10, messages=messages, context=lambda: "wildcard probing 0m06s, 111/2,336")
+
+    async def fail_on_the_second(count):
+        for _ in range(count):
+            server, started_with = await trusted.take_turn()
+            outcome = Outcome.TIMEOUT if server == "192.0.2.2" else Outcome.NXDOMAIN
+            trusted.record(EngineResult(outcome, None, server), started_with)
+
+    run(fail_on_the_second(200))
+    assert trusted.pacers["192.0.2.2"].rate == 5 and trusted.pacers["192.0.2.1"].rate == 10
+    assert messages == ["trusted 192.0.2.2: slowing down (wildcard probing 0m06s, 111/2,336): 10 -> 5 lookups/s "
+                        "(100% of the last 100 lookups got no answer)"]
+
+
+def test_an_error_answer_counts_as_no_answer_for_a_trusted_pacer():
+    trusted, _ = make_trusted(max_rate=10)
+    pacer = trusted.pacers["192.0.2.1"]
+    for _ in range(100):
+        trusted.record(failed("192.0.2.1", rcode=2), pacer.rate_changes)
+    assert pacer.rate == 5
+
+
+def test_a_trusted_lookup_is_counted_like_the_pool_and_told_to_its_pacer():
+    trusted, _ = make_trusted()
+    trusted.record(timeout("192.0.2.1"), 0)
+    trusted.record(timeout("192.0.2.1"))          # without a turn: counted, but its pacer isn't told
+    state = trusted.states["192.0.2.1"]
+    pacer = trusted.pacers["192.0.2.1"]
+    assert (state.asked, state.unanswered, pacer.window, pacer.lookups) == (2, 2, [False], 1)
+
+
+def test_the_trusted_line_ends_with_each_ones_final_rate():
+    trusted, _ = make_trusted(max_rate=50)
+    trusted.record(EngineResult(Outcome.NXDOMAIN, None, "192.0.2.1"), 0)
+    trusted.pacers["192.0.2.2"].rate = 12.5
+    assert trusted.describe_each() == ("192.0.2.1: 1 lookups, 0% unanswered, ended at 50/s; "
+                                       "192.0.2.2: 0 lookups, ended at 12.5/s")
+
+
+def test_a_rate_limited_trusted_resolver_slows_down_and_the_other_takes_over(tmp_path, capsys):
+    # 127.0.0.1 answers at most LIMITED_RATE queries a second (like 9.9.9.9), 127.0.0.2 everything; both are trusted, at
+    # up to 100/s each. 450 wildcard probes go through them: the limited one drops most of what it gets past its limit,
+    # its pacer slows it down, and the other carries the rest. The pool (127.0.0.3) only resolves the names
+    names = [f"a.p{i}.bench.example.com" for i in range(150)]
+    result, (limited, honest, _) = pool_run(tmp_path, ["limited", "honest", "honest"], names, unlisted=2, resolver_rtypes=["A"],
+                                            trusted_resolvers=["127.0.0.1", "127.0.0.2"], trusted_rate=100)
+    assert result.complete and result.unknown_parents == set() and result.wildcards == {}
+    lines = capsys.readouterr().err.splitlines()
+    assert any(line.startswith("trusted 127.0.0.1: slowing down (wildcard probing ") for line in lines)
+    assert not any(line.startswith("trusted 127.0.0.2: slowing down") for line in lines)
+    assert honest.counts["received"] > limited.counts["received"]
+    final = next(line for line in lines if line.startswith("trusted resolvers: "))
+    assert re.search(r"127\.0\.0\.1: [\d,]+ lookups, \d+% unanswered \([\d,]+ no answer\), ended at [\d.]+/s", final)
