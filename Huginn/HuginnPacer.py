@@ -1,5 +1,6 @@
 from common.console import Console
 import asyncio
+import collections
 import time
 
 # Pacing (AIMD: additive increase, multiplicative decrease). Every window_size finished lookups, the pacer looks at how many got no answer.
@@ -38,6 +39,7 @@ class Pacer:
         self.sleep = sleep
         self.next_start = 0.0       # the earliest moment the next lookup may start
         self.window: list[bool] = []    # one entry per finished lookup: did it get an answer?
+        self.recent = collections.deque(maxlen=window_size)   # the last window_size finished lookups, rolling, for the dashboard
         self.lookups = 0                # finished lookups in this run, for the status line
         self.unanswered = 0             # ... of which got no answer, for the status line too
         self.rate_changes = 0           # how many times the rate changed, to tell which lookups started at the current rate
@@ -58,6 +60,7 @@ class Pacer:
         # started_with: what wait_turn returned for this lookup
         self.lookups += 1
         self.unanswered += not got_answer
+        self.recent.append(got_answer)     # every finished lookup, also ones from before a rate change: the dashboard shows what's happening
         if started_with != self.rate_changes:
             return      # started before the last rate change: about the old rate, which has already been acted on
         self.window.append(got_answer)

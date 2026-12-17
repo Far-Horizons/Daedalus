@@ -523,12 +523,12 @@ class HuginnResolver:
 
     def _panels(self, pacer: Pacer, results: ResolverResult) -> list[PanelData]:
         # what's happening now, the trusted resolvers, and what has been found so far
-        window = pacer.window
-        share = window.count(False) / len(window) if window else 0.0
+        recent = pacer.recent    # rolling: the last pacer_window lookups (pacer.window empties at every decision, so it jumps)
+        share = recent.count(False) / len(recent) if recent else 0.0
         colour = "green" if share < pacer.speed_up_share + 0.001 else "yellow" if share < pacer.slow_down_share else "red"
         now = [("rate", f"{rate_text(pacer.rate)}/s"),
                ("history", " → ".join(rate_text(rate) for rate in pacer.rate_history[-6:])),
-               ("no answer", f"{share:.0%} of the last {len(window):,}" if window else "-", colour)]
+               ("no answer", f"{share:.0%} of the last {len(recent):,}" if recent else "-", colour)]
         pool = self.engine.pool
         if pool is not None:
             now.append(("pool", f"{len(pool.active):,} in use · {pool.dropped():,} dropped · {pool.liars:,} liars"))
@@ -837,7 +837,7 @@ class HuginnResolver:
                     results.wildcards[item.name] = WildcardParent(name=item.name, ips=probe_round.ips, rejected=0,
                                                                   dangling_targets=probe_round.dangling_targets)
                     answers = sorted(probe_round.ips) + [f"dangling CNAME to {target}" for target in sorted(probe_round.dangling_targets)]
-                    self._event("wildcard", f"wildcard: *.{item.name} → {', '.join(answers)}")
+                    self._event("wildcard", f"wildcard: *.{item.name} → {', '.join(answers)}", level=2)
                     item.finished = True
                 elif probe_round.answered:
                     item.finished = True    # no wildcard

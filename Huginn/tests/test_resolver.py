@@ -3496,7 +3496,7 @@ def test_the_resolver_tells_the_display_its_phases_events_and_report(recording_d
     assert display.title == f"Huginn · {', '.join(TEST_SCOPE)} · 4 names · {FAST:,}/s"
     assert [label for label, *_ in display.phases] == ["wildcard probing", "resolving"] and display.ended == 2
     events = [(kind, message) for kind, message, level in display.events]
-    assert ("wildcard", "wildcard: *.wild.example.com → 192.0.2.1") in events
+    assert ("wildcard", "wildcard: *.wild.example.com → 192.0.2.1", 2) in display.events   # only with -vv: a run can have hundreds
     assert ("found", "resolved: real.wild.example.com → 192.0.2.99") in events
     assert ("found", f"dangling: shop.example.com → {GONE} (doesn't exist)") in events
     assert ("found", "exists without IP: noip.example.com") in events
@@ -3587,7 +3587,7 @@ def test_the_panels_show_now_the_trusted_resolvers_and_what_was_found():
     resolver = make_refereed_resolver({})
     pacer = Pacer(200, 1, report=lambda message: None)
     pacer._change_rate(100, "slowing down", 0.5)
-    pacer.window = [True, False, True, True]
+    pacer.recent.extend([True, False, True, True])
     results = ResolverResult(resolved=[], exist_without_ip=[], wildcards={}, failed=[])
     now, trusted, found = resolver._panels(pacer, results)
     rows = {row[0]: row[1] for row in now.rows}
@@ -3619,6 +3619,18 @@ def test_a_stopped_run_says_so_in_its_headline(recording_display, signal_safety_
     resolver.resolve_all(["api.example.com"], input_names=["slow.example.com"])
     headline = recording_display[0][1].reported[0]
     assert headline.startswith("stopped (interrupted) after ")
+
+
+def test_the_no_answer_row_rolls_over_the_last_window_and_survives_a_decision():
+    from Huginn.HuginnResults import ResolverResult
+    resolver = make_refereed_resolver({})
+    pacer = Pacer(200, 1, report=lambda message: None, window_size=10)
+    results = ResolverResult(resolved=[], exist_without_ip=[], wildcards={}, failed=[])
+    for got_answer in [False] * 5 + [True] * 7:
+        pacer.record(got_answer, pacer.rate_changes)
+    assert pacer.window == [True, True]     # the decision window emptied at 10 ...
+    rows = {row[0]: row[1] for row in resolver._panels(pacer, results)[0].rows}
+    assert rows["no answer"] == "30% of the last 10"    # ... the row still shows the last 10: 3 unanswered, 7 answered
 
 
 def test_the_pacer_keeps_its_rate_history():

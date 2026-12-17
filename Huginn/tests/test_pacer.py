@@ -340,3 +340,14 @@ def test_the_stall_share_can_be_set():
     for _ in range(7):
         pacer.record(True, pacer.rate_changes)
     assert stalls == ["stalled: 30% of the last 10 lookups got no answer, even at the minimum rate of 1 lookups/s"]
+
+
+def test_recent_holds_the_last_window_of_lookups_whatever_was_decided():
+    clock = FakeClock()
+    pacer = Pacer(50, 1, report=lambda message: None, clock=clock, sleep=clock.sleep, window_size=10)
+    stale = pacer.rate_changes
+    for _ in range(10):
+        pacer.record(False, stale)              # a full window of failures: the rate halves
+    pacer.record(True, stale)                   # started before that change: not in the decision window ...
+    assert pacer.rate == 25 and pacer.window == []
+    assert list(pacer.recent) == [False] * 9 + [True]    # ... but it is a finished lookup, so the dashboard counts it
