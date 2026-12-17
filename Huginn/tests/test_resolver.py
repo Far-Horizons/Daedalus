@@ -3290,10 +3290,10 @@ def test_a_run_with_a_list_gives_the_trusted_resolvers_their_pacers(tmp_path):
 
     async def prepare():
         from unittest import mock
-        from common.console import Console
+        from common.display import PlainDisplay
         from Huginn.HuginnResolver import RunStop
         with mock.patch.object(ResolverPool, "check_all", passes):
-            await resolver._prepare_pool(Console(silent=True), RunStop(), [])
+            await resolver._prepare_pool(PlainDisplay(silent=True), RunStop(), [])
         return resolver.trusted
 
     trusted = asyncio.run(prepare())
@@ -3314,10 +3314,10 @@ def test_a_run_with_a_list_passes_the_tuning_settings_to_the_pool_and_the_truste
 
     async def prepare():
         from unittest import mock
-        from common.console import Console
+        from common.display import PlainDisplay
         from Huginn.HuginnResolver import RunStop
         with mock.patch.object(ResolverPool, "check_all", passes):
-            await resolver._prepare_pool(Console(silent=True), RunStop(), [])
+            await resolver._prepare_pool(PlainDisplay(silent=True), RunStop(), [])
         return resolver.engine.pool, resolver.trusted
 
     pool, trusted = asyncio.run(prepare())
@@ -3446,3 +3446,183 @@ def test_a_stop_ends_the_feeder_with_the_workers():
         return list(ended)      # a copy: what had ended when the phase returned (asyncio.run cancels leftovers later)
 
     assert asyncio.run(scenario()) == ["feeder"]
+
+
+
+# --- the display: what the resolver tells it (checkpoint J) ---
+
+class RecordingDisplay:
+    """Stands in for a display and remembers everything the resolver tells it."""
+    def __init__(self):
+        self.events, self.infos, self.errors, self.phases, self.ended = [], [], [], [], 0
+        self.title, self.panels, self.reported, self.closed = None, None, None, 0
+
+    def set_title(self, title): self.title = title
+    def set_panels(self, panels): self.panels = panels
+    def info(self, message): self.infos.append(message)
+    def error(self, message): self.errors.append(message)
+    def event(self, kind, message, level=1): self.events.append((kind, message, level))
+    def start_phase(self, label, progress, describe, note=None): self.phases.append((label, progress, describe, note))
+    def tick(self): pass
+    def end_phase(self): self.ended += 1
+    def report(self, headline, lines, sections): self.reported = (headline, lines, sections)
+    def close(self): self.closed += 1
+
+
+@pytest.fixture
+def recording_display(monkeypatch):
+    made = []
+
+    def fake_make_display(style, verbose, silent):
+        display = RecordingDisplay()
+        made.append(((style, verbose, silent), display))
+        return display
+
+    monkeypatch.setattr(resolver_module, "make_display", fake_make_display)
+    return made
+
+
+def test_the_display_is_made_from_the_output_settings(recording_display):
+    make_resolver(all_hit(["a.example.com"]), output="plain", verbose=2, silent=True).resolve_all(["a.example.com"])
+    assert recording_display[0][0] == ("plain", 2, True)
+
+
+def test_the_resolver_tells_the_display_its_phases_events_and_report(recording_display):
+    plan = {"real.wild.example.com": {"A": "other_hit", "AAAA": "noanswer"}, "shop.example.com": {"A": "dangling"},
+            "noip.example.com": {"A": "noanswer", "AAAA": "noanswer"}}
+    names = list(plan) + ["guess.wild.example.com"]
+    make_resolver(plan, wildcards=WILD).resolve_all(names)
+    _, display = recording_display[0]
+    assert display.title == f"Huginn · {', '.join(TEST_SCOPE)} · 4 names · {FAST:,}/s"
+    assert [label for label, *_ in display.phases] == ["wildcard probing", "resolving"] and display.ended == 2
+    events = [(kind, message) for kind, message, level in display.events]
+    assert ("wildcard", "wildcard: *.wild.example.com → 192.0.2.1") in events
+    assert ("found", "resolved: real.wild.example.com → 192.0.2.99") in events
+    assert ("found", f"dangling: shop.example.com → {GONE} (doesn't exist)") in events
+    assert ("found", "exists without IP: noip.example.com") in events
+    headline, lines, sections = display.reported
+    assert headline.startswith("done in ") and lines[-1].startswith("done in ")
+    assert [section.title for section in sections] == ["Results", "Time"]
+    results = dict((row[0], row[1]) for row in sections[0].rows)
+    assert (results["resolved"], results["dangling"], results["wildcards"]) == ("1", "1", "1")
+    assert display.closed == 1
+
+
+def test_a_phase_note_says_how_far_it_is(recording_display):
+    make_resolver(all_hit(["a.example.com"]), wildcard_detection=False).resolve_all(["a.example.com"])
+    _, display = recording_display[0]
+    label, progress, describe, note = display.phases[0]
+    assert (label, note()) == ("resolving", "resolved 1 · dangling 0")
+    assert describe().startswith("resolving names: 1/1 (100%)")
+
+
+def test_the_display_is_closed_even_when_the_run_breaks(recording_display, monkeypatch):
+    async def broken(*args, **kwargs):
+        raise RuntimeError("broken run")
+    monkeypatch.setattr(HuginnResolver, "_run_phases", broken)
+    with pytest.raises(RuntimeError):
+        make_resolver({}).resolve_all(["a.example.com"])
+    assert recording_display[0][1].closed == 1
+
+
+def test_rate_changes_are_rate_events(recording_display):
+    names = [f"n{i}.example.com" for i in range(PACE_WINDOW)]
+    make_resolver({name: {"A": "timeout", "AAAA": "timeout"} for name in names}, wildcard_detection=False).resolve_all(names)
+    _, display = recording_display[0]
+    assert any(kind == "rate" and message.startswith("slowing down (resolving ") for kind, message, _ in display.events)
+
+
+def test_a_liar_is_an_event_and_so_is_a_contradiction_nobody_can_be_blamed_for(recording_display):
+    plan = {"lie.example.com": {"A": "hit", "AAAA": "noanswer"}}
+    resolver = make_refereed_resolver(plan, {"lie.example.com": {"A": "nxdomain"}}, wildcard_detection=False)
+    resolver.resolve_all(list(plan))
+    _, display = recording_display[0]
+    assert ("lie", "lie: fake said lie.example.com exists; the trusted resolvers say otherwise: dropped", 1) in display.events
+
+
+def test_contradicted_answers_from_the_referee_are_only_shown_with_vv(recording_display):
+    # the pool timed out, the referee answered (so nobody in the pool claimed anything), and the confirmation contradicts it
+    plan = {"a.example.com": {"A": "timeout"}}
+    # the fake counts attempts per name over all servers: 0 the pool, 1 the referee, 2 the confirmation
+    resolver = make_refereed_resolver(plan, {"a.example.com": {"A": ["timeout", "hit", "nxdomain"]}}, resolver_rtypes=["A"], wildcard_detection=False)
+    resolver.resolve_all(list(plan))
+    _, display = recording_display[0]
+    assert any(kind == "lie" and message.startswith("contradicted: the pool said a.example.com exists") and level == 2
+               for kind, message, level in display.events)
+
+
+class DropCountingPool:
+    def __init__(self):
+        self.count = 0
+
+    def dropped(self):
+        return self.count
+
+
+def test_pool_drops_are_events_first_and_every_thousandth_with_v_each_with_vv():
+    resolver = make_resolver({})
+    resolver.display = RecordingDisplay()
+    resolver.engine.pool = DropCountingPool()
+    for count, server in [(1, "192.0.2.1"), (2, "192.0.2.2"), (1_000, "192.0.2.3")]:
+        resolver.engine.pool.count = count
+        resolver._on_drop(server, "refused")
+    resolver._on_drop("192.0.2.9", "lied")          # told where it's found (_verdict), not here
+    assert [(message, level) for _, message, level in resolver.display.events] == [
+        ("first pool resolver dropped: 192.0.2.1 (refused, and the trusted resolvers could answer)", 1),
+        ("dropped 192.0.2.1: refused, and the trusted resolvers could answer", 2),
+        ("dropped 192.0.2.2: refused, and the trusted resolvers could answer", 2),
+        ("1,000 pool resolvers dropped so far", 1),
+        ("dropped 192.0.2.3: refused, and the trusted resolvers could answer", 2),
+    ]
+
+
+def test_no_events_outside_a_run():
+    resolver = make_resolver({"a.example.com": {"A": "hit"}})
+    resolver._event("found", "anything")        # no display: nothing happens, nothing breaks
+    assert resolver.display is None
+
+
+def test_the_panels_show_now_the_trusted_resolvers_and_what_was_found():
+    from Huginn.HuginnResults import ResolverResult
+    resolver = make_refereed_resolver({})
+    pacer = Pacer(200, 1, report=lambda message: None)
+    pacer._change_rate(100, "slowing down", 0.5)
+    pacer.window = [True, False, True, True]
+    results = ResolverResult(resolved=[], exist_without_ip=[], wildcards={}, failed=[])
+    now, trusted, found = resolver._panels(pacer, results)
+    rows = {row[0]: row[1] for row in now.rows}
+    assert (rows["rate"], rows["history"], rows["no answer"]) == ("100/s", "200 → 100", "25% of the last 4")
+    assert rows["pool"] == "1 in use · 0 dropped · 0 liars"
+    assert trusted.title == "trusted resolvers" and trusted.rows[0][0] == TRUSTED
+    assert dict((row[0], row[1]) for row in found.rows)["dangling"] == "0"
+
+
+def test_the_report_sections_cover_the_pool_and_the_trusted_resolvers(recording_display):
+    plan = {"lie.example.com": {"A": "hit", "AAAA": "noanswer"}}
+    resolver = make_refereed_resolver(plan, {"lie.example.com": {"A": "nxdomain"}}, wildcard_detection=False)
+    resolver.resolve_all(list(plan))
+    _, display = recording_display[0]
+    sections = {section.title: section for section in display.reported[2]}
+    assert list(sections) == ["Results", "Resolver pool", "Trusted resolvers", "Time"]
+    pool = {row[0]: row for row in sections["Resolver pool"].rows}
+    assert pool["dropped for lying"][1] == "1" and pool["confirmed"][2] == "0 agreed · 1 contradicted"
+    assert display.reported[0].startswith("done in ") and "(" not in display.reported[0]      # the times are in the Time table
+    assert sections["Trusted resolvers"].header == ("", "lookups", "unanswered", "ended at")
+    assert sections["Trusted resolvers"].rows[0][0] == TRUSTED
+
+
+def test_a_stopped_run_says_so_in_its_headline(recording_display, signal_safety_net):
+    plan = {"api.example.com": {"A": "hit", "AAAA": "noanswer"}, "slow.example.com": {"A": "timeout", "AAAA": "timeout"}}
+    resolver = make_resolver(plan, wildcard_detection=False)
+    resolver.engine = StopsOnTrusted(plan)
+    resolver.trusted = TrustedResolvers([TRUSTED], 1_000_000)
+    resolver.resolve_all(["api.example.com"], input_names=["slow.example.com"])
+    headline = recording_display[0][1].reported[0]
+    assert headline.startswith("stopped (interrupted) after ")
+
+
+def test_the_pacer_keeps_its_rate_history():
+    pacer = Pacer(50, 1, report=lambda message: None)
+    pacer._change_rate(25, "slowing down", 0.5)
+    pacer._change_rate(30, "speeding up", 0.0)
+    assert pacer.rate_history == [50, 25, 30]

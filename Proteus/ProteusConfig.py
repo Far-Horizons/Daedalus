@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from common.display import check_output_settings
 from common.scope_settings import clean_scope_entries, check_exclusions
 from Huginn.HuginnConfig import HuginnConfig, RESOLVER_SETTINGS, SET_BY_CALLER
 import pathlib
@@ -21,6 +22,8 @@ class ProteusConfig:
 
     # Output settings
     silent          : bool = False   # no progress, summary or other information on stderr; errors still show
+    output          : str = "rich"   # "rich": a live dashboard in a terminal; "plain": lines of text (used anyway when stderr isn't a terminal)
+    verbose         : int = 0        # with the rich style: 1 prints events (rate changes, liars, finds) above the dashboard, 2 also every dropped pool resolver
 
     # Harvester settings
     harvest_split_hyphens: bool = True
@@ -136,12 +139,14 @@ class ProteusConfig:
         if self.scope is not None and self.scope_exclude is not None:
             check_exclusions(self.scope, self.scope_exclude)
 
+        check_output_settings(self)
+
         # Huginn's settings: known names always, so a typo is caught even when resolving is off
         unknown = set(self.huginn_settings) - RESOLVER_SETTINGS
         if unknown:
             set_here = sorted(unknown & SET_BY_CALLER)
             if set_here:
-                raise ValueError(f"huginn_settings can't contain {set_here}: Proteus passes its own scope, scope_exclude and silent to Huginn and writes its own resolved_path")
+                raise ValueError(f"huginn_settings can't contain {set_here}: Proteus passes its own scope, scope_exclude, silent, output and verbose to Huginn and writes its own resolved_path")
             raise ValueError(f"huginn_settings contains unknown settings: {sorted(unknown)}")
 
         # resolving: the checks for Huginn's settings run when its config is built, so a bad value raises at startup
@@ -155,4 +160,5 @@ class ProteusConfig:
                 if test_path.is_dir():
                     raise ValueError(f"resolved_path ({self.resolved_path!r}) is a directory, this output should be a file")
 
-            self.huginn = HuginnConfig(scope=self.scope, scope_exclude=self.scope_exclude, silent=self.silent, **self.huginn_settings)
+            self.huginn = HuginnConfig(scope=self.scope, scope_exclude=self.scope_exclude, silent=self.silent, output=self.output,
+                                       verbose=self.verbose, **self.huginn_settings)

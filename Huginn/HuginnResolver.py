@@ -7,9 +7,11 @@ from Huginn.HuginnResolverPool import ResolverPool, TrustedResolvers
 from Huginn.HuginnResults import NameSource, DNSRecord, FailedQuery, ResolvedDomain, DanglingDomain, WildcardParent, ResolverResult, StopReason
 from collections import Counter
 from collections.abc import Iterable
-from common.console import Console, format_duration
+from common.console import format_duration
+from common.display import PanelData, Section, make_display, rate_text
 from common.domains import parse_domain
 from common.scope import in_scope
+import pathlib
 import random
 import string
 import asyncio
@@ -217,6 +219,7 @@ class HuginnResolver:
         self.trusted: TrustedResolvers | None = None    # the trusted resolvers during a run with a resolver list (see _prepare_pool)
         self.refereed = 0                           # pool failures asked again through the trusted resolvers, this run (_referee)
         self.confirmations: Counter = Counter()     # the pool's claims the trusted resolvers judged: agreed, contradicted, unanswered
+        self.display = None                         # the run's display, during a run (see _event)
         self.wildcard_checks: Counter = Counter()   # the same for pool NXDOMAINs right under a known wildcard
         self.clock = time.monotonic     # for the run's timers and the retry cool-downs; tests swap it for a fake clock
         self.retry_cooldown = self.config.retry_cooldown    # tests set it to 0, so a retry doesn't make them wait
@@ -235,11 +238,12 @@ class HuginnResolver:
         for name in input_names:
             sources[name] = NameSource.INPUT
         self._check_scope(sources)
-        console = Console(silent=self.config.silent)
+        display = make_display(self.config.output, self.config.verbose, self.config.silent)
         started = self.clock()
         self.refereed = 0
         self.confirmations = Counter()
         self.wildcard_checks = Counter()
+        self.display = display      # for events from deep inside the run (_event); put away at the end
 
         def elapsed() -> str:
             return format_duration(self.clock() - started)
@@ -247,29 +251,33 @@ class HuginnResolver:
         stop = RunStop()
 
         def on_stall(message: str) -> None:
-            console.error(message + "; stopping and saving what was found so far")
+            display.error(message + "; stopping and saving what was found so far")
             stop.request(StopReason.STALLED)
 
         # one pacer for the whole run: probes and names share the same rate
-        pacer = Pacer(max_rate=self.config.resolver_rate, min_rate=self.config.resolver_min_rate, report=console.info, on_stall=on_stall,
+        pacer = Pacer(max_rate=self.config.resolver_rate, min_rate=self.config.resolver_min_rate, report=lambda message: display.event("rate", message), on_stall=on_stall,
                       **self.config.pacer_settings())
-        restore_signals = self._catch_stop_signals(stop, console)
+        display.set_title(self._title(len(sources)))
+        display.set_panels(lambda: self._panels(pacer, results))
+        restore_signals = self._catch_stop_signals(stop, display)
         try:
-            return await self._run_phases(sources, results, pacer, stop, console, elapsed)
+            return await self._run_phases(sources, results, pacer, stop, display, elapsed)
         finally:
+            display.close()     # the dashboard gives the terminal back, also after an error
             restore_signals()
             self.engine.pool = None
             self.trusted = None
+            self.display = None
             await self.engine.close()
 
-    def _catch_stop_signals(self, stop: RunStop, console: Console):
+    def _catch_stop_signals(self, stop: RunStop, display):
         # Ctrl-C (SIGINT) and kill (SIGTERM) stop the run cleanly instead of killing it, so what was found is kept.
         # Returns a function that puts the previous handlers back.
         loop = asyncio.get_running_loop()
         previous = {}
 
         def interrupted() -> None:
-            console.error("interrupted: stopping and saving what was found so far")
+            display.error("interrupted: stopping and saving what was found so far")
             stop.request(StopReason.INTERRUPTED)
 
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -287,11 +295,11 @@ class HuginnResolver:
         return restore
 
     async def _run_phases(self, sources: dict[str, NameSource], results: ResolverResult, pacer: Pacer, stop: RunStop,
-                          console: Console, elapsed) -> ResolverResult:
+                          display, elapsed) -> ResolverResult:
         phases: list[tuple[str, Progress]] = []     # the phases that ran, in order, for the summary line
         pacer.context = lambda: describe_moment(phases)     # rate changes say in which phase, when and how far they happened
         if self.pool_servers is not None:
-            await self._prepare_pool(console, stop, phases)
+            await self._prepare_pool(display, stop, phases)
         parents: set[str] = set()
         top: dict[str, str] = {}                        # every wildcard parent -> the parent of the entry it belongs to
         wildcard_for: dict[str, WildcardParent] = {}    # the same, pointing at the entry itself
@@ -302,7 +310,7 @@ class HuginnResolver:
         awaiting: list[tuple[PendingName, PendingName]] = []
         if self.config.wildcard_detection and stop.reason is None:     # a run stopped during the resolver checks goes no further
             parents = self._parents_to_probe(sources)
-            await self._run_probe_phase(sorted(parents), parents, "probing parents", "wildcard probing", phases, results, pacer, stop, console)
+            await self._run_probe_phase(sorted(parents), parents, "probing parents", "wildcard probing", phases, results, pacer, stop, display)
             # one wildcard seen at several levels becomes one entry; the rest point to it.
             # Unknown parents are left out: nothing is known about them, so they don't block a merge like a name that exists
             top = merge_wildcards(results.wildcards, parents - results.unknown_parents)
@@ -322,8 +330,9 @@ class HuginnResolver:
                         f"without IP: {len(results.exist_without_ip):,}, dangling: {len(results.dangling):,}, failed: {self._failed_names(results):,}, "
                         f"{self._pool_status()}{name_progress.pace()}, {format_duration(name_progress.elapsed())}")
 
-            await self._run_phase(name_queue, self._worker, describe_resolving, name_progress, console, stop, results, pacer,
-                                  name_progress, console, wildcard_for, held, late_checks, awaiting, feeder=feeder)
+            await self._run_phase(name_queue, self._worker, describe_resolving, name_progress, display, stop, results, pacer,
+                                  name_progress, display, wildcard_for, held, late_checks, awaiting, feeder=feeder, label="resolving",
+                                  note=lambda: f"resolved {len(results.resolved):,} · dangling {len(results.dangling):,}")
             # a stop before a confirmation was done: what the pool said can't be trusted on its own. The name was checked
             for pending, confirmation in awaiting:
                 if not confirmation.done:
@@ -335,7 +344,7 @@ class HuginnResolver:
             # a second chance for the parents nobody answered for, long after their first rounds
             again = sorted(results.unknown_parents)
             results.unknown_parents = set()     # the probe workers add back the ones that fail again
-            items = await self._run_probe_phase(again, parents, "re-probing parents", "re-probing", phases, results, pacer, stop, console)
+            items = await self._run_probe_phase(again, parents, "re-probing parents", "re-probing", phases, results, pacer, stop, display)
             for item in items:
                 if not item.finished:           # the run stopped before this parent had an outcome
                     results.unknown_parents.add(item.name)
@@ -346,7 +355,7 @@ class HuginnResolver:
         for item in held:
             self._finalize(item=item, results=results, wildcard_for=wildcard_for)
         if late_checks:
-            await self._run_trusted_checks(late_checks, phases, results, pacer, stop, console, wildcard_for)
+            await self._run_trusted_checks(late_checks, phases, results, pacer, stop, display, wildcard_for)
         results.wildcards = collapse_wildcards(results.wildcards, top)
 
         results.complete = stop.reason is None
@@ -364,28 +373,32 @@ class HuginnResolver:
             wildcards += f"; {len(results.unverified):,} names unverified"
         if results.gone:
             wildcards += f"; {len(results.gone):,} known names gone"
+        # the report: as lines (the plain style) and as sections (the dashboard's tables), from the same numbers
+        lines = []
         if self.engine.pool is not None:
-            for line in self.engine.pool.describe_usage():
-                console.info(line)
+            lines += self.engine.pool.describe_usage()
             if self.refereed:
-                console.info(self._describe_referee())
+                lines.append(self._describe_referee())
             if self.confirmations or self.wildcard_checks:
-                console.info(self._describe_confirmations())
+                lines.append(self._describe_confirmations())
             if self.wildcard_checks:
-                console.info(self._describe_wildcard_checks())
+                lines.append(self._describe_wildcard_checks())
         if self.trusted is not None:
-            console.info(f"trusted resolvers: {self.trusted.describe_each()}")
+            lines.append(f"trusted resolvers: {self.trusted.describe_each()}")
         if results.stop_reason is None:
-            console.info(f"done in {took}: {len(results.resolved):,} of {len(sources):,} names resolved, "
+            headline = f"done in {elapsed()}"
+            lines.append(f"done in {took}: {len(results.resolved):,} of {len(sources):,} names resolved, "
                          f"{len(results.exist_without_ip):,} without IP, {len(results.dangling):,} dangling, {self._failed_names(results):,} failed; {wildcards}")
         else:
-            console.info(f"stopped ({results.stop_reason.value}) after {took}: {names_checked:,} of {len(sources):,} names checked, "
+            headline = f"stopped ({results.stop_reason.value}) after {elapsed()}: {results.unchecked:,} of {len(sources):,} names not checked"
+            lines.append(f"stopped ({results.stop_reason.value}) after {took}: {names_checked:,} of {len(sources):,} names checked, "
                          f"{results.unchecked:,} not checked; {len(results.resolved):,} resolved, {len(results.exist_without_ip):,} without IP, "
                          f"{len(results.dangling):,} dangling, {self._failed_names(results):,} failed; {wildcards}")
+        display.report(headline, lines, self._report_sections(results, phases, elapsed(), rejected))
         return results
 
     async def _run_trusted_checks(self, late_checks: list[PendingName], phases: list[tuple[str, Progress]], results: ResolverResult,
-                                  pacer: Pacer, stop: RunStop, console: Console, wildcard_for: dict[str, WildcardParent]) -> None:
+                                  pacer: Pacer, stop: RunStop, display, wildcard_for: dict[str, WildcardParent]) -> None:
         # Known names that neither the pool nor the referee could answer for get one more try through the trusted resolvers,
         # minutes after their last one: a temporary problem may be over by now. (Everything the pool did answer was
         # confirmed straight away, see _conclude.) Paced like everything else: it reaches the target too
@@ -403,7 +416,8 @@ class HuginnResolver:
                 return (f"confirming with trusted resolvers: {progress.count()}, unverified: {len(results.unverified):,}, "
                         f"known names gone: {len(results.gone):,}, {progress.pace()}, {format_duration(progress.elapsed())}")
 
-            await self._run_phase(queue, self._worker, describe, progress, console, stop, results, pacer, progress, console, wildcard_for)
+            await self._run_phase(queue, self._worker, describe, progress, display, stop, results, pacer, progress, display, wildcard_for,
+                                  label="trusted checks", note=lambda: f"known names gone {len(results.gone):,}")
         # a stop before a name was tried again: it keeps the pool's failures
         for pending, item in zip(late_checks, items):
             if not item.done:
@@ -417,21 +431,21 @@ class HuginnResolver:
         for fail, count in pending.given_up.items():
             results.failed.append(FailedQuery(name=pending.name, source=pending.source, rtype=fail, fails=count))
 
-    async def _prepare_pool(self, console: Console, stop: RunStop, phases: list[tuple[str, Progress]]) -> None:
+    async def _prepare_pool(self, display, stop: RunStop, phases: list[tuple[str, Progress]]) -> None:
         # the canary checks on every resolver on the list (a phase of its own, with a status line and a timer), then the
         # ones that passed take turns for the rest of the run (until the referee finds one at fault, see _lookup)
         path = self.config.resolvers_path
         if self.skipped_resolver_lines:
-            console.info(f"Skipped {self.skipped_resolver_lines:,} lines in {path} that aren't an IP address")
+            display.info(f"Skipped {self.skipped_resolver_lines:,} lines in {path} that aren't an IP address")
         age = file_age_days(path)
         if age > self.config.resolver_list_stale_days:
-            console.error(f"warning: {path} is {age:.0f} days old; public resolver lists go stale quickly, a fresh one finds more")
+            display.error(f"warning: {path} is {age:.0f} days old; public resolver lists go stale quickly, a fresh one finds more")
 
         pool = ResolverPool(self.pool_servers, self.config.per_resolver_rate,
                             ask=lambda server, name, rtype: self.engine.query(name, rtype, server=server),
-                            report=console.info, warn=lambda message: console.error("warning: " + message),
+                            report=display.info, warn=lambda message: display.error("warning: " + message),
                             canary_in_flight=self.config.canary_in_flight, timeouts_in_a_row=self.config.pool_timeouts_in_a_row,
-                            low_share=self.config.pool_low_share)
+                            low_share=self.config.pool_low_share, on_drop=self._on_drop)
         canary_queries = _QueryCount()
         progress = Progress(total=len(self.pool_servers), pacer=canary_queries, clock=self.clock)
         phases.append(("resolver checks", progress))
@@ -447,7 +461,8 @@ class HuginnResolver:
             return (f"checking resolvers: {progress.count()}, passed: {passed:,}, "
                     f"{progress.lookups_per_second():.1f} lookups/s, {format_duration(progress.elapsed())}")
 
-        reporter = asyncio.create_task(self._report_progress(describe, console))
+        display.start_phase("resolver checks", progress, describe, note=lambda: f"passed {passed:,}")
+        reporter = asyncio.create_task(self._report_progress(display))
         checking = asyncio.create_task(pool.check_all(on_checked))
         stopped = asyncio.create_task(stop.event.wait())
         try:
@@ -457,27 +472,123 @@ class HuginnResolver:
                 task.cancel()
             await asyncio.gather(reporter, checking, stopped, return_exceptions=True)
             progress.finish()
-        console.status(describe())
-        console.end_status()
+        display.end_phase()
         if stop.reason is not None:
             return
         failed = f"; failed: {pool.describe_failures()}" if pool.failures else ""
-        console.info(f"{pool.passed:,} of {len(self.pool_servers):,} resolvers passed the canary checks{failed}")
+        display.info(f"{pool.passed:,} of {len(self.pool_servers):,} resolvers passed the canary checks{failed}")
         if pool.passed == 0:
             raise RuntimeError(f"none of the {len(self.pool_servers):,} resolvers in {path} passed the canary checks; nothing was sent to the target")
         # what limits the run: the resolvers that passed, each at per_resolver_rate, together below the rate asked for.
         # (A share of failures says little: from a home connection most public lists lose well over half to the canaries)
         capacity = pool.passed * self.config.per_resolver_rate
         if capacity < self.config.resolver_rate:
-            console.error(f"warning: the {pool.passed:,} resolvers that passed can carry at most {capacity:,} lookups/s "
+            display.error(f"warning: the {pool.passed:,} resolvers that passed can carry at most {capacity:,} lookups/s "
                           f"({self.config.per_resolver_rate:,} each), less than resolver_rate ({self.config.resolver_rate:,}); "
                           f"a bigger or fresher list, or a higher per_resolver_rate, would help")
         self.engine.pool = pool
         # the trusted resolvers: probes and re-checks go through them, taking turns at trusted_rate
         # each with its own pacer, from trusted_rate down; their rate changes are printed like the run's
-        self.trusted = TrustedResolvers(self.config.trusted_resolvers, self.config.trusted_rate, report=console.info,
+        self.trusted = TrustedResolvers(self.config.trusted_resolvers, self.config.trusted_rate, report=lambda message: display.event("rate", message),
                                         context=lambda: describe_moment(phases), clock=self.clock,
                                         min_rate=self.config.trusted_min_rate, pacer_settings=self.config.pacer_settings())
+
+    # --- events: what happens during a run, for -v / -vv in the rich style ---
+
+    def _event(self, kind: str, message: str, level: int = 1) -> None:
+        # told to the run's display; nothing outside a run (e.g. a single _lookup in a test)
+        if self.display is not None:
+            self.display.event(kind, message, level)
+
+    def _on_drop(self, server: str, why: str) -> None:
+        # the pool dropped a resolver. Lies are told where they're found (_verdict); for the rest: the first drop and
+        # every 1,000th with -v, every single one with -vv
+        if why == "lied":
+            return
+        dropped = self.engine.pool.dropped() if self.engine.pool is not None else 0
+        if dropped == 1:
+            self._event("pool", f"first pool resolver dropped: {server} ({why}, and the trusted resolvers could answer)")
+        elif dropped % 1_000 == 0:
+            self._event("pool", f"{dropped:,} pool resolvers dropped so far")
+        self._event("pool", f"dropped {server}: {why}, and the trusted resolvers could answer", level=2)
+
+    # --- for the dashboard and the report's tables (the rich style; the plain style uses the lines) ---
+
+    def _title(self, names: int) -> str:
+        # e.g. "Huginn · worm355.messwithdns.com · 13,230 names · 200/s · resolvers.txt (12,123 resolvers)"
+        title = f"Huginn · {', '.join(self.config.scope)} · {names:,} names · {self.config.resolver_rate:,}/s"
+        if self.pool_servers is not None:
+            title += f" · {pathlib.Path(self.config.resolvers_path).name} ({len(self.pool_servers):,} resolvers)"
+        return title
+
+    def _panels(self, pacer: Pacer, results: ResolverResult) -> list[PanelData]:
+        # what's happening now, the trusted resolvers, and what has been found so far
+        window = pacer.window
+        share = window.count(False) / len(window) if window else 0.0
+        colour = "green" if share < pacer.speed_up_share + 0.001 else "yellow" if share < pacer.slow_down_share else "red"
+        now = [("rate", f"{rate_text(pacer.rate)}/s"),
+               ("history", " → ".join(rate_text(rate) for rate in pacer.rate_history[-6:])),
+               ("no answer", f"{share:.0%} of the last {len(window):,}" if window else "-", colour)]
+        pool = self.engine.pool
+        if pool is not None:
+            now.append(("pool", f"{len(pool.active):,} in use · {pool.dropped():,} dropped · {pool.liars:,} liars"))
+        panels = [PanelData("now", now)]
+        if self.trusted is not None:
+            rows = []
+            for server, state in self.trusted.states.items():
+                rate = self.trusted.pacers[server].rate
+                unanswered = f"{state.unanswered / state.asked:.0%}" if state.asked else "-"
+                rows.append((server, f"{rate_text(rate)}/s · {unanswered} unanswered", "" if rate >= self.config.trusted_rate else "yellow"))
+            panels.append(PanelData("trusted resolvers", rows, border="magenta"))
+        found = [("wildcards", f"{len(results.wildcards):,}"), ("resolved", f"{len(results.resolved):,}"),
+                 ("without IP", f"{len(results.exist_without_ip):,}"),
+                 ("dangling", f"{len(results.dangling):,}", "bold red" if results.dangling else ""),
+                 ("failed", f"{self._failed_names(results):,}")]
+        if results.unverified:
+            found.append(("unverified", f"{len(results.unverified):,}"))
+        panels.append(PanelData("found", found, border="green"))
+        return panels
+
+    def _report_sections(self, results: ResolverResult, phases: list[tuple[str, Progress]], took: str, rejected: int) -> list[Section]:
+        dangling_wildcards = sum(1 for wildcard in results.wildcards.values() if wildcard.dangling_targets)
+        found = [("resolved", f"{len(results.resolved):,}", ""), ("without IP", f"{len(results.exist_without_ip):,}", ""),
+                 ("dangling", f"{len(results.dangling):,}", "takeover candidates" if results.dangling else ""),
+                 ("failed", f"{self._failed_names(results):,}", ""), ("unverified", f"{len(results.unverified):,}", ""),
+                 ("known names gone", f"{len(results.gone):,}", ""),
+                 ("wildcards", f"{len(results.wildcards):,}", f"{rejected:,} names rejected" + (f" · {dangling_wildcards:,} dangling" if dangling_wildcards else ""))]
+        if results.unknown_parents:
+            found.append(("parents unknown", f"{len(results.unknown_parents):,}", ""))
+        if results.unchecked:
+            found.append(("not checked", f"{results.unchecked:,}", "the run stopped first"))
+        sections = [Section("Results", found)]
+        pool = self.engine.pool
+        if pool is not None:
+            answered = sum(pool.faults.values())
+            listed = len(self.pool_servers) if self.pool_servers is not None else pool.passed
+            rows = [("passed the canaries", f"{pool.passed:,}", f"of {listed:,}"),
+                    ("dropped at fault", f"{pool.dropped() - pool.liars:,}",
+                     f"after failures the trusted resolvers could answer: {pool.describe_faults()}" if pool.faults else ""),
+                    ("dropped for lying", f"{pool.liars:,}", ""),
+                    ("left at the end", f"{len(pool.active):,}", "")]
+            if self.refereed:
+                rows.append(("referee", f"{self.refereed:,}", f"{answered:,} answered there · {self.refereed - answered:,} failed there too"))
+            if self.confirmations:
+                rows.append(("confirmed", f"{sum(self.confirmations.values()):,}",
+                             f"{self.confirmations['agreed']:,} agreed · {self.confirmations['contradicted']:,} contradicted"))
+            if self.wildcard_checks:
+                rows.append(("under known wildcards", f"{sum(self.wildcard_checks.values()):,}",
+                             f"{self.wildcard_checks['contradicted']:,} contradicted"))
+            if pool.reasons_given:
+                rows.append(("reasons given", "", pool.describe_reasons()))
+            sections.append(Section("Resolver pool", rows))
+        if self.trusted is not None:
+            rows = []
+            for server, state in self.trusted.states.items():
+                unanswered = f"{state.unanswered / state.asked:.0%}" if state.asked else "-"
+                rows.append((server, f"{state.asked:,}", unanswered, f"{rate_text(self.trusted.pacers[server].rate)}/s"))
+            sections.append(Section("Trusted resolvers", rows, header=("", "lookups", "unanswered", "ended at")))
+        sections.append(Section("Time", [(label, format_duration(progress.elapsed())) for label, progress in phases] + [("total", took)]))
+        return sections
 
     def _describe_referee(self) -> str:
         # e.g. "referee: 4,100 pool failures asked again through the trusted resolvers: 4,050 answered there (the pool
@@ -527,7 +638,7 @@ class HuginnResolver:
         return parents
 
     async def _run_probe_phase(self, to_probe: list[str], parents: set[str], status: str, label: str, phases: list[tuple[str, Progress]],
-                               results: ResolverResult, pacer: Pacer, stop: RunStop, console: Console) -> list[PendingParent]:
+                               results: ResolverResult, pacer: Pacer, stop: RunStop, display) -> list[PendingParent]:
         # probes to_probe (all parents, or the unknown ones again); parents is every parent of the run, for the merged wildcard count
         items = [PendingParent(name=parent) for parent in to_probe]
         queue = asyncio.Queue()
@@ -542,7 +653,8 @@ class HuginnResolver:
             return (f"{status}: {progress.count()}, wildcards: {merged:,}, {unknown}"
                     f"{self._pool_status()}{progress.pace()}, {format_duration(progress.elapsed())}")
 
-        await self._run_phase(queue, self._probe_worker, describe, progress, console, stop, results, pacer, progress, console)
+        await self._run_phase(queue, self._probe_worker, describe, progress, display, stop, results, pacer, progress, display,
+                              label=label, note=lambda: f"wildcards {len(results.wildcards):,}")
         return items
 
     @staticmethod
@@ -550,18 +662,19 @@ class HuginnResolver:
         # failed holds one entry per record type that was given up, so count names, not entries
         return len({failed.name for failed in results.failed})
 
-    async def _run_phase(self, queue: asyncio.Queue, worker, describe, progress: Progress, console: Console, stop: RunStop, *worker_args,
-                         feeder=None) -> None:
-        # feeder: a coroutine that fills the queue while the workers run (the name phase); without one, it's full already
-        reporter = asyncio.create_task(self._report_progress(describe, console))
+    async def _run_phase(self, queue: asyncio.Queue, worker, describe, progress: Progress, display, stop: RunStop, *worker_args,
+                         feeder=None, label: str = "", note=None) -> None:
+        # feeder: a coroutine that fills the queue while the workers run (the name phase); without one, it's full already.
+        # label and note: the phase's name and a short note (note() -> text) for the dashboard
+        display.start_phase(label, progress, describe, note=note)
+        reporter = asyncio.create_task(self._report_progress(display))
         try:
             await self._run_workers(queue, worker, stop, *worker_args, feeder=feeder)
         finally:
             reporter.cancel()
             progress.finish()
         # the final state of the phase stays on screen
-        console.status(describe())
-        console.end_status()
+        display.end_phase()
 
     async def _feed(self, queue: asyncio.Queue, sources: dict[str, NameSource]) -> None:
         # hands out the names in order, a PendingName each, keeping twice the lookups in flight (at least FEED_AHEAD_MIN)
@@ -573,10 +686,11 @@ class HuginnResolver:
                 await asyncio.sleep(FEED_INTERVAL)
             queue.put_nowait(PendingName(name=name, remaining_types=dict.fromkeys(self.rtypes, 0), records=[], given_up={}, source=source))
 
-    async def _report_progress(self, describe, console: Console) -> None:
+    async def _report_progress(self, display) -> None:
+        # every progress_interval: the plain style's status line (the dashboard redraws itself)
         while True:
             await asyncio.sleep(self.config.progress_interval)
-            console.status(describe())
+            display.tick()
 
     def _check_scope(self, names: Iterable[str]) -> None:
         # The last line of defence: with the scope entry as apex, no name outside the scope should get this far.
@@ -587,7 +701,7 @@ class HuginnResolver:
         if outside:
             raise ValueError(f"refusing to resolve {len(outside)} names outside the scope {self.config.scope} (excluded: {self.config.scope_exclude}), for example {outside[:5]}")
 
-    async def _worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer, progress: Progress, console: Console,
+    async def _worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer, progress: Progress, display,
                       wildcard_for: dict[str, WildcardParent] | None = None, held: list[PendingName] | None = None,
                       late_checks: list[PendingName] | None = None, awaiting: list | None = None) -> None:
         # one name at a time. A round can hand back a follow-up for the same name (its confirmation through the trusted
@@ -599,7 +713,7 @@ class HuginnResolver:
                     item = await self._name_round(item, queue, results, pacer, progress, wildcard_for, held, late_checks, awaiting)
             except Exception as e:
                 self._finish(item, progress)    # the name is lost, but the count has to reach the total
-                console.error(f"worker failed on {item.name}: {e!r}")
+                display.error(f"worker failed on {item.name}: {e!r}")
             finally:
                 queue.task_done()
 
@@ -703,12 +817,17 @@ class HuginnResolver:
             counts["agreed"] += 1
         else:
             counts["contradicted"] += 1
+            claim = "exists" if item.pool_claim else "doesn't exist"
             if self.engine.pool is not None:
                 for server in item.claimed_by:
                     self.engine.pool.lied(server)
+                    self._event("lie", f"lie: {server} said {item.name} {claim}; the trusted resolvers say otherwise: dropped")
+            if not item.claimed_by:
+                self._event("lie", f"contradicted: the pool said {item.name} {claim}, the trusted resolvers say otherwise "
+                                   f"(the answer came from a trusted resolver: nobody to drop)", level=2)
         item.pool_claim = None      # judged once: a held name is placed again after the re-probe
 
-    async def _probe_worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer, progress: Progress, console: Console) -> None:
+    async def _probe_worker(self, queue: asyncio.Queue, results: ResolverResult, pacer: Pacer, progress: Progress, display) -> None:
         while True:
             item = await queue.get()
             try:
@@ -717,6 +836,8 @@ class HuginnResolver:
                 if probe_round.ips or probe_round.dangling_targets:
                     results.wildcards[item.name] = WildcardParent(name=item.name, ips=probe_round.ips, rejected=0,
                                                                   dangling_targets=probe_round.dangling_targets)
+                    answers = sorted(probe_round.ips) + [f"dangling CNAME to {target}" for target in sorted(probe_round.dangling_targets)]
+                    self._event("wildcard", f"wildcard: *.{item.name} → {', '.join(answers)}")
                     item.finished = True
                 elif probe_round.answered:
                     item.finished = True    # no wildcard
@@ -733,7 +854,7 @@ class HuginnResolver:
                 # a bug won't go away by waiting, so no retry: the parent is unknown
                 results.unknown_parents.add(item.name)
                 item.finished = True
-                console.error(f"probe worker failed on {item.name}: {e!r}")
+                display.error(f"probe worker failed on {item.name}: {e!r}")
             finally:
                 if item.finished:
                     progress.done += 1
@@ -947,12 +1068,16 @@ class HuginnResolver:
         if unverified:
             # a dangling name under an unknown parent too: its records hold the chain
             results.unverified.append(ResolvedDomain(name=item.name, source=item.source, records=item.records))
+            self._event("found", f"unverified: {item.name} (its parent's wildcard check never answered)")
         elif item.dangling_target is not None:
             results.dangling.append(DanglingDomain(name=item.name, source=item.source, records=item.records, target=item.dangling_target))
+            self._event("found", f"dangling: {item.name} → {item.dangling_target} (doesn't exist)")
         elif any(r.rtype in (dns.rdatatype.RdataType.A, dns.rdatatype.RdataType.AAAA) for r in item.records):
             results.resolved.append(ResolvedDomain(name=item.name, source=item.source, records=item.records))
+            self._event("found", f"resolved: {item.name} → {', '.join(sorted(self._ips(item)))}")
         elif item.answered:
             results.exist_without_ip.append(ResolvedDomain(name=item.name, source=item.source, records=item.records))
+            self._event("found", f"exists without IP: {item.name}")
         for fail, count in item.given_up.items():
             results.failed.append(FailedQuery(name=item.name, source=item.source, rtype=fail, fails=count))
 

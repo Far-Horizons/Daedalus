@@ -79,7 +79,13 @@ PATH_FLAGS = [
     ("--resolved-path", "resolved_path"),
 ]
 
-ALL_FLAGS = BOOL_FLAGS + INT_FLAGS + FLOAT_FLAGS + LIST_FLAGS + PATH_FLAGS
+CHOICE_FLAGS = [
+    ("--output", "output"),
+]
+COUNT_FLAGS = [
+    ("--verbose", "verbose"),
+]
+ALL_FLAGS = BOOL_FLAGS + INT_FLAGS + FLOAT_FLAGS + LIST_FLAGS + PATH_FLAGS + CHOICE_FLAGS + COUNT_FLAGS
 FLOAT_VALUES = {"pacer_slow_down_share": 0.3, "pacer_speed_up_share": 0.1, "pacer_speed_up_step": 0.25, "pacer_stall_share": 0.6,
                 "pool_low_share": 0.25}
 
@@ -586,3 +592,20 @@ def test_help_shows_the_short_silent_flag(capsys):
     with pytest.raises(SystemExit):
         parse_args(["--help"])
     assert "-s, --silent" in capsys.readouterr().out
+
+
+
+# --- output and verbose (checkpoint J) ---
+
+@pytest.mark.parametrize("argv, output, verbose", [
+    ([], None, None), (["--output", "plain"], "plain", None), (["--output", "rich", "-v"], "rich", 1), (["-vv"], None, 2),
+    (["-v", "--verbose"], None, 2),
+])
+def test_output_and_verbose_flags(argv, output, verbose):
+    args = parse_args(["known.txt"] + argv)
+    assert (args.output, args.verbose) == (output, verbose)
+
+
+def test_an_unknown_output_style_exits():
+    with pytest.raises(SystemExit):
+        parse_args(["known.txt"] + ["--output", "fancy"])

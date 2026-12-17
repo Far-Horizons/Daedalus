@@ -19,6 +19,8 @@ SCOPE = ["example.com"]
 EXPECTED_DEFAULTS = {
     "scope_exclude": None,
     "silent": False,
+    "output": "rich",
+    "verbose": 0,
     "resolver_workers": None,       # worked out from the rate, see lookups_in_flight below
     "resolver_timeout": 2.0,
     "resolver_max_attempts": 3,
@@ -71,9 +73,9 @@ def test_default_resolved_path_is_in_huginn_and_does_not_depend_on_the_current_f
 
 
 def test_the_settings_a_caller_passes_on_are_the_resolver_settings():
-    # Proteus routes these to Huginn; the other four it has its own versions of
-    assert SET_BY_CALLER == {"scope", "scope_exclude", "silent", "resolved_path"}
-    assert RESOLVER_SETTINGS == set(EXPECTED_DEFAULTS) - {"scope_exclude", "silent"}
+    # Proteus routes these to Huginn; the other six it has its own versions of
+    assert SET_BY_CALLER == {"scope", "scope_exclude", "silent", "output", "verbose", "resolved_path"}
+    assert RESOLVER_SETTINGS == set(EXPECTED_DEFAULTS) - {"scope_exclude", "silent", "output", "verbose"}
 
 
 # --- scope (always required) ---
@@ -441,3 +443,10 @@ def test_the_defaults_are_the_components_own_defaults():
     assert (config.canary_in_flight, config.pool_timeouts_in_a_row, config.pool_low_share, config.trusted_min_rate) == \
         (HuginnResolverPool.CANARY_IN_FLIGHT, HuginnResolverPool.TIMEOUTS_IN_A_ROW, HuginnResolverPool.LOW_POOL_SHARE,
          HuginnResolverPool.TRUSTED_MIN_RATE)
+
+
+
+@pytest.mark.parametrize("settings, message", [({"output": "fancy"}, "output"), ({"verbose": 3}, "verbose"), ({"verbose": True}, "verbose")])
+def test_bad_output_settings_are_rejected(settings, message):
+    with pytest.raises(ValueError, match=message):
+        HuginnConfig(scope=SCOPE, **settings)

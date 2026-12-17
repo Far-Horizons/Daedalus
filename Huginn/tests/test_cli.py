@@ -125,3 +125,20 @@ def test_the_tuning_flags_have_their_own_section_in_the_help(capsys):
 def test_tuning_flags_end_up_in_the_config():
     config = config_from(["--pacer-window", "50", "--retry-cooldown", "0.5", "--canary-in-flight", "20", "--pool-low-share", "0.3"])
     assert (config.pacer_window, config.retry_cooldown, config.canary_in_flight, config.pool_low_share) == (50, 0.5, 20, 0.3)
+
+
+
+# --- output and verbose (checkpoint J) ---
+
+@pytest.mark.parametrize("argv, output, verbose", [
+    ([], None, None), (["--output", "plain"], "plain", None), (["--output", "rich", "-v"], "rich", 1), (["-vv"], None, 2),
+    (["-v", "--verbose"], None, 2),
+])
+def test_output_and_verbose_flags(argv, output, verbose):
+    args = parse_args(["--known", "k.txt"] + argv)
+    assert (args.output, args.verbose) == (output, verbose)
+
+
+def test_an_unknown_output_style_exits():
+    with pytest.raises(SystemExit):
+        parse_args(["--known", "k.txt"] + ["--output", "fancy"])

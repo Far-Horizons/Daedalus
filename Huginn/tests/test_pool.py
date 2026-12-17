@@ -842,3 +842,13 @@ def test_a_list_younger_than_the_stale_days_gets_no_warning(tmp_path, capsys):
         resolver.engine.port = stub.port
         resolver.resolve_all(NAMES[:2])
     assert "days old" not in capsys.readouterr().err
+
+
+def test_the_pool_tells_who_it_drops_and_why():
+    dropped = []
+    pool, _, _ = checked_pool(count=3, on_drop=lambda server, why: dropped.append((server, why)))
+    pool.at_fault(failed("192.0.2.1", rcode=5))
+    pool.at_fault(timeout("192.0.2.2"))         # one timeout: not dropped yet
+    pool.at_fault(timeout("192.0.2.2"))
+    pool.lied("192.0.2.3")
+    assert dropped == [("192.0.2.1", REFUSED), ("192.0.2.2", NO_ANSWER), ("192.0.2.3", "lied")]

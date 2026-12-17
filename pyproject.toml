@@ -15,6 +15,7 @@ requires-python = ">=3.13"
 dependencies = [
     "dnspython>=2.9",
     "tldextract>=5.3",
+    "rich>=13",
 ]
 
 [project.optional-dependencies]

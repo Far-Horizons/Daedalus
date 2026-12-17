@@ -31,6 +31,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     output = parser.add_argument_group("Output settings")
     output.add_argument("-s", "--silent", action=argparse.BooleanOptionalAction, help="no progress, summary or other information on stderr; errors still show")
+    output.add_argument("--output", choices=["rich", "plain"], help="rich: a live dashboard (default; plain lines anyway when stderr isn't a terminal); plain: lines of text, as before")
+    output.add_argument("-v", "--verbose", action="count", help="with the rich style: -v prints events above the dashboard (rate changes, liars, finds), -vv also every dropped pool resolver")
 
     harvester = parser.add_argument_group("Harvester settings")
     harvester.add_argument("--harvest-split-hyphens", action=argparse.BooleanOptionalAction, help="also harvest the separate words of a hyphenated label")

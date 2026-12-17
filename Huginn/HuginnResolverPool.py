@@ -91,11 +91,12 @@ class ResolverState:
 class ResolverPool:
     def __init__(self, servers: list[str], per_resolver_rate: int, ask, clock=time.monotonic, sleep=asyncio.sleep,
                  report=None, warn=None, shuffle=random.shuffle, canary_in_flight: int = CANARY_IN_FLIGHT,
-                 timeouts_in_a_row: int = TIMEOUTS_IN_A_ROW, low_share: float = LOW_POOL_SHARE):
+                 timeouts_in_a_row: int = TIMEOUTS_IN_A_ROW, low_share: float = LOW_POOL_SHARE, on_drop=None):
         # ask(server, name, rtype) -> EngineResult: one query to that very server (the engine, for the canaries)
         self.canary_in_flight = canary_in_flight    # resolvers checked at the same time
         self.timeouts_in_a_row = timeouts_in_a_row  # timeouts the referee answered, in a row, that drop a resolver
         self.low_share = low_share                  # warn when fewer than this share of the resolvers that passed are left
+        self.on_drop = on_drop                      # on_drop(server, why): told of every drop (why: a failure kind, or "lied")
         self.states = {server: ResolverState(server) for server in servers}
         self.active: list[str] = []         # the ones in use, in the order they take turns
         self.cursor = 0
@@ -224,7 +225,7 @@ class ResolverPool:
             state.timeouts_in_a_row += 1
             if state.timeouts_in_a_row < self.timeouts_in_a_row:
                 return
-        self._drop(state)
+        self._drop(state, failure_kind(result))
 
     def lied(self, server: str) -> None:
         # the trusted resolvers contradicted what this resolver said about whether a name exists: a made-up address or
@@ -236,15 +237,17 @@ class ResolverPool:
         state.lies += 1
         if not state.dropped:
             self.liars += 1
-            self._drop(state)
+            self._drop(state, "lied")
 
     def describe_faults(self) -> str:
         # e.g. "3,500 refused, 250 no answer": the failures the referee answered, by kind, in the summary's order
         return ", ".join(f"{self.faults[kind]:,} {kind}" for kind in [NO_ANSWER, *ERROR_ANSWERS] if self.faults[kind])
 
-    def _drop(self, state: ResolverState) -> None:
+    def _drop(self, state: ResolverState, why: str) -> None:
         state.dropped = True
         self.active.remove(state.server)
+        if self.on_drop is not None:
+            self.on_drop(state.server, why)
         if not self.active:
             self.warn(f"every one of the {self.passed:,} resolvers that passed the canaries has been dropped (failures the trusted "
                       f"resolvers could answer, or lies); carrying on through the trusted resolvers alone")

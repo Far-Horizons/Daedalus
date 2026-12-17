@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field, fields
+from common.display import check_output_settings
 from common.domains import LABEL_CHAR_LIMIT
 from common.scope_settings import clean_scope_entries, check_exclusions
 from collections import Counter
@@ -22,6 +23,8 @@ class HuginnConfig:
     # Output settings
     resolved_path   : str | pathlib.Path | None = pathlib.Path(__file__).parent / "outputs/resolved.json"  # where a run on its own writes its JSON. None means no file
     silent          : bool = False   # no progress, summary or other information on stderr; errors still show
+    output          : str = "rich"   # "rich": a live dashboard in a terminal; "plain": lines of text (used anyway when stderr isn't a terminal)
+    verbose         : int = 0        # with the rich style: 1 prints events (rate changes, liars, finds) above the dashboard, 2 also every dropped pool resolver
 
     # Resolver settings
     resolver_workers        : int | None = None  # the most lookups in flight at once. None: worked out from the rate (see lookups_in_flight)
@@ -90,6 +93,8 @@ class HuginnConfig:
             test_path = pathlib.Path(self.resolved_path)
             if test_path.is_dir():
                 raise ValueError(f"resolved_path ({self.resolved_path!r}) is a directory, this output should be a file")
+
+        check_output_settings(self)
 
         if self.resolver_workers is not None and self.resolver_workers < 1:
             raise ValueError(f"resolver_workers ({self.resolver_workers}) needs to be at least 1, or None to work it out from the rate")
@@ -200,7 +205,8 @@ class HuginnConfig:
         return min(MAX_IN_FLIGHT, max(MIN_IN_FLIGHT, math.ceil(self.resolver_rate * self.resolver_timeout)))
 
 
-# The settings a module that calls Huginn (Proteus) passes through as they are. The other four (scope, scope_exclude,
-# silent, resolved_path) the caller has its own versions of: it hands over its scope and silent, and writes its own JSON.
-SET_BY_CALLER = {"scope", "scope_exclude", "silent", "resolved_path"}
+# The settings a module that calls Huginn (Proteus) passes through as they are. The other six (scope, scope_exclude, silent,
+# output, verbose, resolved_path) the caller has its own versions of: it hands over its scope and how to show the run, and
+# writes its own JSON.
+SET_BY_CALLER = {"scope", "scope_exclude", "silent", "output", "verbose", "resolved_path"}
 RESOLVER_SETTINGS = {setting.name for setting in fields(HuginnConfig)} - SET_BY_CALLER

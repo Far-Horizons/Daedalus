@@ -41,6 +41,7 @@ class Pacer:
         self.lookups = 0                # finished lookups in this run, for the status line
         self.unanswered = 0             # ... of which got no answer, for the status line too
         self.rate_changes = 0           # how many times the rate changed, to tell which lookups started at the current rate
+        self.rate_history = [max_rate]  # every rate it has had, in order, for the dashboard
 
     async def wait_turn(self) -> int:
         # claim the next free start time, then wait for it. There is no await between reading and updating
@@ -85,3 +86,4 @@ class Pacer:
         self.report(f"{what}{self._where()}: {self.rate:.3g} -> {new_rate:.3g} lookups/s ({no_answer_share:.0%} of the last {self.window_size} lookups got no answer)")
         self.rate = new_rate
         self.rate_changes += 1
+        self.rate_history.append(new_rate)

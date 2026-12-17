@@ -20,6 +20,8 @@ SCOPE = ["example.com"]
 EXPECTED_DEFAULTS = {
     "max_common_words": 500,
     "silent": False,
+    "output": "rich",
+    "verbose": 0,
     "harvest_split_hyphens": True,
     "max_permutation_words": 500,
     "common_word_priority": True,
@@ -618,7 +620,7 @@ def test_unknown_huginn_setting_raises_even_when_not_resolving():
         ProteusConfig(known_path="unused", resolve=False, huginn_settings={"resolver_speed": 5})
 
 
-@pytest.mark.parametrize("setting", ["scope", "scope_exclude", "silent", "resolved_path"])
+@pytest.mark.parametrize("setting", ["scope", "scope_exclude", "silent", "output", "verbose", "resolved_path"])
 def test_settings_proteus_passes_itself_cannot_be_huginn_settings(setting):
     with pytest.raises(ValueError, match="Proteus passes its own"):
         ProteusConfig(known_path="unused", scope=SCOPE, huginn_settings={setting: None})
@@ -752,3 +754,15 @@ def test_json_without_scope_raises_when_resolving(tmp_path):
         ProteusConfig.from_json("known.txt", path)
 
 
+
+
+
+def test_huginn_gets_proteus_output_and_verbose():
+    config = resolver_config(output="plain", verbose=2)
+    assert (config.huginn.output, config.huginn.verbose) == ("plain", 2)
+
+
+@pytest.mark.parametrize("settings, message", [({"output": "fancy"}, "output"), ({"verbose": 5}, "verbose")])
+def test_bad_output_settings_are_rejected_by_proteus_too(settings, message):
+    with pytest.raises(ValueError, match=message):
+        ProteusConfig(known_path="unused", resolve=False, **settings)
