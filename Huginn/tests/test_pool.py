@@ -479,7 +479,7 @@ def test_a_run_through_a_pool_ends_with_the_usage_summary(tmp_path, capsys):
                          "0 contradicted (0 resolvers dropped for lying)")
     # the trusted resolver: its 9 referee lookups failed (SERVFAIL, the same stub), plus every probe and confirmation it answered
     # kinds in the summary's order: refused before server failure
-    assert re.fullmatch(r"trusted resolvers: 127\.0\.0\.1: [\d,]+ lookups, \d+% unanswered \(3 refused, 6 server failure\), ended at 50/s", lines[-2])
+    assert re.fullmatch(r"trusted resolvers: 127\.0\.0\.1: [\d,]+ lookups, \d+% unanswered \(3 refused, 6 server failure\), average [\d.]+/s", lines[-2])
     assert lines[-1].startswith("done in ")         # the summary line stays last
     assert lines[-7:-4] == usage
 
@@ -762,12 +762,14 @@ def test_a_trusted_lookup_is_counted_like_the_pool_and_told_to_its_pacer():
     assert (state.asked, state.unanswered, pacer.window, pacer.lookups) == (2, 2, [False], 1)
 
 
-def test_the_trusted_line_ends_with_each_ones_final_rate():
-    trusted, _ = make_trusted(max_rate=50)
-    trusted.record(EngineResult(Outcome.NXDOMAIN, None, "192.0.2.1"), 0)
-    trusted.pacers["192.0.2.2"].rate = 12.5
-    assert trusted.describe_each() == ("192.0.2.1: 1 lookups, 0% unanswered, ended at 50/s; "
-                                       "192.0.2.2: 0 lookups, ended at 12.5/s")
+def test_the_trusted_line_ends_with_each_ones_average_rate():
+    # decision Q4: the average since they were set up; the rate a pacer "ended at" said little (every phase restarts it)
+    trusted, clock = make_trusted(max_rate=50)
+    for _ in range(25):
+        trusted.record(EngineResult(Outcome.NXDOMAIN, None, "192.0.2.1"), 0)
+    clock.now = trusted.since + 2.0         # 25 lookups in 2 seconds
+    assert trusted.describe_each() == ("192.0.2.1: 25 lookups, 0% unanswered, average 12.5/s; "
+                                       "192.0.2.2: 0 lookups, average 0/s")
 
 
 def test_a_rate_limited_trusted_resolver_slows_down_and_the_other_takes_over(tmp_path, capsys):
@@ -783,7 +785,7 @@ def test_a_rate_limited_trusted_resolver_slows_down_and_the_other_takes_over(tmp
     assert not any(line.startswith("trusted 127.0.0.2: slowing down") for line in lines)
     assert honest.counts["received"] > limited.counts["received"]
     final = next(line for line in lines if line.startswith("trusted resolvers: "))
-    assert re.search(r"127\.0\.0\.1: [\d,]+ lookups, \d+% unanswered \([\d,]+ no answer\), ended at [\d.]+/s", final)
+    assert re.search(r"127\.0\.0\.1: [\d,]+ lookups, \d+% unanswered \([\d,]+ no answer\), average [\d.]+/s", final)
 
 
 
@@ -852,3 +854,78 @@ def test_the_pool_tells_who_it_drops_and_why():
     pool.at_fault(timeout("192.0.2.2"))
     pool.lied("192.0.2.3")
     assert dropped == [("192.0.2.1", REFUSED), ("192.0.2.2", NO_ANSWER), ("192.0.2.3", "lied")]
+
+
+# --- networks left out of the pool (checkpoint Q2, decision P2 A) ---
+
+def test_resolvers_in_excluded_networks_are_left_out():
+    from Huginn.HuginnResolverPool import split_by_networks
+    kept, left_out = split_by_networks(["162.159.0.10", "192.0.2.53", "2606:4700::1111", "2001:db8::53", "172.64.32.104"],
+                                       ["162.158.0.0/15", "172.64.0.0/13", "2606:4700::/32"])
+    assert kept == ["192.0.2.53", "2001:db8::53"]
+    assert left_out == ["162.159.0.10", "2606:4700::1111", "172.64.32.104"]
+
+
+def test_no_networks_leaves_everyone_in():
+    from Huginn.HuginnResolverPool import split_by_networks
+    assert split_by_networks(["162.159.0.10"], []) == (["162.159.0.10"], [])
+
+
+def test_a_run_never_puts_an_excluded_resolver_in_its_pool(tmp_path):
+    from Huginn.HuginnConfig import HuginnConfig
+    from Huginn.HuginnResolver import HuginnResolver
+    path = tmp_path / "resolvers.txt"
+    path.write_text("162.159.0.10\n192.0.2.53\n")
+    resolver = HuginnResolver(HuginnConfig(scope=["example.com"], resolvers_path=path))
+    assert (resolver.pool_servers, resolver.excluded_resolvers) == (["192.0.2.53"], ["162.159.0.10"])
+    assert resolver.engine.servers == ["192.0.2.53"]
+
+
+def test_a_list_with_only_excluded_resolvers_says_how_to_use_them_anyway(tmp_path):
+    from Huginn.HuginnConfig import HuginnConfig
+    from Huginn.HuginnResolver import HuginnResolver
+    path = tmp_path / "resolvers.txt"
+    path.write_text("162.159.0.10\n")
+    with pytest.raises(ValueError, match="every resolver .* is in pool_exclude_networks.*--pool-exclude-networks with nothing after it"):
+        HuginnResolver(HuginnConfig(scope=["example.com"], resolvers_path=path))
+
+
+# --- unconfirmable claims (checkpoint Q3, decision P2 B) ---
+
+def unconfirmable_pool(threshold=3):
+    from Huginn.HuginnResolverPool import ResolverPool
+    pool = ResolverPool(["192.0.2.1", "192.0.2.2"], 10, ask=None, unconfirmed_claims=threshold)
+    pool.active = list(pool.states)
+    pool.passed = 2
+    return pool
+
+
+def test_a_resolver_is_dropped_after_too_many_claims_nobody_could_confirm():
+    pool = unconfirmable_pool(threshold=3)
+    pool.unconfirmed("192.0.2.1")
+    pool.unconfirmed("192.0.2.1")
+    assert not pool.states["192.0.2.1"].dropped          # an old cache gets some slack
+    pool.unconfirmed("192.0.2.1")
+    state = pool.states["192.0.2.1"]
+    assert (state.dropped, state.dropped_for, pool.unconfirmable, pool.active) == (True, "unconfirmable", 1, ["192.0.2.2"])
+    pool.unconfirmed("192.0.2.1")                       # counted once
+    assert pool.unconfirmable == 1
+
+
+def test_only_resolvers_dropped_for_what_they_claimed_are_discredited():
+    pool = unconfirmable_pool(threshold=1)
+    pool.unconfirmed("192.0.2.1")
+    pool.lied("192.0.2.2")
+    assert pool.discredited("192.0.2.1") and pool.discredited("192.0.2.2")
+    other = unconfirmable_pool()
+    other._drop(other.states["192.0.2.1"], "refused")
+    assert not other.discredited("192.0.2.1") and not other.discredited("192.0.2.2")
+
+
+
+def test_each_trusted_resolvers_failures_are_described_by_kind():
+    trusted, _ = make_trusted()
+    for outcome, rcode in [(Outcome.TIMEOUT, None), (Outcome.TIMEOUT, None), (Outcome.FAILED, dns.rcode.SERVFAIL), (Outcome.NXDOMAIN, None)]:
+        trusted.record(EngineResult(outcome, None, "192.0.2.1", rcode=rcode), 0)
+    assert trusted.describe_failure_kinds("192.0.2.1") == "2 no answer, 1 server failure"
+    assert trusted.describe_failure_kinds("192.0.2.2") == ""

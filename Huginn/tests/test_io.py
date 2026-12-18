@@ -4,7 +4,7 @@ from datetime import datetime, timezone, timedelta
 import dns.rdatatype
 import pytest
 from Huginn.HuginnIO import load_names, write_result
-from Huginn.HuginnResults import ResolverResult, ResolvedDomain, FailedQuery, WildcardParent, DNSRecord, NameSource, DanglingDomain
+from Huginn.HuginnResults import Lie, ResolverResult, ResolvedDomain, FailedQuery, WildcardParent, DNSRecord, NameSource, DanglingDomain
 
 # Every test writes inside tmp_path, so none can ever write into the real Huginn/outputs or Proteus/outputs folder.
 
@@ -72,6 +72,7 @@ def full_result():
         unknown_parents={"slow.example.com"},
         unverified=[domain("app.slow.example.com")],
         gone=["old.example.com", "legacy-api.example.com"],
+        liars=[Lie("198.51.100.7", "old.example.com", "doesn't exist"), Lie("192.0.2.53", "ghost.example.com", "exists")],   # sorted when written
     )
 
 
@@ -109,13 +110,15 @@ def test_resolver_result_full_shape(tmp_path):
         "unknown_parents": ["slow.example.com"],
         "unverified": [{"name": "app.slow.example.com", "source": "generated",
                         "records": [{"owner": "app.slow.example.com", "rtype": "A", "value": "192.0.2.1"}]}],
+        "liars": [{"server": "192.0.2.53", "name": "ghost.example.com", "claim": "exists"},
+                  {"server": "198.51.100.7", "name": "old.example.com", "claim": "doesn't exist"}],
     }
 
 
 def test_resolver_result_keys_in_agreed_order(tmp_path):
     data = write_and_read(tmp_path, full_result())
     assert list(data) == ["generated_at", "complete", "stop_reason", "unchecked", "resolved", "exist_without_ip", "dangling", "gone",
-                          "failed", "wildcards", "unknown_parents", "unverified"]
+                          "failed", "wildcards", "unknown_parents", "unverified", "liars"]
     assert list(data["dangling"][0]) == ["name", "source", "records", "target"]
     assert list(data["wildcards"][0]) == ["name", "ips", "dangling_targets", "rejected"]
 
@@ -190,7 +193,7 @@ def test_resolver_result_empty_result(tmp_path):
     data = write_and_read(tmp_path, ResolverResult(resolved=[], exist_without_ip=[], wildcards={}, failed=[]))
     assert without_time(data) == {"complete": True, "stop_reason": None, "unchecked": 0,
                                   "resolved": [], "exist_without_ip": [], "dangling": [], "gone": [], "failed": [], "wildcards": [],
-                                  "unknown_parents": [], "unverified": []}
+                                  "unknown_parents": [], "unverified": [], "liars": []}
 
 
 def test_resolver_result_creates_missing_folders(tmp_path):

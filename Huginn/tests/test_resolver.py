@@ -13,7 +13,7 @@ import dns.name
 from Huginn.HuginnConfig import HuginnConfig
 from Huginn.HuginnResolver import HuginnResolver, PendingName, ProbeRound
 from Huginn.HuginnEngine import EngineResult, Outcome
-from Huginn.HuginnResults import DNSRecord, ResolverResult, WildcardParent, NameSource
+from Huginn.HuginnResults import DNSRecord, ResolvedDomain, ResolverResult, WildcardParent, NameSource
 
 # These tests never send DNS traffic: every HuginnResolver gets a FakeEngine instead of the real HuginnEngine.
 # The fake builds real dnspython responses (outcome() below) and hands them over the way the engine does
@@ -1549,15 +1549,17 @@ class RecordingPacer(Pacer):
         super().__init__(*args, **kwargs)
         self.turns = 0
         self.outcomes = []
+        self.judged = []
         RecordingPacer.instances.append(self)
 
     async def wait_turn(self):
         self.turns += 1
         return await super().wait_turn()
 
-    def record(self, got_answer, started_with):
+    def record(self, got_answer, started_with, judge=True):
         self.outcomes.append(got_answer)
-        super().record(got_answer, started_with)
+        self.judged.append(judge)
+        super().record(got_answer, started_with, judge=judge)
 
 
 @pytest.fixture
@@ -1920,7 +1922,9 @@ def all_timeouts(names):
     return {name: {"A": "timeout"} for name in names}
 
 
-STALL_SETTINGS = dict(resolver_rtypes=["A"], resolver_max_attempts=1, resolver_rate=2, resolver_min_rate=1, wildcard_detection=False)
+# decisions by time off (a window of 100 lookups only): these tests are about the stall rule, counted in windows of 100
+STALL_SETTINGS = dict(resolver_rtypes=["A"], resolver_max_attempts=1, resolver_rate=2, resolver_min_rate=1, wildcard_detection=False,
+                      pacer_window_seconds=1e9)
 
 
 def test_a_complete_run_says_so():
@@ -2952,7 +2956,7 @@ def test_the_summary_says_what_the_referee_did(capsys):
                          "(the pool resolver's fault: 1 no answer, 1 other failure; 1 resolvers dropped), 1 failed there too")
     assert lines[-3].startswith("confirmed: 1 names")       # a: the referee's answer, confirmed like any positive
     # the trusted resolver: 3 referee lookups (c's failed) and the trusted check of the positive a
-    assert lines[-2] == f"trusted resolvers: {TRUSTED}: 4 lookups, 25% unanswered (1 no answer), ended at 1e+06/s"
+    assert re.fullmatch(rf"trusted resolvers: {re.escape(TRUSTED)}: 4 lookups, 25% unanswered \(1 no answer\), average [\d.e+]+/s", lines[-2])
     assert lines[-1].startswith("done in ")
 
 
@@ -3250,8 +3254,9 @@ def test_resolvers_caught_by_a_wildcard_check_count_as_dropped_for_lying(capsys)
     resolver = make_wildcard_checked_resolver(plan, {"guess.dwild.example.com": {"A": "dangling"}})
     resolver.resolve_all(list(plan))
     lines = err_lines(capsys)
-    assert lines[-3] == "under known wildcards: 1 pool NXDOMAINs asked again through the trusted resolvers: 0 agreed, 1 contradicted"
-    assert lines[-4].endswith("(1 resolvers dropped for lying)")
+    assert lines[-4] == "under known wildcards: 1 pool NXDOMAINs asked again through the trusted resolvers: 0 agreed, 1 contradicted"
+    assert lines[-5].endswith("(1 resolvers dropped for lying)")
+    assert lines[-3] == "liars by network: fake: 1"
 
 
 def test_each_run_counts_its_own_confirmations_and_wildcard_checks():
@@ -3591,7 +3596,7 @@ def test_the_panels_show_now_the_trusted_resolvers_and_what_was_found():
     results = ResolverResult(resolved=[], exist_without_ip=[], wildcards={}, failed=[])
     now, trusted, found = resolver._panels(pacer, results)
     rows = {row[0]: row[1] for row in now.rows}
-    assert (rows["rate"], rows["history"], rows["no answer"]) == ("100/s", "200 → 100", "25% of the last 4")
+    assert (rows["rate"], rows["history"], rows["no answer"]) == ("0/s of 100/s", "200 → 100", "25% of the last 4")     # nothing started yet
     assert rows["pool"] == "1 in use · 0 dropped · 0 liars"
     assert trusted.title == "trusted resolvers" and trusted.rows[0][0] == TRUSTED
     assert dict((row[0], row[1]) for row in found.rows)["dangling"] == "0"
@@ -3606,8 +3611,9 @@ def test_the_report_sections_cover_the_pool_and_the_trusted_resolvers(recording_
     assert list(sections) == ["Results", "Resolver pool", "Trusted resolvers", "Time"]
     pool = {row[0]: row for row in sections["Resolver pool"].rows}
     assert pool["dropped for lying"][1] == "1" and pool["confirmed"][2] == "0 agreed · 1 contradicted"
+    assert pool["liars by network"] == ("liars by network", "", "fake: 1")       # decision P1
     assert display.reported[0].startswith("done in ") and "(" not in display.reported[0]      # the times are in the Time table
-    assert sections["Trusted resolvers"].header == ("", "lookups", "unanswered", "ended at")
+    assert sections["Trusted resolvers"].header == ("", "lookups", "unanswered", "average", "failures")
     assert sections["Trusted resolvers"].rows[0][0] == TRUSTED
 
 
@@ -3638,3 +3644,367 @@ def test_the_pacer_keeps_its_rate_history():
     pacer._change_rate(25, "slowing down", 0.5)
     pacer._change_rate(30, "speeding up", 0.0)
     assert pacer.rate_history == [50, 25, 30]
+
+
+# --- fixes from the first real-target run (2026-12-18) ---
+
+def test_a_cname_chain_is_followed_whatever_the_case_of_its_names():
+    # names are case-insensitive: a chain written as "MyBucket..." in one record and "mybucket..." in the next is one chain
+    response = dns.message.make_response(dns.message.make_query("shop.example.com", "A"))
+    response.answer.append(dns.rrset.from_text("Shop.Example.com.", 60, "IN", "CNAME", "MyBucket.S3.Amazonaws.com."))
+    response.answer.append(dns.rrset.from_text("mybucket.s3.amazonaws.com.", 60, "IN", "A", "192.0.2.10"))
+    records = []
+    make_resolver({})._add_records(response, records)
+    assert [(r.owner, r.value) for r in records] == [("shop.example.com", "mybucket.s3.amazonaws.com"), ("mybucket.s3.amazonaws.com", "192.0.2.10")]
+    assert HuginnResolver._chain_end("shop.example.com", records) == "mybucket.s3.amazonaws.com"
+
+
+def test_other_record_values_keep_their_case():
+    response = dns.message.make_response(dns.message.make_query("txt.example.com", "TXT"))
+    response.answer.append(dns.rrset.from_text("txt.example.com.", 60, "IN", "TXT", '"Hello World"'))
+    records = []
+    make_resolver({})._add_records(response, records)
+    assert records[0].value == '"Hello World"'
+
+
+def test_with_every_pool_resolver_dropped_a_positive_is_not_asked_twice():
+    # the lookups already go through the trusted resolvers, so there's nothing to confirm, and nothing the pool said
+    plan = {"a.example.com": {"A": "hit"}}
+    resolver = make_refereed_resolver(plan, plan, resolver_rtypes=["A"], wildcard_detection=False)
+    resolver.engine.pool.active.clear()
+    result = resolver.resolve_all(list(plan))
+    assert [d.name for d in result.resolved] == ["a.example.com"]
+    assert servers_for(resolver.engine, "a.example.com") == [TRUSTED]
+    assert not resolver.confirmations
+
+
+def test_with_every_pool_resolver_dropped_a_known_name_is_gone_after_one_trusted_answer():
+    plan = {"old.example.com": {"A": "nxdomain"}}
+    resolver = make_refereed_resolver(plan, plan, resolver_rtypes=["A"], wildcard_detection=False)
+    resolver.engine.pool.active.clear()
+    result = resolver.resolve_all([], input_names=["old.example.com"])
+    assert result.gone == ["old.example.com"]
+    assert servers_for(resolver.engine, "old.example.com") == [TRUSTED]
+    assert not resolver.confirmations
+
+
+# --- the first real-target run, replayed (checkpoint L3, decisions K2 and K4) ---
+
+@pytest.fixture
+def tracked_pacers(monkeypatch):
+    # InstantPacers (a fake clock, never waiting) that are kept, so a test can look at a run's pacer afterwards
+    made = []
+
+    class Tracked(InstantPacer):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(self)
+    monkeypatch.setattr(resolver_module, "Pacer", Tracked)
+    return made
+
+
+def broken_corner_run(broken_parents=5, good_parents=60, **settings):
+    # like canterbury.ac.nz's api-uat: everything under broken.example.com times out, probes included, at every resolver;
+    # the rest of the zone answers. Many retries per parent, so the end of each phase is retries only
+    names = [f"n.p{j}.example.com" for j in range(good_parents)] + [f"n.b{j}.broken.example.com" for j in range(broken_parents)]
+    settings = {"resolver_rtypes": ["A"], "resolver_rate": 20, "resolver_min_rate": 1, "resolver_max_attempts": 10,
+                "pacer_window_seconds": 1e9, **settings}
+    resolver = make_yielding_resolver({}, wildcards={"broken.example.com": {"A": "timeout"}}, **settings)
+    return resolver.resolve_all(names), names
+
+
+def test_a_broken_corner_of_the_zone_neither_drags_the_rate_down_nor_stalls_the_run(tracked_pacers):
+    # before the fix: the retries at the end of probing were all failures, so the rate halved down to 1/s; the re-probe
+    # phase started there, failed again, and the stall rule stopped the run although every name had been checked
+    result, names = broken_corner_run()
+    assert result.stop_reason is None and result.complete
+    assert result.unknown_parents == {f"b{j}.broken.example.com" for j in range(5)}
+    pacer = tracked_pacers[0]
+    assert min(pacer.rate_history) == 20        # never slowed down: the retries were counted, not judged
+    assert pacer.lookups > pacer.window_size    # ... and there were plenty of them
+
+
+def test_a_new_phase_starts_at_the_full_rate(tracked_pacers, capsys):
+    # most parents broken: the first probes (judged) fail, so probing slows down; resolving starts at the full rate again
+    result, names = broken_corner_run(broken_parents=60, good_parents=5, resolver_max_attempts=1)
+    pacer = tracked_pacers[0]
+    assert min(pacer.rate_history) < 20
+    lowest = pacer.rate_history.index(min(pacer.rate_history))
+    assert 20 in pacer.rate_history[lowest:]    # back to the full rate after the slowdown
+
+
+def test_a_referee_failure_on_a_name_the_pool_failed_on_isnt_judged_against_the_trusted_resolver():
+    # the pool and the referee both fail: the target's zone is the likely cause, not the trusted resolver
+    plan = {"a.example.com": {"A": "timeout"}}
+    resolver = make_refereed_resolver(plan, {"a.example.com": {"A": "timeout"}}, resolver_rtypes=["A"], wildcard_detection=False,
+                                      resolver_max_attempts=1)
+    trusted_pacer = resolver.trusted.pacers[TRUSTED]       # the run clears resolver.trusted when it ends
+    resolver.resolve_all(list(plan))
+    assert trusted_pacer.lookups == 1 and trusted_pacer.unanswered == 1 and trusted_pacer.window == []
+
+
+def test_a_referee_answer_is_judged_for_the_trusted_resolver():
+    plan = {"a.example.com": {"A": "timeout"}}
+    resolver = make_refereed_resolver(plan, {"a.example.com": {"A": "nxdomain"}}, resolver_rtypes=["A"], wildcard_detection=False)
+    trusted_pacer = resolver.trusted.pacers[TRUSTED]
+    resolver.resolve_all(list(plan))
+    assert trusted_pacer.window == [True]
+
+
+def test_a_retry_isnt_judged_by_the_runs_pacer(tracked_pacers):
+    plan = {"a.example.com": {"A": ["timeout", "timeout", "hit"]}}
+    resolver = make_yielding_resolver(plan, resolver_rtypes=["A"], wildcard_detection=False, resolver_rate=20, pacer_window_seconds=1e9)
+    resolver.resolve_all(list(plan))
+    pacer = tracked_pacers[0]
+    assert pacer.lookups == 3 and pacer.window == [False]       # the first try is judged; the two retries aren't
+
+
+def test_every_phase_restarts_the_pacers(monkeypatch):
+    restarts = []
+    monkeypatch.setattr(Pacer, "restart", lambda self: restarts.append(self))
+    resolver = make_resolver({"a.example.com": {"A": "hit"}}, resolver_rtypes=["A"])
+    resolver.resolve_all(["a.example.com"])
+    assert len(restarts) == 2       # probing, resolving
+
+
+
+# --- results the review found wrong (checkpoint L4, decisions K6 and K7) ---
+
+def test_a_wildcard_check_the_trusted_resolvers_never_answer_is_failed_not_unverified():
+    # the pool says guess.dwild doesn't exist, the trusted resolvers never answer: nothing said it exists, so it isn't
+    # unverified (before the fix it was, with no records)
+    plan = {"guess.dwild.example.com": {"A": "nxdomain"}}
+    resolver = make_wildcard_checked_resolver(plan, {"guess.dwild.example.com": {"A": "timeout"}})
+    result = resolver.resolve_all(list(plan))
+    assert result.unverified == []
+    assert [(f.name, dns.rdatatype.to_text(f.rtype)) for f in result.failed] == [("guess.dwild.example.com", "A")]
+    assert resolver.wildcard_checks == {"unanswered": 1}
+
+
+def test_a_positive_the_trusted_resolvers_never_answer_is_still_unverified():
+    plan = {"api.example.com": {"A": "hit"}}
+    resolver = make_refereed_resolver(plan, {"api.example.com": {"A": "timeout"}}, resolver_rtypes=["A"], wildcard_detection=False)
+    result = resolver.resolve_all(list(plan))
+    assert [d.name for d in result.unverified] == ["api.example.com"] and result.failed == []
+
+
+def test_a_stop_before_a_known_names_trusted_check_leaves_it_unchecked(signal_safety_net):
+    # the pool says the known name is gone; the run stops at the first trusted query, before the check. Before the fix it was
+    # counted as checked and ended up in no list at all
+    plan = {"old.example.com": {"A": "nxdomain", "AAAA": "nxdomain"}}
+    resolver = make_resolver(plan, wildcard_detection=False)
+    resolver.engine = StopsOnTrusted(plan)
+    resolver.engine.pool = ResolverPool.fixed(["fake"], 1_000_000)
+    resolver.trusted = TrustedResolvers([TRUSTED], 1_000_000)
+    result = resolver.resolve_all([], input_names=["old.example.com"])
+    assert result.stop_reason == StopReason.INTERRUPTED
+    assert (result.gone, result.failed, result.unverified, result.unchecked) == ([], [], [], 1)
+
+
+
+def test_a_re_probe_is_not_judged_by_the_pacer():
+    # the re-probe phase probes parents whose every round failed before: their lookups are counted, not decided on
+    RecordingPacer.instances.clear()
+    resolver = make_resolver({}, wildcards={"broken.example.com": {"A": "timeout"}}, resolver_rtypes=["A"])
+    pacer = RecordingPacer(20, 1, report=lambda message: None)
+    asyncio.run(resolver._probe_parent("b.broken.example.com", pacer, attempt=0, again=True))
+    assert pacer.judged and not any(pacer.judged)
+    asyncio.run(resolver._probe_parent("b.broken.example.com", pacer, attempt=0))      # a first probe is
+    assert pacer.judged[-1] is True
+
+
+def test_the_late_trusted_checks_are_marked_as_another_round():
+    seen = []
+    resolver = make_trusted_resolver({"known.example.com": {"A": "timeout"}}, {"known.example.com": {"A": "timeout"}},
+                                     resolver_rtypes=["A"], wildcard_detection=False, resolver_max_attempts=1)
+    real_round = resolver._name_round
+
+    async def watching_round(item, *args):
+        seen.append((item.confirming, item.again))
+        return await real_round(item, *args)
+    resolver._name_round = watching_round
+    resolver.resolve_all([], input_names=["known.example.com"])
+    assert (True, True) in seen         # the late check: through the trusted resolvers, and not judged
+
+
+def test_the_re_probe_phase_marks_its_parents_as_another_round(tracked_pacers):
+    calls = []
+    real_probe = HuginnResolver._probe_parent
+
+    async def watching_probe(self, parent, pacer=None, attempt=0, again=False):
+        calls.append((parent, again))
+        return await real_probe(self, parent, pacer, attempt=attempt, again=again)
+    HuginnResolver._probe_parent = watching_probe
+    try:
+        broken_corner_run(broken_parents=2, good_parents=3, resolver_max_attempts=2)
+    finally:
+        HuginnResolver._probe_parent = real_probe
+    assert ("b0.broken.example.com", True) in calls      # the re-probe
+    assert ("p0.example.com", False) in calls            # the first probing
+    assert ("p0.example.com", True) not in calls         # a parent that answered isn't probed again
+
+
+def test_every_phase_restarts_the_trusted_resolvers_pacers_too(monkeypatch):
+    restarts = []
+    monkeypatch.setattr(TrustedResolvers, "restart", lambda self: restarts.append(self))
+    resolver = make_trusted_resolver(all_hit(["a.p1.example.com"]), resolver_rtypes=["A"])
+    resolver.resolve_all(["a.p1.example.com"])
+    assert len(restarts) == 2       # probing, resolving
+
+
+
+def test_a_name_that_had_a_pool_round_is_confirmed_even_if_its_last_round_went_straight_to_the_trusted_resolvers():
+    # the name's earlier round came from the pool (only_trusted already False); the pool then emptied, so this round went
+    # straight through the trusted resolvers. The earlier answer is still the pool's word: the name needs its confirmation
+    from Huginn.HuginnResolver import LookupResult
+    resolver = make_trusted_resolver({}, resolver_rtypes=["A"])
+
+    async def straight_lookup(*args, **kwargs):
+        return LookupResult(nxdomain=False, records=[DNSRecord("a.example.com", A, "192.0.2.1")], answered_types=[A], failed_types=[],
+                            straight_from_trusted=True)
+    resolver._lookup = straight_lookup
+    item = PendingName(name="a.example.com", remaining_types={A: 1}, records=[], given_up={}, source=NameSource.GENERATED, only_trusted=False)
+    results = ResolverResult(resolved=[], exist_without_ip=[], wildcards={}, failed=[])
+    progress = Progress(total=1, pacer=SimpleNamespace(lookups=0, unanswered=0))
+    follow_up = asyncio.run(resolver._name_round(item, asyncio.Queue(), results, None, progress, None, None, None, None))
+    assert follow_up is not None and follow_up.confirming
+    assert item.only_trusted is False
+
+
+
+
+
+# --- recording the liars (decision P1) ---
+
+def test_every_contradicted_claim_is_recorded_as_a_lie():
+    plan = {"guess.dwild.example.com": {"A": "nxdomain"}}
+    resolver = make_wildcard_checked_resolver(plan, {"guess.dwild.example.com": {"A": "dangling"}})
+    result = resolver.resolve_all(list(plan))
+    assert [(lie.server, lie.name, lie.claim) for lie in result.liars] == [("fake", "guess.dwild.example.com", "doesn't exist")]
+
+
+def test_liars_are_counted_per_network_block_biggest_first():
+    from Huginn.HuginnResolver import describe_liar_networks, network_block
+    from Huginn.HuginnResults import Lie
+    assert (network_block("162.159.45.254"), network_block("2001:db8:1::53"), network_block("fake")) == ("162.159.0.0/16", "2001:db8::/32", "fake")
+    lies = [Lie("162.159.45.254", "a.example.com", "exists"), Lie("162.159.50.4", "b.example.com", "exists"),
+            Lie("162.159.50.4", "c.example.com", "exists"),     # the same resolver twice: one liar
+            Lie("172.64.38.14", "d.example.com", "exists")] + [Lie(f"192.0.{i}.1", "e.example.com", "exists") for i in range(6)]
+    assert describe_liar_networks(lies) == "192.0.0.0/16: 6, 162.159.0.0/16: 2, 172.64.0.0/16: 1"
+    assert describe_liar_networks(lies, top=2) == "192.0.0.0/16: 6, 162.159.0.0/16: 2 (and 1 more networks)"
+
+
+
+def test_each_run_records_only_its_own_liars():
+    plan = {"guess.dwild.example.com": {"A": "nxdomain"}}
+    resolver = make_wildcard_checked_resolver(plan, {"guess.dwild.example.com": {"A": "dangling"}})
+    results = []
+    for _ in range(2):
+        resolver.trusted = TrustedResolvers([TRUSTED], 1_000_000)
+        resolver.engine.pool = ResolverPool.fixed(["fake"], 1_000_000)
+        results.append(resolver.resolve_all(list(plan)))
+    assert [len(result.liars) for result in results] == [1, 1]
+
+
+# --- failures in unreachable zones (checkpoint Q1) ---
+
+@pytest.mark.parametrize("unreachable, outcome, judged", [
+    (True, "timeout", False),       # the zone answers nobody: its failure isn't judged
+    (True, "hit", True),            # an answer from it still counts
+    (False, "timeout", True),       # elsewhere a first try's failure is judged as before
+])
+def test_failures_under_an_unknown_parent_are_not_judged(unreachable, outcome, judged):
+    plan = {"x.example.com": {"A": outcome}}
+    resolver = make_trusted_resolver(plan, plan, resolver_rtypes=["A"])
+    trusted_pacer = resolver.trusted.pacers[TRUSTED]
+    pacer = RecordingPacer(20, 1, report=lambda message: None)
+    asyncio.run(resolver._lookup("x.example.com", [A], pacer, trusted=True, unreachable=unreachable))
+    assert pacer.judged == [judged]
+    assert trusted_pacer.lookups == 1 and len(trusted_pacer.window) == (1 if judged else 0)
+
+
+def test_a_run_marks_names_under_unknown_parents_as_unreachable(monkeypatch):
+    seen = {}
+    real_lookup = HuginnResolver._lookup
+
+    async def watching_lookup(self, name, rtypes, pacer=None, attempt=0, trusted=False, again=False, unreachable=False):
+        seen.setdefault(name, unreachable)
+        return await real_lookup(self, name, rtypes, pacer, attempt, trusted, again, unreachable)
+    monkeypatch.setattr(HuginnResolver, "_lookup", watching_lookup)
+    resolver = make_resolver({"n.p0.example.com": {"A": "hit"}}, wildcards={"broken.example.com": {"A": "timeout"}}, resolver_rtypes=["A"],
+                             resolver_max_attempts=1)
+    resolver.resolve_all(["n.p0.example.com", "n.b0.broken.example.com"])
+    assert seen["n.b0.broken.example.com"] is True and seen["n.p0.example.com"] is False
+
+
+# --- unconfirmable claims in a run (checkpoints Q3 and D2) ---
+
+def broken_zone_claims(names, threshold=3):
+    # the pool ("fake") says each name exists; the trusted resolver never answers for them (an unreachable zone). The test's
+    # pool is made here, not by the run, so the threshold is set on it directly
+    plan = {name: {"A": "hit"} for name in names}
+    resolver = make_refereed_resolver(plan, {name: {"A": "timeout"} for name in names}, resolver_rtypes=["A"], wildcard_detection=False,
+                                      resolver_max_attempts=1)
+    pool = resolver.engine.pool
+    pool.unconfirmed_claims = threshold
+    return resolver.resolve_all(names), resolver, pool
+
+
+def test_a_resolver_whose_claims_nobody_can_confirm_is_dropped_and_its_names_discarded(capsys):
+    names = [f"n{i}.example.com" for i in range(3)]
+    result, resolver, pool = broken_zone_claims(names)
+    assert pool.states["fake"].dropped_for == "unconfirmable"
+    assert result.unverified == [] and resolver.discarded == 3
+    assert ("unconfirmable: 1 resolvers dropped for 3 claims each that nobody could confirm; 3 unverified names discarded "
+            "(only dropped resolvers vouched for them)") in capsys.readouterr().err
+
+
+def test_names_a_resolver_still_in_the_pool_vouched_for_stay_unverified():
+    names = [f"n{i}.example.com" for i in range(3)]
+    result, resolver, pool = broken_zone_claims(names, threshold=5)
+    assert not pool.states["fake"].dropped
+    assert sorted(d.name for d in result.unverified) == names and resolver.discarded == 0
+
+
+
+def test_a_run_gives_its_pool_the_unconfirmed_claims_setting(tmp_path, monkeypatch):
+    from Huginn import HuginnResolver as module
+    made = []
+    real_pool = module.ResolverPool
+
+    class Recording(real_pool):
+        def __init__(self, *args, **kwargs):
+            made.append(kwargs.get("unconfirmed_claims"))
+            raise RuntimeError("stop here: only the construction matters")
+    monkeypatch.setattr(module, "ResolverPool", Recording)
+    path = tmp_path / "resolvers.txt"
+    path.write_text("192.0.2.53\n")
+    resolver = make_resolver({}, resolvers_path=path, pool_unconfirmed_claims=7)
+    with pytest.raises(RuntimeError, match="stop here"):
+        resolver.resolve_all(["a.example.com"])
+    assert made == [7]
+
+
+def test_a_name_with_one_claimant_still_trusted_stays_unverified():
+    # two pool resolvers said it exists; only one of them was dropped (as unconfirmable): the other's word keeps it
+    resolver = make_resolver({})
+    pool = ResolverPool.fixed(["192.0.2.1", "192.0.2.2"], 10)
+    pool.unconfirmed_claims = 1
+    pool.unconfirmed("192.0.2.1")
+    resolver.engine.pool = pool
+    resolver.unconfirmed_claims = {"a.example.com": {"192.0.2.1", "192.0.2.2"}, "b.example.com": {"192.0.2.1"}}
+    resolver.discarded = 0
+    results = ResolverResult(resolved=[], exist_without_ip=[], wildcards={}, failed=[],
+                             unverified=[ResolvedDomain("a.example.com", NameSource.GENERATED, []), ResolvedDomain("b.example.com", NameSource.GENERATED, [])])
+    resolver._discard_discredited_claims(results)
+    assert [d.name for d in results.unverified] == ["a.example.com"] and resolver.discarded == 1
+
+
+def test_the_trusted_resolvers_table_shows_their_failures_by_kind(recording_display):
+    plan = {"a.example.com": {"A": "timeout"}}
+    resolver = make_refereed_resolver(plan, {"a.example.com": {"A": "timeout"}}, resolver_rtypes=["A"], wildcard_detection=False,
+                                      resolver_max_attempts=1)
+    resolver.resolve_all(list(plan))
+    sections = {section.title: section for section in recording_display[0][1].reported[2]}
+    row = sections["Trusted resolvers"].rows[0]
+    assert row[0] == TRUSTED and row[-1] == "1 no answer"

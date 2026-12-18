@@ -29,6 +29,7 @@ from Huginn.HuginnEngine import EngineResult, Outcome
 from Huginn.HuginnPacer import Pacer
 from Huginn.HuginnWire import RCODE_REFUSED, RCODE_SERVFAIL, extended_error_name
 import asyncio
+import ipaddress
 import random
 import string
 import time
@@ -44,6 +45,7 @@ CANARY_IN_FLIGHT = 200                  # resolvers checked at the same time
 
 TIMEOUTS_IN_A_ROW = 2                   # timeouts the referee answered, with no answered query between, that drop a resolver
 LOW_POOL_SHARE = 0.10                   # warn when fewer than 10% of the resolvers that passed are left
+UNCONFIRMED_CLAIMS = 3                  # claims the trusted resolvers could never confirm, before a resolver is dropped
 
 A = dns.rdatatype.RdataType.A
 
@@ -60,6 +62,16 @@ INVENTED = "invented an answer"             # records for the made-up name (NXDO
 WRONG_KNOWN = "wrong known answer"          # one.one.one.one wrong, or without an address
 FAILURE_REASONS = [NO_ANSWER, REFUSED, SERVER_FAILURE, OTHER_FAILURE, NOT_RECURSIVE, CLAIMS_EXISTS, INVENTED, WRONG_KNOWN, ERROR]   # the summary's order
 ERROR_ANSWERS = [REFUSED, SERVER_FAILURE, OTHER_FAILURE]   # the failures that are an answer (with an error code)
+
+
+def split_by_networks(servers: list[str], networks: list[str]) -> tuple[list[str], list[str]]:
+    # (kept, left out): the servers outside every one of the networks, and the ones inside one (decision P2 A)
+    parsed = [ipaddress.ip_network(network) for network in networks]
+    kept, left_out = [], []
+    for server in servers:
+        address = ipaddress.ip_address(server)
+        (left_out if any(address in network for network in parsed if network.version == address.version) else kept).append(server)
+    return kept, left_out
 
 
 def failure_kind(result: EngineResult) -> str | None:
@@ -83,6 +95,8 @@ class ResolverState:
     faults: int = 0                     # failures the referee (a trusted resolver) answered: this resolver's fault, not the target's
     timeouts_in_a_row: int = 0          # timeouts the referee answered since its last answered query
     lies: int = 0                       # answers the trusted resolvers contradicted on whether a name exists (see lied)
+    unconfirmed: int = 0                # claims that a name exists the trusted resolvers could never confirm (see unconfirmed)
+    dropped_for: str | None = None      # why it was dropped: a failure kind, "lied" or "unconfirmable"
     asked: int = 0                      # queries through the pool, for the usage summary (dropped or not)
     unanswered: int = 0                 # ... of which got no answer or an error
     failure_kinds: Counter = field(default_factory=Counter)    # those by kind (failure_kind), for describe_each
@@ -91,11 +105,13 @@ class ResolverState:
 class ResolverPool:
     def __init__(self, servers: list[str], per_resolver_rate: int, ask, clock=time.monotonic, sleep=asyncio.sleep,
                  report=None, warn=None, shuffle=random.shuffle, canary_in_flight: int = CANARY_IN_FLIGHT,
-                 timeouts_in_a_row: int = TIMEOUTS_IN_A_ROW, low_share: float = LOW_POOL_SHARE, on_drop=None):
+                 timeouts_in_a_row: int = TIMEOUTS_IN_A_ROW, low_share: float = LOW_POOL_SHARE, on_drop=None,
+                 unconfirmed_claims: int = UNCONFIRMED_CLAIMS):
         # ask(server, name, rtype) -> EngineResult: one query to that very server (the engine, for the canaries)
         self.canary_in_flight = canary_in_flight    # resolvers checked at the same time
         self.timeouts_in_a_row = timeouts_in_a_row  # timeouts the referee answered, in a row, that drop a resolver
         self.low_share = low_share                  # warn when fewer than this share of the resolvers that passed are left
+        self.unconfirmed_claims = unconfirmed_claims    # claims the trusted resolvers could never confirm, before a resolver is dropped
         self.on_drop = on_drop                      # on_drop(server, why): told of every drop (why: a failure kind, or "lied")
         self.states = {server: ResolverState(server) for server in servers}
         self.active: list[str] = []         # the ones in use, in the order they take turns
@@ -112,6 +128,7 @@ class ResolverPool:
         self.reasons_given: Counter = Counter()     # error answers by (kind, Extended DNS Error code or None)
         self.faults: Counter = Counter()            # failures the referee answered, by kind (see at_fault)
         self.liars = 0                              # resolvers dropped for lying (see lied)
+        self.unconfirmable = 0                      # resolvers dropped for claims nobody could confirm (see unconfirmed)
         self.low_warned = False
 
     @classmethod
@@ -243,8 +260,27 @@ class ResolverPool:
         # e.g. "3,500 refused, 250 no answer": the failures the referee answered, by kind, in the summary's order
         return ", ".join(f"{self.faults[kind]:,} {kind}" for kind in [NO_ANSWER, *ERROR_ANSWERS] if self.faults[kind])
 
+    def unconfirmed(self, server: str) -> None:
+        # a claim of this resolver that a name exists, which the trusted resolvers could never confirm (they got no answer):
+        # the name is in a part of the zone nobody can reach. An honest resolver fails there too (SERVFAIL, a timeout);
+        # "exists" there is a lie that can't be caught by contradiction (decision P2 B: on canterbury.ac.nz most of the
+        # 1,225 unverified names were such claims). A few are allowed (an old cache can answer for a zone that broke since)
+        state = self.states.get(server)
+        if state is None:
+            return
+        state.unconfirmed += 1
+        if state.unconfirmed >= self.unconfirmed_claims and not state.dropped:
+            self.unconfirmable += 1
+            self._drop(state, "unconfirmable")
+
+    def discredited(self, server: str) -> bool:
+        # dropped for what it claimed (a lie, or too many claims nobody could confirm), not for failing
+        state = self.states.get(server)
+        return state is not None and state.dropped_for in ("lied", "unconfirmable")
+
     def _drop(self, state: ResolverState, why: str) -> None:
         state.dropped = True
+        state.dropped_for = why
         self.active.remove(state.server)
         if self.on_drop is not None:
             self.on_drop(state.server, why)
@@ -300,11 +336,16 @@ class ResolverPool:
         # "1.1.1.1: 4,210 lookups, 0% unanswered; 9.9.9.9: 4,200 lookups, 31% unanswered (1,250 server failure, 50 no answer)"
         return "; ".join(self._describe_one(state) for state in self.states.values())
 
+    def describe_failure_kinds(self, server: str) -> str:
+        # e.g. "1,200 no answer, 300 server failure": this resolver's failures by kind, in a fixed order; empty without any
+        state = self.states[server]
+        return ", ".join(f"{state.failure_kinds[kind]:,} {kind}" for kind in [NO_ANSWER, *ERROR_ANSWERS] if state.failure_kinds[kind])
+
     def _describe_one(self, state: ResolverState) -> str:
         part = f"{state.server}: {state.asked:,} lookups"
         if state.asked:
             part += f", {state.unanswered / state.asked:.0%} unanswered"
-        kinds = ", ".join(f"{state.failure_kinds[kind]:,} {kind}" for kind in [NO_ANSWER, *ERROR_ANSWERS] if state.failure_kinds[kind])
+        kinds = self.describe_failure_kinds(state.server)
         if kinds:
             part += f" ({kinds})"
         return part
@@ -330,6 +371,7 @@ class TrustedResolvers(ResolverPool):
         self.active = list(self.states)
         self.passed = len(self.active)
         report = report if report is not None else (lambda message: None)
+        self.since = clock()      # when they were set up, for average_rate
         self.pacers = {server: Pacer(max_rate, min_rate, report=self._prefixed(report, server), context=context,
                                      clock=clock, sleep=sleep, **(pacer_settings or {}))
                        for server in self.states}
@@ -346,13 +388,25 @@ class TrustedResolvers(ResolverPool):
         started_with = await self.pacers[server].wait_turn()
         return server, started_with
 
-    def record(self, result: EngineResult, started_with: int | None = None) -> None:
-        # counted like the pool's, and told to that resolver's pacer: an answer (NOERROR, NXDOMAIN) or not
+    def record(self, result: EngineResult, started_with: int | None = None, judge: bool = True) -> None:
+        # counted like the pool's, and told to that resolver's pacer: an answer (NOERROR, NXDOMAIN) or not.
+        # judge False: counted, but not part of its rate decisions (see Pacer.record)
         super().record(result)
         pacer = self.pacers.get(result.server)
         if pacer is not None and started_with is not None:
-            pacer.record(failure_kind(result) is None, started_with)
+            pacer.record(failure_kind(result) is None, started_with, judge=judge)
+
+    def restart(self) -> None:
+        # a new phase: every trusted resolver's pacer back to its full rate (decision K4)
+        for pacer in self.pacers.values():
+            pacer.restart()
+
+    def average_rate(self, server: str) -> float:
+        # lookups per second this resolver handled on average, since the trusted resolvers were set up (decision Q4: the
+        # rate it "ended at" said little, the last phase restarts every pacer at the full rate)
+        seconds = self.clock() - self.since
+        return self.states[server].asked / seconds if seconds > 0 else 0.0
 
     def _describe_one(self, state: ResolverState) -> str:
-        # e.g. "9.9.9.9: 3,987 lookups, 3% unanswered (120 no answer), ended at 25/s"
-        return f"{super()._describe_one(state)}, ended at {self.pacers[state.server].rate:.3g}/s"
+        # e.g. "9.9.9.9: 3,987 lookups, 3% unanswered (120 no answer), average 12.3/s"
+        return f"{super()._describe_one(state)}, average {self.average_rate(state.server):.3g}/s"

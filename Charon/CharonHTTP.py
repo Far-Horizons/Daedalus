@@ -10,6 +10,23 @@ USER_AGENT = "Mozilla/5.0 (compatible; Daedalus)"    # honest about what's askin
 MAX_BODY = 64 * 1024     # the most of a page that is read: fingerprints sit near the top of an error page
 MAX_TEXT = 200           # the most of an error or a found fingerprint that is kept
 
+# Ordinary error pages, as common web servers send them. A fingerprint found in one of these can't tell a service apart from
+# any server answering "not found", so it isn't used to recognise a service by its page alone (decision CH2: on
+# canterbury.ac.nz-style names, nginx's 404 was "recognised" as Cargo Collective, whose fingerprint is "404 Not Found")
+ORDINARY_PAGES = (
+    "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>",
+    '<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">\n<html><head>\n<title>404 Not Found</title>\n</head><body>\n<h1>Not Found</h1>\n'
+    '<p>The requested URL was not found on this server.</p>\n<hr>\n<address>Apache Server at example.com Port 443</address>\n</body></html>',
+    "<h2>404 - File or directory not found.</h2>\n<h3>The resource you are looking for might have been removed, had its name changed, "
+    "or is temporarily unavailable.</h3>",
+    "<html><head><title>404 Page Not Found</title></head><body><h1>Page Not Found</h1><p>Not Found</p></body></html>",
+)
+
+
+def is_generic(provider: Provider) -> bool:
+    # does one of the provider's fingerprints show up on an ordinary error page?
+    return any(pattern.search(page) for pattern in provider.body_patterns for page in ORDINARY_PAGES)
+
 
 def certificate_problem(error: BaseException) -> str | None:
     # why the certificate was refused, if that's what went wrong; None for any other connection problem.
@@ -46,8 +63,9 @@ class HttpChecker:
         self.timeout, self.sources, self.transport = timeout, sources, transport
         self.headers = {"User-Agent": USER_AGENT, **headers}
         self._slots = asyncio.Semaphore(concurrency)
-        # community entries without CNAME patterns can only be recognised by their page (decision H2)
-        self.by_page = [p for p in community if not p.cname_patterns and p.body_patterns]
+        # community entries without CNAME patterns can only be recognised by their page (decision H2), except the ones whose
+        # fingerprint an ordinary error page has too (decision CH2)
+        self.by_page = [p for p in community if not p.cname_patterns and p.body_patterns and not is_generic(p)]
         self.requests = 0       # requests sent, for the summary
 
     def _client(self, verify: bool) -> httpx.AsyncClient:

@@ -51,6 +51,26 @@
       "checked": "2026-12-18"
     },
     {
+      "name": "Azure Static Web Apps",
+      "cname_patterns": ["azurestaticapps.net"],
+      "takeover": "nxdomain",
+      "status": "not_vulnerable",
+      "fingerprint": null,
+      "how_to_claim": "Not claimable by name: a static web app gets a random default hostname (like witty-ocean-0d3105f0f.3.azurestaticapps.net), which nobody can choose, and a custom domain has to be validated and can only be bound to one app. A dangling CNAME to a deleted app is still a broken record, worth reporting only if the program accepts those.",
+      "sources": ["https://learn.microsoft.com/azure/static-web-apps/custom-domain", "https://learn.microsoft.com/azure/security/fundamentals/subdomain-takeover"],
+      "checked": "2026-12-18"
+    },
+    {
+      "name": "Adobe Experience Manager",
+      "cname_patterns": ["adobeaemcloud.com"],
+      "takeover": "http",
+      "status": "not_vulnerable",
+      "fingerprint": null,
+      "how_to_claim": "Not claimable: names point at Adobe's shared cdn.adobeaemcloud.com, and Cloud Manager only serves a custom domain after validating it (a TXT record), which Adobe says is there to avoid domain takeover attempts. A name pointing there that isn't served is a broken record, worth reporting only if the program accepts those.",
+      "sources": ["https://experienceleague.adobe.com/en/docs/experience-manager-cloud-service/content/implementing/using-cloud-manager/custom-domain-names/add-custom-domain-name", "https://experienceleague.adobe.com/en/docs/experience-manager-cloud-service/content/implementing/using-cloud-manager/custom-domain-names/configure-dns-settings"],
+      "checked": "2026-12-18"
+    },
+    {
       "name": "GitHub Pages",
       "cname_patterns": ["github.io"],
       "takeover": "http",

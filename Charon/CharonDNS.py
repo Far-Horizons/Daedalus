@@ -1,27 +1,16 @@
 # The DNS checks for dangling candidates (checkpoint C): is the target still missing, is it the target's own name,
 # and is the domain it belongs to registered at all? A few dozen lookups per run, through public resolvers (decision T6).
 from Charon.CharonResults import (EXISTS, FAILED, NXDOMAIN, REGISTERED, UNREGISTERED, Candidate, DnsCheck, Finding, Kind)
-from common.domains import parse_domain
-from common.scope import in_scope
+from Charon.CharonNames import is_own_name, registrable_domain
 import asyncio
 import dns.asyncresolver
 import dns.exception
 import dns.resolver
 
 
-def registrable_domain(name: str) -> str | None:
-    # "x.oldcdn-company.co.uk" -> "oldcdn-company.co.uk", from the public suffix list; None for a bare suffix or an odd name
-    parsed = parse_domain(name)
-    return parsed.apex if parsed is not None else None
-
-
 def in_own_zone(candidate: Candidate, scope: list[str]) -> bool:
-    # decision N2: only the target can create a name under its own registrable domain or anywhere inside the scope
-    # (the exclusions don't count here: an excluded part of the target's domains is still the target's)
-    name_domain = registrable_domain(candidate.checked_name())
-    target_domain = registrable_domain(candidate.target)
-    same_domain = name_domain is not None and name_domain == target_domain
-    return same_domain or in_scope(candidate.target, scope)
+    # is the dangling target the target's own name? (the rule lives in CharonNames, shared with the provider matching)
+    return is_own_name(candidate.target, candidate, scope)
 
 
 async def lookup(name: str, rtype: str, resolver_ip: str, timeout: float, port: int = 53) -> str:

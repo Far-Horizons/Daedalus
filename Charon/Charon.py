@@ -80,7 +80,7 @@ def _run(config: CharonConfig, input_path, display) -> CharonResult:
     findings = []
     no_known_service = 0
     for candidate in in_reach:
-        matches = {source: m for source, providers in lists.items() if (m := match(candidate, providers)) is not None}
+        matches = {source: m for source, providers in lists.items() if (m := match(candidate, providers, config.scope)) is not None}
         # a name that resolves is only worth checking when it points at a known service (decision T3); a dangling name
         # always is, known service or not: an unknown target can still be an unregistered domain (checkpoint C)
         if candidate.kind == Kind.RESOLVES and not matches:
@@ -192,6 +192,14 @@ def _panels(findings: list[Finding], dns: DnsChecker, rdap: RdapChecker, http: H
     return [candidates, sent, seen]
 
 
+def _points_at(finding: Finding) -> str:
+    # what the name points at, for the report: the hop the service was recognised on (Q5: "cdn.adobeaemcloud.com" next to
+    # Adobe Experience Manager, not the end of the chain inside Adobe's own CDN), or the chain's end when no list knows it
+    if finding.verdict_from is not None:
+        return finding.matches[finding.verdict_from].host
+    return finding.candidate.target
+
+
 def _opinion_text(finding: Finding, source: str) -> str:
     # one list's view for the report: "edge case 50 · Azure App Service", or "-" when that list doesn't know the service
     opinion = finding.opinions.get(source)
@@ -212,16 +220,16 @@ def _report(display, result: CharonResult, times: dict, elapsed: float, dns, rda
     for finding in findings:
         flag = " !" if finding.disagreement else ""
         views = "; ".join(f"{source}: {_opinion_text(finding, source).replace(' · ', ', ')}" for source in sources if source in finding.opinions)
-        lines.append(f"{finding.verdict}{flag} ({finding.score}): {finding.candidate.name} → {finding.candidate.target} [{views or 'no list knows the service'}]")
+        lines.append(f"{finding.verdict}{flag} ({finding.score}): {finding.candidate.name} → {_points_at(finding)} [{views or 'no list knows the service'}]")
         if finding.verdict != NOT_CLAIMABLE:
             lines.append(f"    next: {finding.next_step}")
     if any(f.disagreement for f in findings):
         lines.append("! = the lists disagree; the verdict is the curated list's")
 
-    rows = [(f.verdict + (" !" if f.disagreement else ""), f.score, f.candidate.name, f.candidate.target, *(_opinion_text(f, source) for source in sources))
+    rows = [(f.verdict + (" !" if f.disagreement else ""), f.score, f.candidate.name, _points_at(f), *(_opinion_text(f, source) for source in sources))
             for f in findings]
     title = "Findings (! = the lists disagree; the verdict is the curated list's)" if any(f.disagreement for f in findings) else "Findings"
-    sections = [Section(title, rows, header=("verdict", "score", "name", "target", *sources))] if rows else []
+    sections = [Section(title, rows, header=("verdict", "score", "name", "points at", *sources))] if rows else []
     sections.append(Section("Checks", [("DNS lookups", f"{dns.lookups:,}"), ("RDAP requests", f"{rdap.requests:,}"), ("HTTP requests", f"{http.requests:,}")]
                             + [(label, format_duration(seconds)) for label, seconds in times.items()] + [("total", format_duration(elapsed))]))
     sections.append(Section("Input", [("file", result.input.path), ("complete", "yes" if result.input.complete else f"no ({result.input.stop_reason})"),

@@ -43,6 +43,7 @@ INT_FLAGS = [
     ("--wildcard-probes", "wildcard_probes"),
     ("--wildcard-probe-length", "wildcard_probe_length"),
     ("--per-resolver-rate", "per_resolver_rate"),
+    ("--pool-unconfirmed-claims", "pool_unconfirmed_claims"),
     ("--trusted-rate", "trusted_rate"),
     ("--pacer-window", "pacer_window"),
     ("--canary-in-flight", "canary_in_flight"),
@@ -54,10 +55,12 @@ INT_FLAGS = [
 # Every setting that takes a number with a fraction (seconds).
 FLOAT_FLAGS = [
     ("--resolver-timeout", "resolver_timeout"),
+    ("--pacer-window-seconds", "pacer_window_seconds"),
     ("--pacer-slow-down-share", "pacer_slow_down_share"),
     ("--pacer-speed-up-share", "pacer_speed_up_share"),
     ("--pacer-speed-up-step", "pacer_speed_up_step"),
     ("--pacer-stall-share", "pacer_stall_share"),
+    ("--pacer-low-rate-share", "pacer_low_rate_share"),
     ("--retry-cooldown", "retry_cooldown"),
     ("--pool-low-share", "pool_low_share"),
     ("--progress-interval", "progress_interval"),
@@ -67,6 +70,7 @@ FLOAT_FLAGS = [
 LIST_FLAGS = [
     ("--resolver-rtypes", "resolver_rtypes"),
     ("--trusted-resolvers", "trusted_resolvers"),
+    ("--pool-exclude-networks", "pool_exclude_networks"),
     ("--scope", "scope"),
     ("--scope-exclude", "scope_exclude"),
 ]
@@ -86,7 +90,7 @@ COUNT_FLAGS = [
     ("--verbose", "verbose"),
 ]
 ALL_FLAGS = BOOL_FLAGS + INT_FLAGS + FLOAT_FLAGS + LIST_FLAGS + PATH_FLAGS + CHOICE_FLAGS + COUNT_FLAGS
-FLOAT_VALUES = {"pacer_slow_down_share": 0.3, "pacer_speed_up_share": 0.1, "pacer_speed_up_step": 0.25, "pacer_stall_share": 0.6,
+FLOAT_VALUES = {"pacer_slow_down_share": 0.3, "pacer_speed_up_share": 0.1, "pacer_speed_up_step": 0.25, "pacer_stall_share": 0.6, "pacer_low_rate_share": 0.2,
                 "pool_low_share": 0.25}
 
 

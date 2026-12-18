@@ -1,5 +1,6 @@
 import asyncio
 import time
+import dns.message
 import dns.rdatatype
 import dns.resolver
 import pytest
@@ -102,14 +103,29 @@ def test_a_truncated_answer_is_asked_again_over_tcp():
     assert (server.counts["received"], server.counts["tcp"]) == (1, 1)
 
 
-def test_tcp_failing_counts_as_a_timeout(monkeypatch):
+@pytest.mark.parametrize("error", [ConnectionRefusedError(), asyncio.IncompleteReadError(b"", 2)])
+def test_a_tcp_exchange_that_fails_is_a_failure(error):
+    # refused or cut off: the server answered, just not with DNS (since 2026-12-18; before, it counted as a timeout,
+    # so a resolver at fault needed two in a row to be dropped instead of one)
     with StubServer() as server:
         engine = engine_for(server)
 
         async def broken_tcp(packet, address):
-            raise ConnectionRefusedError()
+            raise error
 
         engine._tcp_exchange = broken_tcp
+        assert ask(engine, "big-1.example.com").outcome == Outcome.FAILED
+
+
+def test_a_tcp_exchange_that_takes_too_long_is_a_timeout():
+    with StubServer() as server:
+        engine = engine_for(server)
+
+        async def slow_tcp(packet, address):
+            await asyncio.sleep(10)
+
+        engine._tcp_exchange = slow_tcp
+        engine.timeout = 0.2
         assert ask(engine, "big-1.example.com").outcome == Outcome.TIMEOUT
 
 
@@ -343,3 +359,52 @@ def test_a_resolver_that_strips_chains_answers_a_plain_nxdomain(name):
         hit = ask(engine_for(stripper), "hit-1.example.com")
     assert (result.outcome, result.message) == (Outcome.NXDOMAIN, None)
     assert hit.outcome == Outcome.NOERROR       # everything else honestly
+
+
+def test_lookups_arriving_together_share_one_set_of_sockets(monkeypatch):
+    # opening a socket awaits; without the lock every lookup arriving at once opened its own set (the canary checks start
+    # hundreds together), and only the last set was kept and closed. Socket creation is faked: nothing is opened
+    from Huginn.HuginnEngine import SOCKETS_PER_FAMILY
+    created = []
+
+    class FakeTransport:
+        def get_extra_info(self, what):
+            return FakeSocket()
+
+        def close(self):
+            pass
+
+    class FakeSocket:
+        def setsockopt(self, *args):
+            pass
+
+    async def run():
+        loop = asyncio.get_running_loop()
+
+        async def fake_endpoint(factory, local_addr=None, family=None):
+            await asyncio.sleep(0)      # creating a socket awaits: this is where the others came in
+            created.append(family)
+            return FakeTransport(), None
+        monkeypatch.setattr(loop, "create_datagram_endpoint", fake_endpoint)
+        engine = HuginnEngine(["192.0.2.53"], timeout=1)
+        import socket
+        sets = await asyncio.gather(*(engine._open(socket.AF_INET) for _ in range(50)))
+        return sets
+    sets = asyncio.run(run())
+    assert len(created) == SOCKETS_PER_FAMILY
+    assert all(s is sets[0] for s in sets)
+
+
+def test_a_tcp_answer_to_another_question_is_a_failure():
+    # over TCP the answer must still be about what was asked, with our ID; anything else is not trusted
+    with StubServer() as server:
+        engine = engine_for(server)
+
+        async def wrong_tcp(packet, address):
+            query = dns.message.from_wire(packet)
+            other = dns.message.make_response(dns.message.make_query("other.example.com", "A"))
+            other.id = query.id
+            return other.to_wire()
+
+        engine._tcp_exchange = wrong_tcp
+        assert ask(engine, "big-1.example.com").outcome == Outcome.FAILED

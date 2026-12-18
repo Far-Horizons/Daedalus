@@ -32,13 +32,17 @@ EXPECTED_DEFAULTS = {
     "wildcard_probe_length": 8,
     "resolvers_path": None,         # no list: this machine's DNS servers, no pool
     "per_resolver_rate": 10,
+    "pool_exclude_networks": config_module.CLOUDFLARE_NETWORKS,
+    "pool_unconfirmed_claims": 3,
     "trusted_resolvers": ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"],
     "trusted_rate": 50,
     "pacer_window": 100,
+    "pacer_window_seconds": 10.0,
     "pacer_slow_down_share": 0.20,
     "pacer_speed_up_share": 0.05,
     "pacer_speed_up_step": 0.10,
     "pacer_stall_share": 0.50,
+    "pacer_low_rate_share": 0.10,
     "retry_cooldown": 2.0,
     "canary_in_flight": 200,
     "pool_timeouts_in_a_row": 2,
@@ -396,10 +400,12 @@ def test_per_resolver_rate_below_one_raises(rate):
 
 @pytest.mark.parametrize("settings, message", [
     ({"pacer_window": 0}, "pacer_window"),
+    ({"pacer_window_seconds": 0}, "pacer_window_seconds"),
     ({"pacer_slow_down_share": 1.1}, "is a share"),
     ({"pacer_speed_up_share": -0.1}, "is a share"),
     ({"pacer_stall_share": 1.5}, "is a share"),
     ({"pool_low_share": -0.5}, "is a share"),
+    ({"pacer_low_rate_share": 1.5}, "is a share"),
     ({"pacer_speed_up_step": 0}, "could never recover"),
     ({"pacer_speed_up_step": 1.2}, "is a share"),
     ({"pacer_speed_up_share": 0.3}, "speeding up must take fewer failures"),       # above the slow-down share (0.20)
@@ -427,19 +433,20 @@ def test_tuning_values_at_their_edges_are_accepted(settings):
 
 
 def test_pacer_settings_are_what_the_pacer_takes():
-    config = HuginnConfig(scope=SCOPE, pacer_window=50, pacer_slow_down_share=0.3, pacer_speed_up_share=0.1, pacer_speed_up_step=0.2,
-                          pacer_stall_share=0.6)
-    assert config.pacer_settings() == {"window_size": 50, "slow_down_share": 0.3, "speed_up_share": 0.1, "speed_up_step": 0.2,
-                                       "stall_share": 0.6}
+    config = HuginnConfig(scope=SCOPE, pacer_window=50, pacer_window_seconds=4.0, pacer_slow_down_share=0.3, pacer_speed_up_share=0.1,
+                          pacer_speed_up_step=0.2, pacer_stall_share=0.6)
+    assert config.pacer_settings() == {"window_size": 50, "window_seconds": 4.0, "slow_down_share": 0.3, "speed_up_share": 0.1,
+                                       "speed_up_step": 0.2, "stall_share": 0.6, "low_rate_share": 0.10}
 
 
 def test_the_defaults_are_the_components_own_defaults():
     # the pacer and the pool keep their constants as defaults for use outside a run; a run's defaults must be the same
     from Huginn import HuginnPacer, HuginnResolverPool
     config = HuginnConfig(scope=SCOPE)
-    assert config.pacer_settings() == {"window_size": HuginnPacer.PACE_WINDOW, "slow_down_share": HuginnPacer.SLOW_DOWN_SHARE,
+    assert config.pacer_settings() == {"window_size": HuginnPacer.PACE_WINDOW, "window_seconds": HuginnPacer.WINDOW_SECONDS,
+                                       "slow_down_share": HuginnPacer.SLOW_DOWN_SHARE,
                                        "speed_up_share": HuginnPacer.SPEED_UP_SHARE, "speed_up_step": HuginnPacer.SPEED_UP_STEP,
-                                       "stall_share": HuginnPacer.STALL_SHARE}
+                                       "stall_share": HuginnPacer.STALL_SHARE, "low_rate_share": HuginnPacer.LOW_RATE_SHARE}
     assert (config.canary_in_flight, config.pool_timeouts_in_a_row, config.pool_low_share, config.trusted_min_rate) == \
         (HuginnResolverPool.CANARY_IN_FLIGHT, HuginnResolverPool.TIMEOUTS_IN_A_ROW, HuginnResolverPool.LOW_POOL_SHARE,
          HuginnResolverPool.TRUSTED_MIN_RATE)
@@ -450,3 +457,27 @@ def test_the_defaults_are_the_components_own_defaults():
 def test_bad_output_settings_are_rejected(settings, message):
     with pytest.raises(ValueError, match=message):
         HuginnConfig(scope=SCOPE, **settings)
+
+
+
+# --- the pool's filters (checkpoints Q2 and Q3) ---
+
+def test_the_default_exclusions_are_cloudflares_published_ranges():
+    config = HuginnConfig(scope=SCOPE)
+    assert "162.158.0.0/15" in config.pool_exclude_networks and "2606:4700::/32" in config.pool_exclude_networks
+    assert len(config.pool_exclude_networks) == 22
+
+
+@pytest.mark.parametrize("settings, message", [
+    ({"pool_exclude_networks": "162.158.0.0/15"}, "must be a list"),
+    ({"pool_exclude_networks": ["162.158.0.0/15", "cloudflare"]}, "aren't a network.*cloudflare"),
+    ({"pool_exclude_networks": ["162.158.0.1/15"]}, "aren't a network"),      # host bits set: a typo
+    ({"pool_unconfirmed_claims": 0}, "pool_unconfirmed_claims"),
+])
+def test_bad_pool_filter_settings_are_rejected(settings, message):
+    with pytest.raises(ValueError, match=message):
+        HuginnConfig(scope=SCOPE, **settings)
+
+
+def test_no_exclusions_is_allowed():
+    assert HuginnConfig(scope=SCOPE, pool_exclude_networks=[]).pool_exclude_networks == []

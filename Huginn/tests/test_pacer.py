@@ -1,3 +1,4 @@
+import pytest
 import asyncio
 import time
 from Huginn.HuginnPacer import Pacer, PACE_WINDOW, SLOW_DOWN_SHARE, SPEED_UP_SHARE, SPEED_UP_STEP
@@ -351,3 +352,231 @@ def test_recent_holds_the_last_window_of_lookups_whatever_was_decided():
     pacer.record(True, stale)                   # started before that change: not in the decision window ...
     assert pacer.rate == 25 and pacer.window == []
     assert list(pacer.recent) == [False] * 9 + [True]    # ... but it is a finished lookup, so the dashboard counts it
+
+
+# --- turns and rate changes (checkpoint L2, 2026-12-18) ---
+
+class VirtualClock:
+    """Time that only moves when the test moves it (advance_to), with sleeps that really wait until then. Unlike FakeClock,
+    lookups waiting at the same time stay waiting together, so a rate change can fall inside their waits."""
+
+    def __init__(self, now=100.0):
+        self.now = now
+        self.sleepers = []      # (wake-up time, future)
+
+    def __call__(self):
+        return self.now
+
+    async def sleep(self, seconds):
+        future = asyncio.get_running_loop().create_future()
+        self.sleepers.append((self.now + seconds, future))
+        await future
+
+    async def advance_to(self, until, step=0.01):
+        # moves time forward in small steps, waking every sleeper whose time has come, and lets them run
+        while self.now < until - 1e-9:
+            self.now = round(min(until, self.now + step), 9)
+            for wake_at, future in list(self.sleepers):
+                if wake_at <= self.now + 1e-9 and not future.done():
+                    self.sleepers.remove((wake_at, future))
+                    future.set_result(None)
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+
+def waiting_lookups(pacer, clock, count, change=None, until=10.0):
+    # count lookups wait for turns at the same time; change(pacer) runs at clock 100.05; returns (start time, rate count)
+    async def run():
+        starts = []
+
+        async def lookup():
+            claimed = await pacer.wait_turn()
+            starts.append((round(clock.now, 2), claimed))
+        tasks = [asyncio.ensure_future(lookup()) for _ in range(count)]
+        await asyncio.sleep(0)
+        await clock.advance_to(100.05)
+        if change is not None:
+            change(pacer)
+        await clock.advance_to(100 + until)
+        await asyncio.gather(*tasks)
+        return sorted(starts)
+    return asyncio.run(run())
+
+
+def virtual_pacer(rate, max_rate=100, **settings):
+    clock = VirtualClock()
+    pacer = Pacer(max_rate, 1, report=lambda message: None, clock=clock, sleep=clock.sleep, **settings)
+    pacer.rate = rate
+    return pacer, clock
+
+
+def test_without_a_change_the_turns_keep_their_spacing():
+    pacer, clock = virtual_pacer(rate=1)
+    assert waiting_lookups(pacer, clock, 4) == [(100.0, 0), (101.0, 0), (102.0, 0), (103.0, 0)]
+
+
+def test_a_speed_up_reaches_the_lookups_already_waiting():
+    # at 1/s the waiting lookups hold turns at 101, 102, 103; after the change to 50/s they claim new ones within half a
+    # second (RECHECK_EVERY), spaced 0.02 s apart. Before the fix they kept their old turns: one per second
+    pacer, clock = virtual_pacer(rate=1)
+    starts = waiting_lookups(pacer, clock, 4, change=lambda p: p._change_rate(50, "speeding up", 0.0))
+    assert starts[0] == (100.0, 0)              # started before the change
+    later = [time for time, _ in starts[1:]]
+    assert max(later) <= 100.6 and all(count == 1 for _, count in starts[1:])
+
+
+def test_a_slowdown_reaches_the_lookups_already_waiting():
+    # at 10/s the turns are 0.1 s apart; after halving to 5/s the waiting lookups are spaced 0.2 s apart from the change on
+    pacer, clock = virtual_pacer(rate=10, max_rate=10)
+    starts = waiting_lookups(pacer, clock, 4, change=lambda p: p._change_rate(5, "slowing down", 0.5))
+    times = [time for time, _ in starts]
+    assert times[0] == 100.0
+    gaps = [round(b - a, 2) for a, b in zip(times[1:], times[2:])]
+    assert gaps == [0.2, 0.2] and all(count == 1 for _, count in starts[1:])
+
+
+def test_a_lookup_that_started_before_a_change_still_counts_as_the_old_rate():
+    # the first lookup started at 100.0, before the change: its count is the old one, so record() leaves it out
+    pacer, clock = virtual_pacer(rate=1)
+    starts = waiting_lookups(pacer, clock, 2, change=lambda p: p._change_rate(50, "speeding up", 0.0))
+    pacer.record(False, starts[0][1])
+    assert pacer.window == []
+
+
+# --- decisions by time (checkpoint L2, decision K5) ---
+
+def test_a_decision_comes_after_window_seconds_with_enough_lookups():
+    messages = []
+    pacer, clock = make_pacer(max_rate=50, messages=messages)
+    pacer.rate = 10
+    for _ in range(25):                         # 25 answered lookups over 12.5 s: fewer than 100, but past 10 s
+        pacer.record(True, pacer.rate_changes)
+        clock.now += 0.5
+    assert pacer.rate == 15 and "(0% of the last 21 lookups got no answer)" in messages[-1]
+
+
+def test_no_decision_by_time_with_too_few_lookups():
+    pacer, clock = make_pacer(max_rate=50)
+    pacer.rate = 1
+    for _ in range(19):                         # 19 lookups over 38 s: too few to say anything
+        pacer.record(True, pacer.rate_changes)
+        clock.now += 2
+    assert pacer.rate == 1 and len(pacer.window) == 19
+    pacer.record(True, pacer.rate_changes)      # the 20th decides
+    assert pacer.rate > 1
+
+
+def test_a_full_window_decides_however_little_time_passed():
+    pacer, clock = make_pacer(max_rate=50)
+    pacer.rate = 10
+    feed(pacer, answered=100, unanswered=0)     # 100 lookups at once, no time passing
+    assert pacer.rate == 15
+
+
+def test_decisions_by_time_can_be_turned_off():
+    pacer = Pacer(50, 1, report=lambda message: None, clock=lambda: 0.0, window_seconds=None)
+    clock_value = [0.0]
+    pacer.clock = lambda: clock_value[0]
+    pacer.rate = 10
+    for _ in range(50):
+        pacer.record(True, pacer.rate_changes)
+        clock_value[0] += 1
+    assert pacer.rate == 10
+
+
+def test_the_window_clock_starts_with_its_first_lookup():
+    # time before a window's first lookup doesn't count toward it
+    pacer, clock = make_pacer(max_rate=50)
+    pacer.rate = 10
+    clock.now += 60
+    for _ in range(25):
+        pacer.record(True, pacer.rate_changes)
+        clock.now += 0.1                        # 25 lookups in 2.5 s: not yet 10 s since the first
+    assert pacer.rate == 10
+
+
+def test_the_next_window_starts_its_own_clock_after_a_decision():
+    pacer, clock = make_pacer(max_rate=50)
+    pacer.rate = 10
+    for _ in range(25):                         # the first window: decided by time (10 s with 21 lookups)
+        pacer.record(True, pacer.rate_changes)
+        clock.now += 0.5
+    assert pacer.rate == 15
+    for _ in range(25):                         # the next window: 25 lookups in 2.5 s, far from 10 s since its own start
+        pacer.record(True, pacer.rate_changes)
+        clock.now += 0.1
+    assert pacer.rate == 15
+
+
+# --- what counts, and low rates (checkpoint L3, decisions K2 and K3) ---
+
+def test_a_lookup_that_isnt_judged_is_counted_but_not_decided_on():
+    pacer, clock = make_pacer(max_rate=50)
+    for _ in range(150):
+        pacer.record(False, pacer.rate_changes, judge=False)    # a broken corner of the zone, retried again and again
+    assert (pacer.lookups, pacer.unanswered, pacer.window, pacer.rate) == (150, 150, [], 50)
+    assert list(pacer.recent).count(False) == 100              # the dashboard still sees what's happening
+
+
+@pytest.mark.parametrize("rate, unanswered, expected", [
+    (5, 10, 10),        # 10% of the maximum (50): 10% unanswered speeds up
+    (1, 15, 6),         # at the minimum too: 15% unanswered speeds up (the trusted resolvers sat here for an hour)
+    (5, 25, 2.5),       # 25%: still too many, it slows down
+    (20, 10, 20),       # above 10% of the maximum the careful rule stays: 10% unanswered changes nothing
+    (20, 4, 25),        # ... and 4% speeds up there as before
+])
+def test_low_rates_speed_up_unless_failing(rate, unanswered, expected):
+    pacer, clock = make_pacer(max_rate=50)
+    pacer.rate = rate
+    feed(pacer, answered=100 - unanswered, unanswered=unanswered)
+    assert pacer.rate == expected
+
+
+def test_the_low_rate_share_can_be_set():
+    clock = FakeClock()
+    pacer = Pacer(50, 1, report=lambda message: None, clock=clock, sleep=clock.sleep, low_rate_share=0.5)
+    pacer.rate = 20
+    feed(pacer, answered=90, unanswered=10)
+    assert pacer.rate == 25
+
+
+# --- a fresh start per phase (checkpoint L3, decision K4) ---
+
+def test_a_restart_goes_back_to_the_full_rate_with_a_fresh_window():
+    messages = []
+    pacer, clock = make_pacer(max_rate=50, messages=messages)
+    pacer.rate, pacer.stalled = 1, True
+    pacer.window = [False] * 30
+    changes = pacer.rate_changes
+    pacer.restart()
+    assert (pacer.rate, pacer.window, pacer.stalled, pacer.rate_changes) == (50, [], False, changes + 1)
+    assert pacer.rate_history[-1] == 50 and messages[-1] == "new phase: back to 50 lookups/s"
+
+
+def test_a_restart_at_the_full_rate_changes_nothing_but_the_window():
+    messages = []
+    pacer, clock = make_pacer(max_rate=50, messages=messages)
+    pacer.window = [True] * 30
+    changes = pacer.rate_changes
+    pacer.restart()
+    assert (pacer.rate, pacer.window, pacer.rate_changes, messages) == (50, [], changes, [])
+
+
+# --- the actual rate (checkpoint Q4) ---
+
+def test_the_actual_rate_counts_the_lookups_that_started_over_the_last_seconds():
+    pacer, clock = make_pacer(max_rate=10)
+    start_times(pacer, clock, 50)               # 50 lookups at 10/s: 4.9 seconds
+    assert pacer.actual_rate() == 10
+    clock.now += 2.5                            # half of them are older than 5 seconds now
+    assert 4 <= pacer.actual_rate() <= 6
+    clock.now += 10                             # nothing started for a while
+    assert pacer.actual_rate() == 0 and not pacer.started
+
+
+def test_the_actual_rate_can_be_far_below_the_allowed_rate():
+    pacer, clock = make_pacer(max_rate=300)
+    for _ in range(5):                          # the run only manages one lookup a second
+        start_times(pacer, clock, 1)
+        clock.now += 1
+    assert pacer.rate == 300 and pacer.actual_rate() == 1

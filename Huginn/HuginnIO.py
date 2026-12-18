@@ -86,6 +86,8 @@ def result_to_json(result: ResolverResult) -> dict:
         # real or a wildcard answer, there is no telling
         "unknown_parents": sorted(result.unknown_parents),
         "unverified": [_domain_to_json(d) for d in unverified],
+        # every claim a pool resolver made that the trusted resolvers contradicted (decision P1), by address, then name
+        "liars": [{"server": lie.server, "name": lie.name, "claim": lie.claim} for lie in sorted(result.liars, key=lambda lie: (lie.server, lie.name))],
     }
 
 

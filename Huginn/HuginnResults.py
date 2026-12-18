@@ -46,6 +46,14 @@ class WildcardParent:
     rejected: int   # how many candidates were dropped because of it
     dangling_targets: set[str] = field(default_factory=set)    # a wildcard CNAME into a name that doesn't exist: where it points
 
+@dataclass(frozen=True)
+class Lie:
+    """A pool resolver's claim the trusted resolvers contradicted (decision P1: recorded, to see who lies)."""
+    server: str
+    name: str
+    claim: str      # "exists" or "doesn't exist"
+
+
 @dataclass
 class ResolverResult:
     resolved: list[ResolvedDomain]
@@ -59,6 +67,7 @@ class ResolverResult:
     dangling: list[DanglingDomain] = field(default_factory=list)
     gone: list[str] = field(default_factory=list)   # known names that don't exist (confirmed by the trusted resolvers, when there's a pool)
     unverified: list[ResolvedDomain] = field(default_factory=list)  # generated names with an IP under an unknown parent: real or wildcard, can't tell
+    liars: list[Lie] = field(default_factory=list)  # every claim a pool resolver made that the trusted resolvers contradicted
 
 
 # the exit code a run ends with: 0 when it checked everything, otherwise why it stopped (130 is the usual code for Ctrl-C)

@@ -75,6 +75,7 @@ class HuginnEngine:
         self._addresses: dict[str, tuple] = {}  # server -> (address family, socket address), looked up once
         self._sockets: dict[int, list] = {}     # address family -> its transports
         self._loop = None
+        self._open_lock = None      # one opening at a time (made per event loop, in _open)
         self._in_flight: dict[tuple, _InFlight] = {}
         self.pool = None        # a ResolverPool, when there's a resolver list: it chooses the server and hears how it did
 
@@ -123,8 +124,12 @@ class HuginnEngine:
             # the answer didn't fit in one UDP packet: ask the same server again over TCP, which has no such limit
             try:
                 packet = await asyncio.wait_for(self._tcp_exchange(encode_query(query_id, question), address), self.timeout)
-            except (asyncio.TimeoutError, OSError, asyncio.IncompleteReadError):
+            except asyncio.TimeoutError:
                 return EngineResult(Outcome.TIMEOUT, None, server)
+            except (OSError, asyncio.IncompleteReadError):
+                # refused or cut off: the server answered, just not with DNS. A failure, so a resolver at fault is
+                # dropped at once instead of after two timeouts in a row
+                return EngineResult(Outcome.FAILED, None, server)
             if not matches_question(packet, question) or read_header(packet).query_id != query_id:
                 return EngineResult(Outcome.FAILED, None, server)
         return self._classify(packet, server, name, rtype)
@@ -198,15 +203,21 @@ class HuginnEngine:
             self._sockets = {}
             self._in_flight = {}
             self._loop = loop
-        if family not in self._sockets:
-            local = ("0.0.0.0", 0) if family == socket.AF_INET else ("::", 0)
-            transports = []
-            for index in range(SOCKETS_PER_FAMILY):
-                transport, _ = await loop.create_datagram_endpoint(lambda index=index: _Receiver(self, index), local_addr=local, family=family)
-                # a bigger receive buffer (4 MB): many answers can arrive at once
-                transport.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
-                transports.append(transport)
-            self._sockets[family] = transports
+            self._open_lock = asyncio.Lock()
+        if family in self._sockets:
+            return self._sockets[family]
+        # creating a socket awaits, so without the lock, lookups arriving together (the canary checks start hundreds at
+        # once) would each see no sockets yet and each open their own set, of which only the last is kept and closed
+        async with self._open_lock:
+            if family not in self._sockets:
+                local = ("0.0.0.0", 0) if family == socket.AF_INET else ("::", 0)
+                transports = []
+                for index in range(SOCKETS_PER_FAMILY):
+                    transport, _ = await loop.create_datagram_endpoint(lambda index=index: _Receiver(self, index), local_addr=local, family=family)
+                    # a bigger receive buffer (4 MB): many answers can arrive at once
+                    transport.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+                    transports.append(transport)
+                self._sockets[family] = transports
         return self._sockets[family]
 
     async def close(self) -> None:

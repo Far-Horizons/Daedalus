@@ -12,6 +12,13 @@ import math
 HUGINN_CONFIG = pathlib.Path(__file__).parent / "huginn_config.json"
 MIN_IN_FLIGHT = 20          # the fewest lookups in flight when it's worked out from the rate
 MAX_IN_FLIGHT = 50_000      # and the most: a safety ceiling, so an extreme rate can't start millions of workers
+# Cloudflare's published IPv4 and IPv6 ranges (www.cloudflare.com/ips-v4 and /ips-v6, fetched 2026-12-18), the default for
+# pool_exclude_networks: on canterbury.ac.nz, 93% of the pool resolvers caught lying (2,679 of 2,875) were in them.
+# Refreshed by hand (decision D3)
+CLOUDFLARE_NETWORKS = ["173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+                       "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+                       "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22", "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32",
+                       "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32"]
 
 
 @dataclass # defaults are determined here
@@ -40,19 +47,25 @@ class HuginnConfig:
     # Resolver pool: public DNS resolvers to spread the queries over (see HuginnResolverPool)
     resolvers_path          : str | pathlib.Path | None = None  # a file with one resolver IP per line. None: this machine's DNS servers, no pool
     per_resolver_rate       : int       = 10    # the most lookups per second any one resolver in the pool gets
+    pool_exclude_networks   : list[str] = field(default_factory=lambda: list(CLOUDFLARE_NETWORKS))  # resolvers on the list inside these never enter the pool
+    pool_unconfirmed_claims : int       = 3     # claims that a name exists the trusted resolvers could never confirm, before a pool resolver is dropped
     # Trusted resolvers: only used with a resolver list. Wildcard probes go through them, and every positive from the pool
     # (and every known name the pool says is gone) is asked again through them; their answer is the one that counts.
     # Only unfiltered resolvers: a filtering one (like Quad9's 9.9.9.9) answers NXDOMAIN for names on its blocklists, which
-    # would drop real names and blame honest pool resolvers for lying. Cloudflare's and Google's two addresses each
+    # would drop real names and blame honest pool resolvers for lying. Two addresses each of Cloudflare and Google. Not
+    # Quad9: twice now (9.9.9.9, then the unfiltered 9.9.9.10 / 149.112.112.10) it blocked our whole address for about a
+    # minute at a time during wildcard probing, and slowing down doesn't end such a block
     trusted_resolvers       : list[str] = field(default_factory=lambda: ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"])
     trusted_rate            : int       = 50    # the most lookups per second any one trusted resolver gets
 
     # Advanced tuning: how the run reacts and how it reports. The defaults come from real runs; change them with care
     pacer_window            : int       = 100   # lookups per rate decision (the run's pacer and each trusted resolver's)
+    pacer_window_seconds    : float     = 10.0  # ... or seconds per decision, whichever comes first (with at least 20 lookups)
     pacer_slow_down_share   : float     = 0.20  # this share or more of a window unanswered: halve the rate
     pacer_speed_up_share    : float     = 0.05  # this share or less unanswered: raise the rate
     pacer_speed_up_step     : float     = 0.10  # raise it by this share of the maximum rate
     pacer_stall_share       : float     = 0.50  # this share or more unanswered while already at the minimum rate: the run stops
+    pacer_low_rate_share    : float     = 0.10  # at or below this share of the maximum rate, any window under the slow-down share speeds up
     retry_cooldown          : float     = 2.0   # seconds a failed name (or probe parent) waits before its next try, doubled each time
     canary_in_flight        : int       = 200   # resolvers on the list checked with the canaries at the same time
     pool_timeouts_in_a_row  : int       = 2     # timeouts the trusted resolvers could answer, in a row, that drop a pool resolver
@@ -140,6 +153,20 @@ class HuginnConfig:
         if self.per_resolver_rate < 1:
             raise ValueError(f"per_resolver_rate ({self.per_resolver_rate}) needs to be at least 1 lookup per second")
 
+        if not isinstance(self.pool_exclude_networks, list):
+            raise ValueError(f"pool_exclude_networks ({self.pool_exclude_networks!r}) must be a list of networks like \"162.158.0.0/15\" (empty: none)")
+        not_networks = []
+        for network in self.pool_exclude_networks:
+            try:
+                ipaddress.ip_network(network)
+            except (ValueError, TypeError):
+                not_networks.append(network)
+        if not_networks:
+            raise ValueError(f"pool_exclude_networks contains entries that aren't a network like \"162.158.0.0/15\": {not_networks}")
+
+        if self.pool_unconfirmed_claims < 1:
+            raise ValueError(f"pool_unconfirmed_claims ({self.pool_unconfirmed_claims}) needs to be at least 1")
+
         if not isinstance(self.trusted_resolvers, list) or not self.trusted_resolvers:
             raise ValueError(f"trusted_resolvers ({self.trusted_resolvers!r}) needs to be a list of at least one resolver IP address")
         not_addresses = []
@@ -168,7 +195,9 @@ class HuginnConfig:
         # the advanced tuning settings
         if self.pacer_window < 1:
             raise ValueError(f"pacer_window ({self.pacer_window}) needs to be at least 1 lookup")
-        for name in ("pacer_slow_down_share", "pacer_speed_up_share", "pacer_speed_up_step", "pacer_stall_share", "pool_low_share"):
+        if self.pacer_window_seconds <= 0:
+            raise ValueError(f"pacer_window_seconds ({self.pacer_window_seconds}) needs to be larger than 0 seconds")
+        for name in ("pacer_slow_down_share", "pacer_speed_up_share", "pacer_speed_up_step", "pacer_stall_share", "pacer_low_rate_share", "pool_low_share"):
             value = getattr(self, name)
             if not 0 <= value <= 1:
                 raise ValueError(f"{name} ({value}) is a share: it needs to be between 0 and 1")
@@ -193,8 +222,8 @@ class HuginnConfig:
 
     def pacer_settings(self) -> dict:
         # the pacer thresholds as the Pacer takes them, for the run's pacer and each trusted resolver's
-        return {"window_size": self.pacer_window, "slow_down_share": self.pacer_slow_down_share, "speed_up_share": self.pacer_speed_up_share,
-                "speed_up_step": self.pacer_speed_up_step, "stall_share": self.pacer_stall_share}
+        return {"window_size": self.pacer_window, "window_seconds": self.pacer_window_seconds, "slow_down_share": self.pacer_slow_down_share, "speed_up_share": self.pacer_speed_up_share,
+                "speed_up_step": self.pacer_speed_up_step, "stall_share": self.pacer_stall_share, "low_rate_share": self.pacer_low_rate_share}
 
     def lookups_in_flight(self) -> int:
         # How many lookups may wait for an answer at once. The rate says how many start per second, and in the worst case

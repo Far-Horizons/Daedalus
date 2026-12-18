@@ -1,8 +1,8 @@
 # The provider lists: which service a name points at, and what that service's list says about taking it over.
 # Two lists, kept apart (decision T4): our own curated.json and can-i-take-over-xyz's fingerprints.json (community.json).
 # Both are turned into the same Provider objects; matching a candidate happens per list, so each keeps its own opinion.
-from Charon.CharonIO import chain_hops
-from Charon.CharonResults import (COMMUNITY, CURATED, HTTP, NXDOMAIN, STATUSES, TAKEOVER_KINDS, Candidate, Provider,
+from Charon.CharonNames import first_outside_hop
+from Charon.CharonResults import (COMMUNITY, CURATED, HTTP, NOT_VULNERABLE, NXDOMAIN, STATUSES, TAKEOVER_KINDS, Candidate, Provider,
                                   ProviderMatch)
 import html
 import json
@@ -62,9 +62,13 @@ def _curated_provider(path, index: int, entry) -> Provider:
         if fingerprint is not None:
             _fail(path, where, "an nxdomain service has no page to fingerprint: fingerprint must be null")
         body, status = [], None
+    elif fingerprint is None and entry["status"] == NOT_VULNERABLE:
+        # a service that can't be taken over needs no fingerprint: its status decides, its page is never looked at
+        # (decision A1, for services like Adobe AEM whose unclaimed page isn't known)
+        body, status = [], None
     else:
         if not isinstance(fingerprint, dict) or set(fingerprint) != {"body", "status"}:
-            _fail(path, where, "an http service needs a fingerprint {\"body\": [...], \"status\": code or null}")
+            _fail(path, where, "an http service needs a fingerprint {\"body\": [...], \"status\": code or null}, unless it's not_vulnerable")
         body, status = fingerprint["body"], fingerprint["status"]
         if not isinstance(body, list) or not body or not all(isinstance(text, str) and text for text in body):
             _fail(path, where, "fingerprint body must be a list of at least one text")
@@ -147,14 +151,17 @@ def load_community(path: str | pathlib.Path) -> list[Provider]:
 
 # --- matching a candidate ---
 
-def match(candidate: Candidate, providers: list[Provider]) -> ProviderMatch | None:
-    # the service the candidate points at, according to one list. Every name the CNAME chain leads through is tried,
-    # closest to the candidate first (B1): a service can sit in the middle of a chain. Within a name, the list's order counts.
-    # The candidate's own name is never tried: it's the target's, not a service's
-    hops = chain_hops(candidate.name, candidate.records) or [candidate.target]     # a dangling wildcard has only its target
-    for host in hops:
-        for provider in providers:
-            for pattern in provider.cname_patterns:
-                if host_matches(pattern, host):
-                    return ProviderMatch(provider=provider, host=host, pattern=pattern)
+def match(candidate: Candidate, providers: list[Provider], scope: list[str]) -> ProviderMatch | None:
+    # the service the candidate points at, according to one list: the service of the first name the CNAME chain leads to
+    # outside the target's own names (decision CH1, CharonNames.first_outside_hop). If the list doesn't know that name,
+    # the service is unknown, even if it knows a name further down the chain: those belong to the service itself (on
+    # canterbury.ac.nz, x.azurestaticapps.net led on to Microsoft's own Traffic Manager, and Adobe's AEM to its Fastly).
+    # Within that name, the list's order counts
+    host = first_outside_hop(candidate, scope)
+    if host is None:
+        return None
+    for provider in providers:
+        for pattern in provider.cname_patterns:
+            if host_matches(pattern, host):
+                return ProviderMatch(provider=provider, host=host, pattern=pattern)
     return None

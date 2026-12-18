@@ -348,7 +348,7 @@ def test_the_run_shows_its_phases_events_and_report(tmp_path, recording_display,
     assert lines[-1] == "not_claimable (0): dangling.example.com → gone.example.com [no list knows the service]"     # no next step for not claimable
     assert [section.title for section in sections] == ["Findings", "Checks", "Input"]      # no "!" note without a disagreement
     # one column per list: each list's own verdict, score and service, "-" when it doesn't know the service
-    assert sections[0].header == ("verdict", "score", "name", "target", "curated", "community")
+    assert sections[0].header == ("verdict", "score", "name", "points at", "curated", "community")
     assert sections[0].rows[0] == ("claimable", 100, "cdn.example.com", "x.oldcdn-company.net", "-", "-")
     assert sections[0].rows[1][4:] == ("claimable 80 · AWS S3", "claimable 80 · AWS/S3")
     assert display.infos[-1] == f"Findings written to {tmp_path / 'takeover.json'}"
@@ -403,6 +403,18 @@ def test_only_the_lists_in_use_get_a_column(tmp_path, recording_display, fake_ht
     fake_http.pages["https://files.example.com/"] = (404, S3_PAGE)
     Charon.run(make_config(tmp_path, fingerprint_sources="curated"), lab_input(tmp_path))
     findings = recording_display[0][1].reported[2][0]
-    assert findings.header == ("verdict", "score", "name", "target", "curated")
+    assert findings.header == ("verdict", "score", "name", "points at", "curated")
     assert all(len(row) == len(findings.header) for row in findings.rows)
     assert recording_display[0][1].reported[1][3] == "claimable (80): files.example.com → files.example.com.s3.amazonaws.com [curated: claimable 80, AWS S3]"
+
+
+def test_the_report_shows_the_hop_the_service_was_recognised_on(tmp_path, recording_display, fake_http):
+    # Q5: www -> cdn.adobeaemcloud.com -> adobe-aem.map.fastly.net: the service is Adobe's, so the report says
+    # cdn.adobeaemcloud.com, not the end of the chain inside Adobe's own CDN
+    path = write_huginn_json(tmp_path / "resolved.json",
+                             resolved=[entry("www.example.com", cname("www.example.com", "cdn.adobeaemcloud.com"),
+                                             cname("cdn.adobeaemcloud.com", "adobe-aem.map.fastly.net"), a("adobe-aem.map.fastly.net", "192.0.2.30"))])
+    Charon.run(make_config(tmp_path), path)
+    headline, lines, sections = recording_display[0][1].reported
+    assert lines[1].startswith("not_claimable (0): www.example.com → cdn.adobeaemcloud.com [curated: not claimable 0, Adobe Experience Manager")
+    assert sections[0].rows[0][3] == "cdn.adobeaemcloud.com"

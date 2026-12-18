@@ -57,7 +57,8 @@ def shipped_curated_data():
 def test_the_shipped_curated_list_loads_with_the_planned_services():
     providers = load_curated(SHIPPED.curated_path)
     assert {p.name for p in providers} == {"AWS S3", "AWS Elastic Beanstalk", "Azure App Service", "Azure Cloud Services", "Azure Traffic Manager",
-                                           "GitHub Pages", "Heroku", "Netlify", "Shopify", "Fastly", "Bitbucket", "Ghost", "Surge.sh", "AWS CloudFront"}
+                                           "GitHub Pages", "Heroku", "Netlify", "Shopify", "Fastly", "Bitbucket", "Ghost", "Surge.sh", "AWS CloudFront",
+                                           "Azure Static Web Apps", "Adobe Experience Manager"}
     assert all(p.source == "curated" and p.how_to_claim and p.sources for p in providers)
 
 
@@ -87,7 +88,7 @@ def first(data):
     (lambda d: first(d).update(takeover="dns"), "takeover must be one of"),
     (lambda d: first(d).update(cname_patterns=[]), "cname_patterns"),
     (lambda d: first(d).update(cname_patterns=["s3..amazonaws.com"]), "cname_patterns"),
-    (lambda d: first(d).update(fingerprint=None), "an http service needs a fingerprint"),
+    (lambda d: first(d).update(fingerprint=None), "an http service needs a fingerprint"),       # S3 is vulnerable: it needs one
     (lambda d: first(d).update(fingerprint={"body": [], "status": None}), "fingerprint body"),
     (lambda d: first(d).update(fingerprint={"body": ["x"], "status": 42}), "fingerprint status"),
     (lambda d: first(d).update(fingerprint={"body": ["x"], "status": True}), "fingerprint status"),
@@ -196,27 +197,75 @@ def candidate(name, *chain, kind=Kind.RESOLVES):
     return Candidate(name=name, source="input", kind=kind, records=records, target=hops[-1])
 
 
-def test_the_name_closest_to_the_start_of_the_chain_wins():
-    # shop -> edge.cdn.net -> origin.host.net: a CDN in the middle of the chain is what the name points at first
+SCOPE = ["example.com"]
+
+
+def test_the_first_hop_outside_the_targets_names_is_the_service():
+    # shop -> edge.cdn.net -> origin.host.net: the CDN is what the name points at; the host behind it is the CDN's business
     providers = [provider("Host", "host.net"), provider("CDN", "cdn.net")]
-    found = match(candidate("shop.example.com", "edge.cdn.net", "origin.host.net"), providers)
+    found = match(candidate("shop.example.com", "edge.cdn.net", "origin.host.net"), providers, SCOPE)
     assert (found.provider.name, found.host, found.pattern) == ("CDN", "edge.cdn.net", "cdn.net")
+
+
+def test_a_service_further_down_the_chain_is_not_the_service():
+    # canterbury.ac.nz, 2026-12-18: mta-sts -> witty-ocean-....azurestaticapps.net (the customer's Static Web App, which this
+    # list doesn't know) -> azurestaticapps3.trafficmanager.net (Microsoft's own Traffic Manager). Before CH1 the second hop
+    # matched "Azure Traffic Manager"; the resource a takeover would need is the first one, so the service is unknown
+    curated = load_curated(SHIPPED.curated_path)
+    chain = candidate("mta-sts.example.com", "witty-ocean-0d3105f0f.3.azurestaticapps.net", "azurestaticapps3.trafficmanager.net",
+                      "msha-slice-3-hk1-1.msha-slice-3-hk1-1-ase.p.azurewebsites.net")
+    assert match(chain, [p for p in curated if p.name != "Azure Static Web Apps"], SCOPE) is None
+    # with Azure Static Web Apps in the curated list (checkpoint M2), the first hop is known: not claimable, random names
+    assert match(chain, curated, SCOPE).provider.name == "Azure Static Web Apps"
+    # and www -> cdn.adobeaemcloud.com (Adobe) -> adobe-aem.map.fastly.net (Adobe's Fastly): not Fastly
+    adobe = candidate("www.example.com", "cdn.adobeaemcloud.com", "adobe-aem.map.fastly.net")
+    assert match(adobe, [provider("Fastly", "fastly.net")], SCOPE) is None
+    # with Adobe Experience Manager in the curated list (decision A1), the first hop is known: not claimable
+    assert match(adobe, curated, SCOPE).provider.name == "Adobe Experience Manager"
+
+
+def test_hops_inside_the_targets_own_names_are_passed_over():
+    # shop -> shop.edge.example.com (still the target's) -> shop.provider.net: the provider's name is the first outside
+    chain = candidate("shop.example.com", "shop.edge.example.com", "shop.provider.net")
+    assert match(chain, [provider("Provider", "provider.net")], SCOPE).host == "shop.provider.net"
+    # a second domain of the target's in the scope counts as its own too
+    chain = candidate("shop.example.com", "shop.example-cdn.net", "shop.provider.net")
+    assert match(chain, [provider("Provider", "provider.net"), provider("Own CDN", "example-cdn.net")], ["example.com", "example-cdn.net"]).host == "shop.provider.net"
+
+
+def test_a_chain_that_never_leaves_the_targets_names_has_no_service():
+    assert match(candidate("alias.example.com", "www.example.com"), [provider("Anything", "com")], SCOPE) is None
 
 
 def test_within_one_name_the_list_order_counts():
     providers = [provider("First", "net"), provider("Second", "cdn.net")]
-    assert match(candidate("shop.example.com", "edge.cdn.net"), providers).provider.name == "First"
+    assert match(candidate("shop.example.com", "edge.cdn.net"), providers, SCOPE).provider.name == "First"
 
 
 def test_the_candidates_own_name_is_never_matched():
-    assert match(candidate("shop.cdn.net", "elsewhere.example.org"), [provider("CDN", "cdn.net")]) is None
+    assert match(candidate("shop.cdn.net", "elsewhere.example.org"), [provider("CDN", "cdn.net")], ["cdn.net"]) is None
 
 
 def test_a_dangling_wildcard_is_matched_on_its_target():
     wildcard = Candidate(name="*.dwild.example.com", source="wildcard", kind=Kind.DANGLING_WILDCARD, records=[], target="gone.azurewebsites.net")
-    found = match(wildcard, load_curated(SHIPPED.curated_path))
+    found = match(wildcard, load_curated(SHIPPED.curated_path), SCOPE)
     assert (found.provider.name, found.host) == ("Azure App Service", "gone.azurewebsites.net")
 
 
 def test_no_match_is_none():
-    assert match(candidate("shop.example.com", "x.unknown.net"), [provider("CDN", "cdn.net")]) is None
+    assert match(candidate("shop.example.com", "x.unknown.net"), [provider("CDN", "cdn.net")], SCOPE) is None
+
+
+def test_a_service_that_isnt_vulnerable_needs_no_fingerprint(tmp_path):
+    # decision A1: its status decides, its page is never looked at
+    def no_fingerprint_for_cloudfront(data):
+        next(p for p in data["providers"] if p["name"] == "AWS CloudFront")["fingerprint"] = None
+    [cloudfront] = [p for p in load_curated(write_curated(tmp_path, no_fingerprint_for_cloudfront)) if p.name == "AWS CloudFront"]
+    assert (cloudfront.body_patterns, cloudfront.http_status, cloudfront.status) == ((), None, "not_vulnerable")
+
+
+def test_an_edge_case_service_still_needs_a_fingerprint(tmp_path):
+    def no_fingerprint_for_github(data):
+        next(p for p in data["providers"] if p["name"] == "GitHub Pages")["fingerprint"] = None
+    with pytest.raises(ValueError, match="GitHub Pages.*unless it's not_vulnerable"):
+        load_curated(write_curated(tmp_path, no_fingerprint_for_github))

@@ -54,7 +54,7 @@ def fake_dns(monkeypatch):
     # fake_dns.asked records every (name, record types) that was looked up, wildcard probes included.
     fake = SimpleNamespace(hits={}, wildcards={}, asked=[])
 
-    async def fake_lookup(self, name, rtypes, pacer=None, attempt=0, trusted=False):
+    async def fake_lookup(self, name, rtypes, pacer=None, attempt=0, trusted=False, again=False, unreachable=False):
         fake.asked.append((name, [dns.rdatatype.to_text(rtype) for rtype in rtypes]))
         ip = fake.hits.get(name)
         if ip is None:
@@ -302,7 +302,7 @@ def test_run_writes_the_generated_domains_before_resolving(tmp_path, fake_dns, m
     out = tmp_path / "out.txt"
     file_there = []
 
-    async def checking_lookup(self, name, rtypes, pacer=None, attempt=0, trusted=False):
+    async def checking_lookup(self, name, rtypes, pacer=None, attempt=0, trusted=False, again=False, unreachable=False):
         file_there.append(out.exists() and set(read_output(out)) == API_EXAMPLE_PREPENDED)
         return LookupResult(nxdomain=True, records=[], answered_types=[], failed_types=[])
 
@@ -583,7 +583,7 @@ def test_main_killed_mid_run_writes_what_it_found_and_exits_130(tmp_path, monkey
     fake_dns.hits["dev.example.com"] = "192.0.2.1"
     calls = []
 
-    async def lookup_then_kill(self, name, rtypes, pacer=None, attempt=0, trusted=False):
+    async def lookup_then_kill(self, name, rtypes, pacer=None, attempt=0, trusted=False, again=False, unreachable=False):
         calls.append(name)
         if len(calls) == 3:
             os.kill(os.getpid(), signal.SIGTERM)

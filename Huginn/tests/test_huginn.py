@@ -20,7 +20,7 @@ def fake_dns(monkeypatch):
     # Every name is NXDOMAIN unless a test puts it in fake_dns.hits (name -> IP); fake_dns.asked records the lookups
     fake = SimpleNamespace(hits={}, asked=[])
 
-    async def fake_lookup(self, name, rtypes, pacer=None, attempt=0, trusted=False):
+    async def fake_lookup(self, name, rtypes, pacer=None, attempt=0, trusted=False, again=False, unreachable=False):
         fake.asked.append(name)
         ip = fake.hits.get(name)
         if ip is None:

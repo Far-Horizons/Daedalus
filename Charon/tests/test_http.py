@@ -244,3 +244,34 @@ def test_certificate_problem_ignores_other_errors():
     wrapped = httpx.ConnectError("tls")
     wrapped.__cause__ = ssl.SSLCertVerificationError("certificate verify failed")
     assert certificate_problem(wrapped)
+
+
+# --- generic fingerprints (checkpoint M1, decision CH2) ---
+
+NGINX_404 = "<html><head><title>404 Not Found</title></head><body><center><h1>404 Not Found</h1></center><hr><center>nginx</center></body></html>"
+
+
+def test_an_ordinary_404_page_is_not_recognised_as_a_service():
+    # before CH2: Cargo Collective's fingerprint is "404 Not Found", so nginx's 404 "was" Cargo Collective, vulnerable
+    cargo = provider("Cargo Collective", "404 Not Found", patterns=(), source="community")
+    handler = pages({"https://shop.example.com/": (404, NGINX_404, {})})
+    found = finding()
+    checker(handler, community=[cargo]).run([found])
+    assert "community" not in found.matches
+
+
+def test_a_specific_fingerprint_is_still_recognised_next_to_a_generic_one():
+    cargo = provider("Cargo Collective", "404 Not Found", patterns=(), source="community")
+    handler = pages({"https://shop.example.com/": (404, "<title>404 Not Found</title> There isn't a GitHub Pages site here.", {})})
+    found = finding()
+    checker(handler, community=[cargo, GITHUB]).run([found])
+    assert found.matches["community"].provider.name == "Github"
+
+
+def test_the_shipped_community_list_has_three_generic_page_fingerprints():
+    from Charon.CharonConfig import CharonConfig
+    from Charon.CharonHTTP import is_generic
+    from Charon.CharonProviders import load_community
+    community = load_community(CharonConfig(scope=["example.com"]).community_path)
+    generic = {p.name for p in community if not p.cname_patterns and p.body_patterns and is_generic(p)}
+    assert generic == {"Cargo Collective", "Fly.io", "Unbounce"}
