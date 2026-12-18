@@ -3,11 +3,12 @@ import pathlib
 import pytest
 
 # Which Daedalus file imports which. These tests read the import lines (no module is run), so they guard the
-# boundaries: between the modules (Proteus -> Huginn -> common, never the other way round) and between the
+# boundaries: between the modules (Proteus -> Huginn -> common, never the other way round; Charon -> common, reading
+# Huginn's output only as a file) and between the
 # submodules inside a module. A change that adds an import in the wrong direction fails here.
 
 REPO_ROOT = pathlib.Path(__file__).parent.parent
-PACKAGES = ["common", "Huginn", "Proteus"]     # the Daedalus packages; every .py file in them is a module, e.g. "common.scope"
+PACKAGES = ["common", "Huginn", "Proteus", "Charon"]     # the Daedalus packages; every .py file in them is a module, e.g. "common.scope"
 
 
 def modules_in(package):
@@ -49,13 +50,25 @@ def test_huginn_imports_nothing_from_proteus(module):
     assert {name for name in daedalus_imports(module) if name.startswith("Proteus.")} == set()
 
 
+@pytest.mark.parametrize("module", modules_in("Charon"))
+def test_charon_imports_only_common(module):
+    # Charon reads the resolved.json Huginn and Proteus write, so it never needs their code (decision T2)
+    assert {name for name in daedalus_imports(module) if not name.startswith(("Charon.", "common."))} == set()
+
+
+@pytest.mark.parametrize("module", modules_in("Huginn") + modules_in("Proteus"))
+def test_nothing_imports_charon(module):
+    # Proteus calling Charon is for later (decision T10); until then nothing depends on it
+    assert {name for name in daedalus_imports(module) if name.startswith("Charon.")} == set()
+
+
 @pytest.mark.parametrize("module", modules_in("common"))
 def test_common_imports_nothing_from_the_modules(module):
     # common is shared by every module, so it can't depend on any of them
     assert {name for name in daedalus_imports(module) if not name.startswith("common.")} == set()
 
 
-@pytest.mark.parametrize("module", ["common.console", "common.scope", "Huginn.HuginnResults"])
+@pytest.mark.parametrize("module", ["common.console", "common.scope", "Huginn.HuginnResults", "Charon.CharonResults"])
 def test_building_blocks_import_no_other_daedalus_module(module):
     # these know nothing about the pipeline, so anything can use them
     assert daedalus_imports(module) == set()

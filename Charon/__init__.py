@@ -1,0 +1,1 @@
+"""Charon: judges whether names that point at something abandoned can be claimed (subdomain takeover checks). Run it with `charon` or `python -m Charon` on the resolved.json Huginn or Proteus writes."""

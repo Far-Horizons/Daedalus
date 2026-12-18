@@ -1,0 +1,31 @@
+import argparse
+from Charon.CharonConfig import CharonConfig
+
+# Every flag is named after the CharonConfig setting it belongs to (argparse turns "--output-path" into args.output_path),
+# and none has a default here: None means "not given", so build_config() can tell a real value apart from a flag left out.
+
+NOT_SETTINGS = ("input_path", "cfg_path")   # arguments that aren't settings in CharonConfig
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="charon", description="Charon: judges whether names that point at something abandoned can be claimed (subdomain takeover checks)")
+    parser.add_argument("input_path", metavar="RESOLVED_JSON", help="the resolved.json Huginn or Proteus wrote")
+    parser.add_argument("-c", "--config", dest="cfg_path", metavar="PATH", help="JSON config file to use instead of the default charon_config.json")
+
+    scope = parser.add_argument_group("Scope settings")
+    # nargs="+" takes every following argument that isn't a flag, so RESOLVED_JSON has to come before these flags
+    scope.add_argument("--scope", nargs="+", metavar="DOMAIN", help="in-scope domains, each including everything below it (*.example.com is accepted); required. Put RESOLVED_JSON before this flag")
+    scope.add_argument("--scope-exclude", nargs="+", metavar="DOMAIN", help="out-of-scope domains, each including everything below it, even inside a scope entry")
+
+    output = parser.add_argument_group("Output settings")
+    output.add_argument("--output-path", metavar="PATH", help="JSON file the findings are written to (default Charon/outputs/takeover.json)")
+    output.add_argument("-s", "--silent", action=argparse.BooleanOptionalAction, help="no progress, summary or other information on stderr; errors still show")
+    output.add_argument("--output", choices=["rich", "plain"], help="rich: a live dashboard (default; plain lines anyway when stderr isn't a terminal); plain: lines of text")
+    output.add_argument("-v", "--verbose", action="count", help="with the rich style: -v prints events above the dashboard, -vv even more")
+
+    return parser.parse_args(argv)
+
+
+def build_config(args: argparse.Namespace) -> CharonConfig:
+    overrides = {key: value for key, value in vars(args).items() if key not in NOT_SETTINGS and value is not None}
+    return CharonConfig.from_json(cfg_path=args.cfg_path, override=overrides)

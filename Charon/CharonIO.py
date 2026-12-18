@@ -1,0 +1,110 @@
+# All of Charon's file access: reading the resolved.json Huginn or Proteus writes into candidates, and writing the findings.
+# Charon only knows that file's format (see Huginn's HuginnIO); it imports nothing from Huginn or Proteus.
+from Charon.CharonResults import Candidate, CharonResult, Finding, HuginnInput, Kind, Record, VERDICTS
+from datetime import datetime, timezone
+import json
+import pathlib
+
+# the lists every resolved.json has, and the ones Charon reads candidates from
+EXPECTED_LISTS = ("resolved", "exist_without_ip", "dangling", "wildcards")
+KIND_ORDER = [Kind.DANGLING, Kind.DANGLING_WILDCARD, Kind.RESOLVES]
+
+
+def chain_end(name: str, records: list[Record]) -> str | None:
+    # follows the CNAMEs from name (owner -> value) and returns the last value; None if name has no CNAME
+    aliases = {record.owner: record.value for record in records if record.rtype == "CNAME"}
+    if name not in aliases:
+        return None
+    current = name
+    seen = {name}
+    while current in aliases and aliases[current] not in seen:     # seen: a CNAME loop can't make this run forever
+        current = aliases[current]
+        seen.add(current)
+    return current
+
+
+def _records(entry: dict) -> list[Record]:
+    return [Record(owner=r["owner"], rtype=r["rtype"], value=r["value"]) for r in entry.get("records", [])]
+
+
+def read_huginn_result(path: str | pathlib.Path) -> HuginnInput:
+    # the candidates in a resolved.json (decision T3):
+    #   - `dangling`: names whose CNAME chain ends in a name that doesn't exist
+    #   - `wildcards` with dangling_targets: one candidate per target, named "*.parent"
+    #   - `resolved` and `exist_without_ip`: names with a CNAME chain (which providers they point at is checked later)
+    # `unverified` names are only counted: they may be a wildcard's answer, not a real name
+    try:
+        with open(path, "r") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{path} isn't valid JSON ({error}); Charon reads the resolved.json Huginn or Proteus writes") from None
+    if not isinstance(data, dict) or any(not isinstance(data.get(key), list) for key in EXPECTED_LISTS):
+        raise ValueError(f"{path} doesn't look like the resolved.json Huginn or Proteus writes: it needs the lists {', '.join(EXPECTED_LISTS)}")
+
+    candidates = []
+    for entry in data["dangling"]:
+        candidates.append(Candidate(name=entry["name"], source=entry["source"], kind=Kind.DANGLING, records=_records(entry), target=entry["target"]))
+    for wildcard in data["wildcards"]:
+        for target in wildcard.get("dangling_targets", []):
+            candidates.append(Candidate(name=f"*.{wildcard['name']}", source="wildcard", kind=Kind.DANGLING_WILDCARD, records=[], target=target))
+    for list_name in ("resolved", "exist_without_ip"):
+        for entry in data[list_name]:
+            records = _records(entry)
+            end = chain_end(entry["name"], records)
+            if end is not None:
+                candidates.append(Candidate(name=entry["name"], source=entry["source"], kind=Kind.RESOLVES, records=records, target=end))
+    candidates.sort(key=lambda c: (KIND_ORDER.index(c.kind), c.name, c.target))
+
+    return HuginnInput(path=str(path), candidates=candidates, generated_at=data.get("generated_at"), complete=data.get("complete", True),
+                       stop_reason=data.get("stop_reason"), unverified=len(data.get("unverified", [])))
+
+
+def _sort_key(finding: Finding):
+    # most serious verdict first, then the highest score, then by name; findings not judged yet go last
+    verdict_rank = VERDICTS.index(finding.verdict) if finding.verdict in VERDICTS else len(VERDICTS)
+    score = finding.score if finding.score is not None else -1
+    return verdict_rank, -score, finding.candidate.name, finding.candidate.target
+
+
+def _finding_to_json(finding: Finding) -> dict:
+    candidate = finding.candidate
+    return {
+        "name": candidate.name,
+        "source": candidate.source,
+        "kind": candidate.kind.value,
+        "target": candidate.target,
+        "chain": [{"owner": r.owner, "rtype": r.rtype, "value": r.value} for r in candidate.records],
+        "verdict": finding.verdict,
+        "score": finding.score,
+        "evidence": list(finding.evidence),
+    }
+
+
+def result_to_json(result: CharonResult) -> dict:
+    summary = {"candidates": len(result.findings)}
+    summary.update({verdict: sum(f.verdict == verdict for f in result.findings) for verdict in VERDICTS})
+    return {
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        # what was read, so a finding can be traced back to the Huginn run behind it
+        "input": {
+            "path": result.input.path,
+            "generated_at": result.input.generated_at,
+            "complete": result.input.complete,
+            "stop_reason": result.input.stop_reason,
+            "out_of_scope": result.out_of_scope,
+            "unverified_not_checked": result.input.unverified,
+        },
+        "summary": summary,
+        "findings": [_finding_to_json(f) for f in sorted(result.findings, key=_sort_key)],
+    }
+
+
+def write_result(result: CharonResult, path: str | pathlib.Path | None) -> None:
+    # None means "don't write a file"
+    if path is None:
+        return
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(result_to_json(result), f, indent=2)
+        f.write("\n")
