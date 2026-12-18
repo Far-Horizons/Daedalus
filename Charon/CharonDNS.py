@@ -72,12 +72,14 @@ class DnsChecker:
             domain_status = {NXDOMAIN: UNREGISTERED, EXISTS: REGISTERED, FAILED: FAILED}[answer]
         return DnsCheck(target=target, domain=domain, domain_status=domain_status, own_zone=own_zone)
 
-    async def check_all(self, findings: list[Finding]) -> None:
-        # fills in finding.dns for the dangling candidates; resolves candidates are left to the HTTP checks
-        dangling = [f for f in findings if f.candidate.kind in (Kind.DANGLING, Kind.DANGLING_WILDCARD)]
-        checks = await asyncio.gather(*(self.check(f.candidate) for f in dangling))
-        for finding, check in zip(dangling, checks):
-            finding.dns = check
+    async def check_all(self, findings: list[Finding], on_done=None) -> None:
+        # fills in finding.dns for the dangling candidates; resolves candidates are left to the HTTP checks.
+        # on_done(finding), when given, is called as each one finishes (the display follows the run with it)
+        async def one(finding):
+            finding.dns = await self.check(finding.candidate)
+            if on_done is not None:
+                on_done(finding)
+        await asyncio.gather(*(one(f) for f in findings if f.candidate.kind in (Kind.DANGLING, Kind.DANGLING_WILDCARD)))
 
-    def run(self, findings: list[Finding]) -> None:
-        asyncio.run(self.check_all(findings))
+    def run(self, findings: list[Finding], on_done=None) -> None:
+        asyncio.run(self.check_all(findings, on_done))

@@ -110,13 +110,34 @@ class HttpResult:
     matched: dict[str, str | None] = field(default_factory=dict)   # per provider list: the fingerprint text found, or None
 
 
+@dataclass(frozen=True)
+class Evidence:
+    """One thing seen, and the points it adds to the score (0 when it explains a verdict without counting toward a takeover)."""
+    text: str
+    points: int
+
+
+@dataclass
+class Opinion:
+    """What one provider list's view of the service leads to (decision T4b), or, when no list knows it, DNS alone."""
+    source: str | None              # CURATED, COMMUNITY, or None for a judgement without a known service
+    verdict: str                    # one of VERDICTS, decided by the rules in CharonJudge (decision T8)
+    score: int                      # 0-100: the evidence points added up
+    evidence: list[Evidence]
+    next_step: str                  # how to verify it by hand (decision T7: Charon never claims anything)
+
+
 @dataclass
 class Finding:
     """A candidate with what Charon concluded about it. The checks fill in the rest (checkpoints B to E)."""
     candidate: Candidate
-    verdict: str | None = None      # one of VERDICTS; None until judged
+    verdict: str | None = None      # one of VERDICTS; None until judged. The headline: from verdict_from's opinion
     score: int | None = None        # 0-100, the evidence points added up; None until judged
-    evidence: list[str] = field(default_factory=list)
+    evidence: list[Evidence] = field(default_factory=list)
+    opinions: dict[str, Opinion] = field(default_factory=dict)  # per list that knows the service (checkpoint E)
+    verdict_from: str | None = None     # the list whose opinion is the headline; None when no list knows the service
+    disagreement: bool = False      # both lists know the service and reach different verdicts
+    next_step: str | None = None
     matches: dict[str, ProviderMatch] = field(default_factory=dict)   # per provider list (CURATED / COMMUNITY): the service it points at
     dns: DnsCheck | None = None     # dangling candidates only (checkpoint C)
     http: list[HttpResult] | None = None    # resolves candidates only: https and http (checkpoint D)

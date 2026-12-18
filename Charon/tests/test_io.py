@@ -2,8 +2,8 @@ import json
 import re
 import pytest
 from Charon.CharonIO import chain_end, read_huginn_result, result_to_json, write_result
-from Charon.CharonResults import (CLAIMABLE, EDGE_CASE, NEEDS_REVIEW, NOT_CLAIMABLE, Candidate, CharonResult, Finding,
-                                  HuginnInput, Kind, Record)
+from Charon.CharonResults import (CLAIMABLE, EDGE_CASE, NEEDS_REVIEW, NOT_CLAIMABLE, Candidate, CharonResult, Evidence, Finding,
+                                  HuginnInput, Kind, Opinion, Record)
 from Charon.tests.helpers import a, cname, dangling, entry, huginn_json, wildcard, write_huginn_json
 
 # Every test writes inside tmp_path, so none can ever write into the real Charon/outputs folder.
@@ -109,7 +109,7 @@ def test_a_missing_file_raises(tmp_path):
 
 def finding(name, verdict=None, score=None, kind=Kind.DANGLING):
     candidate = Candidate(name=name, source="input", kind=kind, records=[Record(name, "CNAME", "x.provider.net")], target="x.provider.net")
-    return Finding(candidate=candidate, verdict=verdict, score=score, evidence=["something seen"] if verdict else [])
+    return Finding(candidate=candidate, verdict=verdict, score=score, evidence=[Evidence("something seen", 30)] if verdict else [])
 
 
 def charon_result(findings, out_of_scope=0, no_known_service=0, providers=None):
@@ -119,13 +119,20 @@ def charon_result(findings, out_of_scope=0, no_known_service=0, providers=None):
 
 
 def test_a_finding_is_written_with_its_candidate_and_verdict():
-    [written] = result_to_json(charon_result([finding("shop.example.com", CLAIMABLE, 90)]))["findings"]
+    found = finding("shop.example.com", CLAIMABLE, 90)
+    found.verdict_from, found.next_step = "curated", "Create the bucket."
+    found.opinions["curated"] = Opinion(source="curated", verdict=CLAIMABLE, score=90, evidence=[Evidence("something seen", 30)], next_step="Create the bucket.")
+    [written] = result_to_json(charon_result([found]))["findings"]
     assert written == {"name": "shop.example.com", "source": "input", "kind": "dangling", "target": "x.provider.net",
+                       "verdict": "claimable", "score": 90, "verdict_from": "curated", "disagreement": False, "next_step": "Create the bucket.",
+                       "evidence": [{"text": "something seen", "points": 30}],
+                       "opinions": {"curated": {"verdict": "claimable", "score": 90, "evidence": [{"text": "something seen", "points": 30}],
+                                                "next_step": "Create the bucket."},
+                                    "community": None},
                        "chain": [{"owner": "shop.example.com", "rtype": "CNAME", "value": "x.provider.net"}],
                        "providers": {"curated": None, "community": None},
-                       "dns": None,
-                       "http": None,
-                       "verdict": "claimable", "score": 90, "evidence": ["something seen"]}
+                       "dns": None, "http": None}
+    assert list(written)[:5] == ["name", "source", "kind", "target", "verdict"]     # the headline near the top
 
 
 def test_findings_are_sorted_most_serious_first_then_by_score_then_name():
@@ -176,3 +183,10 @@ def test_chain_hops_lists_every_name_the_chain_leads_through():
     chain = records(("a.example.com", "b.example.com"), ("b.example.com", "c.provider.net"))
     assert chain_hops("a.example.com", chain) == ["b.example.com", "c.provider.net"]
     assert chain_hops("a.example.com", []) == []
+
+
+def test_a_disagreement_is_written():
+    found = finding("cdn.example.com", "edge_case", 60)
+    found.disagreement = True
+    [written] = result_to_json(charon_result([found]))["findings"]
+    assert written["disagreement"] is True

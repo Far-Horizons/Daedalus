@@ -79,14 +79,14 @@ def worm_like_input(tmp_path):
                   entry("alias.example.com", cname("alias.example.com", "www.example.com"), a("www.example.com", "192.0.2.1"))])
 
 
-def test_run_reads_the_candidates_and_writes_them_unjudged(tmp_path):
+def test_run_reads_the_candidates_and_judges_every_one(tmp_path):
     result = Charon.run(make_config(tmp_path, silent=True), worm_like_input(tmp_path))
     assert [(f.candidate.name, f.candidate.kind.value) for f in result.findings] == [
         ("app.dwild.example.com", "dangling"), ("dangling.example.com", "dangling"),
         ("*.dwild.example.com", "dangling_wildcard"), ("docs.example.com", "resolves")]
     written = json.loads((tmp_path / "takeover.json").read_text())
-    assert written["summary"]["candidates"] == 4
-    assert all(f["verdict"] is None and f["score"] is None for f in written["findings"])
+    assert written["summary"] == {"candidates": 4, "claimable": 0, "edge_case": 0, "needs_review": 0, "not_claimable": 4}
+    assert all(f["verdict"] is not None and f["score"] is not None for f in written["findings"])
 
 
 def test_run_tells_what_it_read(tmp_path, capsys):
@@ -256,3 +256,153 @@ def test_the_headers_setting_is_sent(tmp_path, monkeypatch):
     monkeypatch.setattr(Charon, "HTTP_TRANSPORT", httpx.MockTransport(handler))
     Charon.run(make_config(tmp_path, silent=True, headers=["X-Bug-Bounty: researcher-handle"]), worm_like_input(tmp_path))
     assert seen and all(h["x-bug-bounty"] == "researcher-handle" and h["user-agent"] == "Mozilla/5.0 (compatible; Daedalus)" for h in seen)
+
+
+# --- the display ---
+
+class RecordingDisplay:
+    """Stands in for common.display's displays: records what the run tells it."""
+
+    def __init__(self):
+        self.title, self.panels, self.infos, self.events, self.phases, self.ended, self.reported = None, None, [], [], [], 0, None
+
+    def set_title(self, title):
+        self.title = title
+
+    def set_panels(self, panels):
+        self.panels = panels
+
+    def info(self, message):
+        self.infos.append(message)
+
+    def error(self, message):
+        self.infos.append(message)
+
+    def event(self, kind, message, level=1):
+        self.events.append((kind, message, level))
+
+    def start_phase(self, label, progress, describe, note=None):
+        self.phases.append((label, progress, describe))
+
+    def tick(self):
+        pass
+
+    def end_phase(self):
+        self.ended += 1
+
+    def report(self, headline, lines, sections):
+        self.reported = (headline, lines, sections)
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def recording_display(monkeypatch):
+    made = []
+
+    def make(style, verbose, silent):
+        display = RecordingDisplay()
+        made.append(((style, verbose, silent), display))
+        return display
+    monkeypatch.setattr(Charon, "make_display", make)
+    return made
+
+
+# an S3 error page as S3 sends it: the curated list looks for the code, the community list for the message
+S3_PAGE = "<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message><BucketName>files.example.com</BucketName></Error>"
+
+
+def lab_input(tmp_path):
+    # one of each: an unregistered domain, an own-zone target, an S3 name with its unclaimed page
+    return write_huginn_json(tmp_path / "resolved.json",
+                             dangling=[dangling("cdn.example.com", "x.oldcdn-company.net"), dangling("dangling.example.com", "gone.example.com")],
+                             resolved=[entry("files.example.com", cname("files.example.com", "files.example.com.s3.amazonaws.com"),
+                                             a("files.example.com.s3.amazonaws.com", "192.0.2.10"))])
+
+
+def test_the_display_is_made_from_the_output_settings(tmp_path, recording_display):
+    Charon.run(make_config(tmp_path, output="plain", verbose=2, silent=True), worm_like_input(tmp_path))
+    settings, display = recording_display[0]
+    assert settings == ("plain", 2, True) and display.closed
+
+
+def test_the_run_shows_its_phases_events_and_report(tmp_path, recording_display, fake_http):
+    fake_http.pages["https://files.example.com/"] = (404, S3_PAGE)
+    Charon.run(make_config(tmp_path), lab_input(tmp_path))
+    _, display = recording_display[0]
+    assert display.title.startswith("Charon · example.com · 3 candidates · curated ")
+    assert [(label, progress.done, progress.total) for label, progress, _ in display.phases] == [("DNS checks", 2, 2), ("RDAP", 1, 1), ("HTTP checks", 1, 1)]
+    assert display.ended == 3
+    assert display.phases[0][2]().startswith("DNS checks (3 lookups): of 2 dangling targets")
+    assert ("dns", "oldcdn-company.net isn't in DNS: cdn.example.com → x.oldcdn-company.net", 1) in display.events
+    assert ("rdap", "oldcdn-company.net: unregistered, confirmed by the registry", 1) in display.events
+    assert ("http", "files.example.com: AWS S3's unclaimed page (curated list)", 1) in display.events
+    assert ("http", "https://files.example.com/: 404", 2) in display.events
+    assert ("dns", "gone.example.com: nxdomain, own zone", 2) in display.events
+    headline, lines, sections = display.reported
+    assert headline.startswith("done in ") and headline.endswith("3 candidates, 2 claimable, 0 edge cases, 0 to review, 1 not claimable")
+    assert lines[1] == "claimable (100): cdn.example.com → x.oldcdn-company.net [no list knows the service]"
+    assert lines[2].startswith("    next: Register oldcdn-company.net")
+    assert lines[3] == "claimable (80): files.example.com → files.example.com.s3.amazonaws.com [curated: claimable 80, AWS S3; community: claimable 80, AWS/S3]"
+    assert lines[-1] == "not_claimable (0): dangling.example.com → gone.example.com [no list knows the service]"     # no next step for not claimable
+    assert [section.title for section in sections] == ["Findings", "Checks", "Input"]      # no "!" note without a disagreement
+    # one column per list: each list's own verdict, score and service, "-" when it doesn't know the service
+    assert sections[0].header == ("verdict", "score", "name", "target", "curated", "community")
+    assert sections[0].rows[0] == ("claimable", 100, "cdn.example.com", "x.oldcdn-company.net", "-", "-")
+    assert sections[0].rows[1][4:] == ("claimable 80 · AWS S3", "claimable 80 · AWS/S3")
+    assert display.infos[-1] == f"Findings written to {tmp_path / 'takeover.json'}"
+
+
+def test_the_panels_follow_the_run(tmp_path, recording_display, fake_http):
+    fake_http.pages["https://files.example.com/"] = (404, S3_PAGE)
+    Charon.run(make_config(tmp_path), lab_input(tmp_path))
+    _, display = recording_display[0]
+    panels = {panel.title: dict((row[0], row[1]) for row in panel.rows) for panel in display.panels()}
+    assert panels["candidates"] == {"dangling": "2", "dangling wildcards": "0", "on a known service": "1"}
+    assert panels["sent"] == {"DNS lookups": "3", "RDAP requests": "2", "HTTP requests": "2"}
+    assert panels["seen so far"] == {"domains not in DNS": "1", "unclaimed pages": "1"}
+
+
+def test_phases_with_nothing_to_do_are_left_out(tmp_path, recording_display):
+    path = write_huginn_json(tmp_path / "resolved.json", dangling=[dangling("dangling.example.com", "gone.example.com")])
+    Charon.run(make_config(tmp_path), path)
+    assert [label for label, _, _ in recording_display[0][1].phases] == ["DNS checks"]
+
+
+def test_a_disagreement_is_shown_in_the_report(tmp_path, recording_display, fake_http):
+    # Fastly: the curated list says edge case, the community list (which knows Fastly by its page) not vulnerable
+    path = write_huginn_json(tmp_path / "resolved.json",
+                             resolved=[entry("cdn.example.com", cname("cdn.example.com", "x.global.ssl.fastly.net"), a("x.global.ssl.fastly.net", "192.0.2.20"))])
+    fake_http.pages["https://cdn.example.com/"] = (500, "Fastly error: unknown domain: cdn.example.com")
+    result = Charon.run(make_config(tmp_path), path)
+    [found] = result.findings
+    assert (found.verdict, found.verdict_from, found.disagreement) == ("edge_case", "curated", True)
+    assert found.opinions["community"].verdict == "not_claimable"
+    lines = recording_display[0][1].reported[1]
+    assert lines[1] == "edge_case ! (60): cdn.example.com → x.global.ssl.fastly.net [curated: edge case 60, Fastly; community: not claimable 0, Fastly]"
+    assert lines[-1] == "! = the lists disagree; the verdict is the curated list's"
+    sections = recording_display[0][1].reported[2]
+    assert sections[0].title == "Findings (! = the lists disagree; the verdict is the curated list's)"
+    assert sections[0].rows[0] == ("edge_case !", 60, "cdn.example.com", "x.global.ssl.fastly.net", "edge case 60 · Fastly", "not claimable 0 · Fastly")
+
+
+def test_plain_output_on_a_pipe(tmp_path, fake_http, capsys):
+    # capsys isn't a terminal, so the plain style: the info lines, each phase's line, the report lines
+    fake_http.pages["https://files.example.com/"] = (404, S3_PAGE)
+    Charon.run(make_config(tmp_path), lab_input(tmp_path))
+    err = capsys.readouterr().err
+    assert "DNS checks (3 lookups): of 2 dangling targets, 2 still don't exist" in err
+    assert "RDAP (2 requests): of 1 domains DNS calls unregistered, 1 confirmed" in err
+    assert "HTTP checks (2 requests): of 1 names, 1 answered" in err
+    assert "claimable (100): cdn.example.com → x.oldcdn-company.net [no list knows the service]" in err
+    assert err.rstrip().endswith(f"Findings written to {tmp_path / 'takeover.json'}")
+
+
+def test_only_the_lists_in_use_get_a_column(tmp_path, recording_display, fake_http):
+    fake_http.pages["https://files.example.com/"] = (404, S3_PAGE)
+    Charon.run(make_config(tmp_path, fingerprint_sources="curated"), lab_input(tmp_path))
+    findings = recording_display[0][1].reported[2][0]
+    assert findings.header == ("verdict", "score", "name", "target", "curated")
+    assert all(len(row) == len(findings.header) for row in findings.rows)
+    assert recording_display[0][1].reported[1][3] == "claimable (80): files.example.com → files.example.com.s3.amazonaws.com [curated: claimable 80, AWS S3]"

@@ -1,6 +1,7 @@
 # All of Charon's file access: reading the resolved.json Huginn or Proteus writes into candidates, and writing the findings.
 # Charon only knows that file's format (see Huginn's HuginnIO); it imports nothing from Huginn or Proteus.
-from Charon.CharonResults import Candidate, CharonResult, Finding, HttpResult, HuginnInput, Kind, ProviderMatch, Record, VERDICTS
+from Charon.CharonResults import (Candidate, CharonResult, Evidence, Finding, HttpResult, HuginnInput, Kind, Opinion, ProviderMatch,
+                                  Record, VERDICTS)
 from datetime import datetime, timezone
 import dataclasses
 import json
@@ -87,6 +88,16 @@ def _http_to_json(result: HttpResult) -> dict:
             "matched": dict(result.matched)}
 
 
+def _evidence_to_json(evidence: list[Evidence]) -> list[dict]:
+    return [{"text": e.text, "points": e.points} for e in evidence]
+
+
+def _opinion_to_json(opinion: Opinion | None) -> dict | None:
+    if opinion is None:
+        return None
+    return {"verdict": opinion.verdict, "score": opinion.score, "evidence": _evidence_to_json(opinion.evidence), "next_step": opinion.next_step}
+
+
 def _finding_to_json(finding: Finding, sources: list[str]) -> dict:
     candidate = finding.candidate
     return {
@@ -94,16 +105,23 @@ def _finding_to_json(finding: Finding, sources: list[str]) -> dict:
         "source": candidate.source,
         "kind": candidate.kind.value,
         "target": candidate.target,
+        # the headline first (decision T8): from verdict_from's opinion (null: no list knows the service, DNS alone)
+        "verdict": finding.verdict,
+        "score": finding.score,
+        "verdict_from": finding.verdict_from,
+        "disagreement": finding.disagreement,
+        "next_step": finding.next_step,
+        "evidence": _evidence_to_json(finding.evidence),
+        # per provider list used: its own opinion (null: that list knows no service here), kept apart (decision T4b)
+        "opinions": {source: _opinion_to_json(finding.opinions.get(source)) for source in sources},
+        # what the checks found
         "chain": [{"owner": r.owner, "rtype": r.rtype, "value": r.value} for r in candidate.records],
-        # per provider list used: the service it points at (null: that list knows none), kept apart (decision T4b)
+        # per provider list used: the service it points at (null: that list knows none)
         "providers": {source: _match_to_json(finding.matches.get(source)) for source in sources},
-        # dangling candidates only (decision N3): the target rechecked, its registrable domain, and whether that's registered
+        # dangling candidates only (decision N3): the target rechecked, its registrable domain, whether that's registered
         "dns": dataclasses.asdict(finding.dns) if finding.dns is not None else None,
         # resolves candidates only (decision H3): one entry per request, https then http
         "http": [_http_to_json(r) for r in finding.http] if finding.http is not None else None,
-        "verdict": finding.verdict,
-        "score": finding.score,
-        "evidence": list(finding.evidence),
     }
 
 

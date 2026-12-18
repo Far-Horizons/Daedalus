@@ -113,10 +113,15 @@ class HttpChecker:
             self._match(finding, result)
             finding.http.append(result)
 
-    async def check_all(self, findings: list[Finding]) -> None:
-        # resolves candidates only: a dangling name doesn't resolve, so there's no page to ask for
+    async def check_all(self, findings: list[Finding], on_done=None) -> None:
+        # resolves candidates only: a dangling name doesn't resolve, so there's no page to ask for.
+        # on_done(finding), when given, is called as each one finishes
+        async def one(finding):
+            await self.check(finding)
+            if on_done is not None:
+                on_done(finding)
         async with self._client(verify=True) as self.verified, self._client(verify=False) as self.unverified:
-            await asyncio.gather(*(self.check(f) for f in findings if f.candidate.kind == Kind.RESOLVES))
+            await asyncio.gather(*(one(f) for f in findings if f.candidate.kind == Kind.RESOLVES))
 
-    def run(self, findings: list[Finding]) -> None:
-        asyncio.run(self.check_all(findings))
+    def run(self, findings: list[Finding], on_done=None) -> None:
+        asyncio.run(self.check_all(findings, on_done))

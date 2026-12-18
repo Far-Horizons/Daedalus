@@ -39,7 +39,13 @@ class RdapChecker:
             return FAILED
         return {404: RDAP_NOT_FOUND, 200: RDAP_FOUND}.get(response.status_code, FAILED)
 
-    async def check_all(self, findings: list[Finding]) -> None:
+    @staticmethod
+    def domains(findings: list[Finding]) -> list[str]:
+        # the domains to ask about: DNS calls them unregistered. Each once, even when several targets share one
+        return sorted({f.dns.domain for f in findings if f.dns is not None and f.dns.domain_status == UNREGISTERED})
+
+    async def check_all(self, findings: list[Finding], on_done=None) -> None:
+        # on_done(domain, answer), when given, is called as each domain is answered
         checks = [f.dns for f in findings if f.dns is not None and f.dns.domain_status == UNREGISTERED]
         if not checks:
             return      # nothing to confirm: not even the bootstrap file is asked for
@@ -52,7 +58,7 @@ class RdapChecker:
             except (httpx.HTTPError, ValueError):
                 bootstrap = None
             answers = {}
-            for domain in sorted({check.domain for check in checks}):      # each domain once, even when several targets share it
+            for domain in self.domains(findings):
                 base = rdap_base(bootstrap, domain) if bootstrap is not None else None
                 if bootstrap is None:
                     answers[domain] = FAILED
@@ -60,8 +66,10 @@ class RdapChecker:
                     answers[domain] = RDAP_NO_SERVER
                 else:
                     answers[domain] = await self.ask(client, base, domain)
+                if on_done is not None:
+                    on_done(domain, answers[domain])
         for check in checks:
             check.rdap = answers[check.domain]
 
-    def run(self, findings: list[Finding]) -> None:
-        asyncio.run(self.check_all(findings))
+    def run(self, findings: list[Finding], on_done=None) -> None:
+        asyncio.run(self.check_all(findings, on_done))
