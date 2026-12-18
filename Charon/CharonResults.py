@@ -69,8 +69,9 @@ class Provider:
 @dataclass(frozen=True)
 class ProviderMatch:
     provider: Provider
-    host: str       # the name in the CNAME chain that matched
-    pattern: str    # the pattern it matched
+    host: str               # the name in the CNAME chain that matched (by fingerprint: the candidate's name)
+    pattern: str | None     # the pattern it matched (by fingerprint: None)
+    matched_by: str = "cname"   # "cname", or "fingerprint": recognised by its page alone (decision H2), weaker evidence
 
 
 # What the DNS checks (checkpoint C) can say about a lookup
@@ -87,6 +88,26 @@ class DnsCheck:
     domain: str | None          # the target's registrable domain ("oldcdn-company.com"); None if it has none
     domain_status: str | None   # REGISTERED, UNREGISTERED or FAILED; None when there was nothing to ask
     own_zone: bool              # the target is the target's own (same registrable domain as the name, or inside the scope)
+    rdap: str | None = None     # when DNS says unregistered, the registry's answer (checkpoint D): one of RDAP_ANSWERS
+
+
+# The registry's answer through RDAP (decision N1), for a domain DNS calls unregistered
+RDAP_NOT_FOUND = "not_found"    # the registry doesn't know it: unregistered, confirmed
+RDAP_FOUND = "found"            # registered after all (on hold, or in a grace period after expiring)
+RDAP_NO_SERVER = "no_server"    # the domain's registry has no RDAP service
+RDAP_ANSWERS = (RDAP_NOT_FOUND, RDAP_FOUND, RDAP_NO_SERVER, FAILED)
+
+
+@dataclass
+class HttpResult:
+    """One request of the HTTP checks (checkpoint D)."""
+    url: str
+    status: int | None = None           # None when no response came
+    redirect: str | None = None         # the Location of a redirect (recorded, not followed)
+    tls_error: str | None = None        # a certificate problem; the page was then read without checking the certificate
+    error: str | None = None            # why no response came (timeout, refused, ...)
+    body: str = ""                      # the first part of the page, for the fingerprints; not written to the output
+    matched: dict[str, str | None] = field(default_factory=dict)   # per provider list: the fingerprint text found, or None
 
 
 @dataclass
@@ -98,6 +119,7 @@ class Finding:
     evidence: list[str] = field(default_factory=list)
     matches: dict[str, ProviderMatch] = field(default_factory=dict)   # per provider list (CURATED / COMMUNITY): the service it points at
     dns: DnsCheck | None = None     # dangling candidates only (checkpoint C)
+    http: list[HttpResult] | None = None    # resolves candidates only: https and http (checkpoint D)
 
 
 @dataclass

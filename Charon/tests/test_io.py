@@ -124,6 +124,7 @@ def test_a_finding_is_written_with_its_candidate_and_verdict():
                        "chain": [{"owner": "shop.example.com", "rtype": "CNAME", "value": "x.provider.net"}],
                        "providers": {"curated": None, "community": None},
                        "dns": None,
+                       "http": None,
                        "verdict": "claimable", "score": 90, "evidence": ["something seen"]}
 
 
@@ -167,7 +168,7 @@ def test_each_list_used_gets_its_own_opinion_and_an_unused_list_none():
     found.matches["curated"] = ProviderMatch(provider=provider, host="shop.s3.amazonaws.com", pattern="s3.amazonaws.com")
     [written] = result_to_json(charon_result([found], providers={"curated": 14}))["findings"]
     assert written["providers"] == {"curated": {"service": "AWS S3", "status": "vulnerable", "takeover": "http",
-                                                "host": "shop.s3.amazonaws.com", "pattern": "s3.amazonaws.com"}}
+                                                "host": "shop.s3.amazonaws.com", "pattern": "s3.amazonaws.com", "matched_by": "cname"}}
 
 
 def test_chain_hops_lists_every_name_the_chain_leads_through():

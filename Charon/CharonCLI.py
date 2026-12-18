@@ -34,6 +34,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     dns.add_argument("--dns-timeout", type=float, metavar="SECONDS", help="how long one lookup waits for one resolver's answer (default 2.0)")
     dns.add_argument("--dns-concurrency", type=int, metavar="N", help="the most lookups waiting for an answer at the same time (default 10)")
 
+    http = parser.add_argument_group("HTTP checks")
+    http.add_argument("--http-timeout", type=float, metavar="SECONDS", help="how long one request may take (default 10.0)")
+    http.add_argument("--http-concurrency", type=int, metavar="N", help="the most requests waiting for an answer at the same time (default 10)")
+    # action="append": --header can be given more than once, each adds one
+    http.add_argument("--header", dest="headers", action="append", metavar="'NAME: VALUE'", help="an extra header on every request, e.g. a program's research header; can be repeated")
+
     return parser.parse_args(argv)
 
 

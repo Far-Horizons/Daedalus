@@ -2,6 +2,7 @@ import json
 import pathlib
 import subprocess
 import sys
+import httpx
 import pytest
 from Charon import Charon
 from Charon import CharonDNS
@@ -31,6 +32,31 @@ def fake_dns(monkeypatch):
         return fake.answers.get((name, rtype), "nxdomain")
 
     monkeypatch.setattr(CharonDNS, "lookup", fake_lookup)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def fake_http(monkeypatch):
+    # every run here gets an httpx.MockTransport for the HTTP checks and RDAP: no test sends a real request.
+    # `pages`: url -> (status, body); anything else answers 404 with an empty page. `rdap`: domain -> status code
+    # (default 404); the bootstrap file knows .net and .com. `asked` records every URL
+    class FakeHttp:
+        pass
+
+    fake = FakeHttp()
+    fake.pages, fake.rdap, fake.asked = {}, {}, []
+
+    def handler(request):
+        url = str(request.url)
+        fake.asked.append(url)
+        if url == "https://data.iana.org/rdap/dns.json":
+            return httpx.Response(200, json={"services": [[["com", "net"], ["https://rdap.example/"]]]})
+        if url.startswith("https://rdap.example/domain/"):
+            return httpx.Response(fake.rdap.get(url.rsplit("/", 1)[1], 404))
+        status, body = fake.pages.get(url, (404, ""))
+        return httpx.Response(status, text=body)
+
+    monkeypatch.setattr(Charon, "HTTP_TRANSPORT", httpx.MockTransport(handler))
     return fake
 
 
@@ -165,7 +191,8 @@ def test_a_dangling_target_elsewhere_gets_its_domain_checked(tmp_path, fake_dns,
     assert "DNS checks (4 lookups): of 2 dangling targets, 2 still don't exist, 0 exist now, 0 failed; 0 in the target's own zone, " \
            "1 under a domain that seems unregistered" in capsys.readouterr().err
     written = {f["name"]: f["dns"] for f in json.loads((tmp_path / "takeover.json").read_text())["findings"]}
-    assert written["cdn.example.com"] == {"target": "nxdomain", "domain": "oldcdn-company.net", "domain_status": "unregistered", "own_zone": False}
+    assert written["cdn.example.com"] == {"target": "nxdomain", "domain": "oldcdn-company.net", "domain_status": "unregistered", "own_zone": False,
+                                         "rdap": "not_found"}
 
 
 def test_the_dns_settings_are_used(tmp_path, fake_dns):
@@ -173,3 +200,59 @@ def test_the_dns_settings_are_used(tmp_path, fake_dns):
     fake_dns.answers[("x.provider.net", "A")] = "failed"
     Charon.run(make_config(tmp_path, silent=True, resolvers=["192.0.2.1", "192.0.2.2"]), path)
     assert fake_dns.asked == [("x.provider.net", "A", "192.0.2.1"), ("x.provider.net", "A", "192.0.2.2")]
+
+
+# --- RDAP and the HTTP checks in a run ---
+
+def test_a_domain_dns_calls_unregistered_is_confirmed_through_rdap(tmp_path, fake_dns, fake_http, capsys):
+    path = write_huginn_json(tmp_path / "resolved.json", dangling=[dangling("cdn.example.com", "x.oldcdn-company.net"),
+                                                                   dangling("img.example.com", "y.oldcdn-company.net"),
+                                                                   dangling("old.example.com", "z.expired-on-hold.com")])
+    fake_http.rdap["expired-on-hold.com"] = 200
+    result = Charon.run(make_config(tmp_path), path)
+    rdap = {f.candidate.name: f.dns.rdap for f in result.findings}
+    assert rdap == {"cdn.example.com": "not_found", "img.example.com": "not_found", "old.example.com": "found"}
+    # the bootstrap file once, each domain once
+    assert fake_http.asked == ["https://data.iana.org/rdap/dns.json", "https://rdap.example/domain/expired-on-hold.com",
+                               "https://rdap.example/domain/oldcdn-company.net"]
+    assert "RDAP (3 requests): of 3 domains DNS calls unregistered, 2 confirmed, 1 registered after all, 0 without RDAP, 0 failed" in capsys.readouterr().err
+
+
+def test_no_rdap_request_when_nothing_seems_unregistered(tmp_path, fake_http):
+    Charon.run(make_config(tmp_path, silent=True), worm_like_input(tmp_path))
+    assert not [url for url in fake_http.asked if "rdap" in url]
+
+
+def test_a_name_on_a_known_service_gets_its_pages_checked(tmp_path, fake_http, capsys):
+    fake_http.pages["https://docs.example.com/"] = (404, "<h1>404</h1><p>There isn't a GitHub Pages site here.</p>")
+    result = Charon.run(make_config(tmp_path), worm_like_input(tmp_path))
+    docs = next(f for f in result.findings if f.candidate.name == "docs.example.com")
+    assert [(r.url, r.status, r.matched["curated"]) for r in docs.http] == [
+        ("https://docs.example.com/", 404, "There isn't a GitHub Pages site here."), ("http://docs.example.com/", 404, None)]
+    # the community list's GitHub entry has no CNAME patterns: it recognises the page by itself
+    assert (docs.matches["community"].provider.name, docs.matches["community"].matched_by) == ("Github", "fingerprint")
+    assert docs.http[0].matched["community"] == "There isn't a GitHub Pages site here."
+    err = capsys.readouterr().err
+    assert "HTTP checks (2 requests): of 1 names, 1 answered, 0 never did; a fingerprint found: curated 1, community 1 (1 recognised by the page alone)" in err
+    written = next(f for f in json.loads((tmp_path / "takeover.json").read_text())["findings"] if f["name"] == "docs.example.com")
+    assert written["http"][0] == {"url": "https://docs.example.com/", "status": 404, "redirect": None, "tls_error": None, "error": None,
+                                  "matched": {"curated": "There isn't a GitHub Pages site here.", "community": "There isn't a GitHub Pages site here."}}
+    assert written["providers"]["community"]["matched_by"] == "fingerprint"
+
+
+def test_dangling_names_get_no_http_requests(tmp_path, fake_http):
+    result = Charon.run(make_config(tmp_path, silent=True), worm_like_input(tmp_path))
+    assert {url.split("/")[2] for url in fake_http.asked} == {"docs.example.com"}
+    assert all(f.http is None for f in result.findings if f.candidate.name != "docs.example.com")
+
+
+def test_the_headers_setting_is_sent(tmp_path, monkeypatch):
+    seen = []
+
+    def handler(request):
+        seen.append(dict(request.headers))
+        return httpx.Response(404)
+
+    monkeypatch.setattr(Charon, "HTTP_TRANSPORT", httpx.MockTransport(handler))
+    Charon.run(make_config(tmp_path, silent=True, headers=["X-Bug-Bounty: researcher-handle"]), worm_like_input(tmp_path))
+    assert seen and all(h["x-bug-bounty"] == "researcher-handle" and h["user-agent"] == "Mozilla/5.0 (compatible; Daedalus)" for h in seen)

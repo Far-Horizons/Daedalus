@@ -81,3 +81,8 @@ def test_an_unknown_fingerprint_source_flag_is_refused():
 def test_dns_flags_end_up_in_the_config():
     config = config_from(["--dns-timeout", "1.5", "--dns-concurrency", "3", "--resolvers", "192.0.2.1", "192.0.2.2"])
     assert (config.dns_timeout, config.dns_concurrency, config.resolvers) == (1.5, 3, ["192.0.2.1", "192.0.2.2"])
+
+
+def test_http_flags_end_up_in_the_config():
+    config = config_from(["--http-timeout", "3", "--http-concurrency", "2", "--header", "X-A: 1", "--header", "X-B: 2"])
+    assert (config.http_timeout, config.http_concurrency, config.headers) == (3.0, 2, ["X-A: 1", "X-B: 2"])

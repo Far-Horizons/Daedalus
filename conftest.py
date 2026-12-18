@@ -1,5 +1,7 @@
 import ipaddress
+import urllib.request
 import dns.asyncresolver
+import httpx
 import dns.resolver
 import pytest
 from Huginn.HuginnEngine import HuginnEngine
@@ -69,3 +71,42 @@ def no_real_dns(monkeypatch):
 
     monkeypatch.setattr(HuginnEngine, "_send_udp", guarded_send_udp)
     monkeypatch.setattr(HuginnEngine, "_tcp_exchange", guarded_tcp_exchange)
+
+
+def is_this_machine(host: str) -> bool:
+    # an HTTP request may only go to this machine: a loopback address or "localhost"
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+@pytest.fixture(autouse=True)
+def no_real_http(monkeypatch):
+    # runs before every test: an HTTP request that could leave this machine fails loudly instead of being sent.
+    # Charon's HTTP checks and RDAP go through httpx; tests either hand them a stand-in (httpx.MockTransport, which
+    # sends nothing and isn't touched here) or a stub server on 127.0.0.1. Charon's updater uses urllib, refused outright
+    real_async = httpx.AsyncHTTPTransport.handle_async_request
+    real_sync = httpx.HTTPTransport.handle_request
+
+    def refuse():
+        raise AssertionError("a test tried to send a real HTTP request")
+
+    async def guarded_async(self, request):
+        if not is_this_machine(request.url.host):
+            refuse()
+        return await real_async(self, request)
+
+    def guarded_sync(self, request):
+        if not is_this_machine(request.url.host):
+            refuse()
+        return real_sync(self, request)
+
+    def guarded_urlopen(*args, **kwargs):
+        refuse()
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", guarded_async)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", guarded_sync)
+    monkeypatch.setattr(urllib.request, "urlopen", guarded_urlopen)

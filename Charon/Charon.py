@@ -1,13 +1,19 @@
 # Running Charon: `charon RESOLVED_JSON --scope DOMAIN ...`.
 from Charon.CharonConfig import CharonConfig
 from Charon.CharonDNS import DnsChecker
+from Charon.CharonHTTP import HttpChecker
+from Charon.CharonRDAP import RdapChecker
 from Charon.CharonIO import read_huginn_result, write_result
 from Charon.CharonProviders import load_community, load_curated, match
-from Charon.CharonResults import CURATED, EXISTS, FAILED, NXDOMAIN, UNREGISTERED, CharonResult, Finding, Kind
+from Charon.CharonResults import (COMMUNITY, CURATED, EXISTS, FAILED, NXDOMAIN, RDAP_FOUND, RDAP_NO_SERVER, RDAP_NOT_FOUND,
+                                  UNREGISTERED, CharonResult, Finding, Kind)
 from Charon import CharonCLI
 from common.console import Console
 from common.scope import in_scope
 import pathlib
+
+# the HTTP transport the HTTP checks and RDAP use: None is the real network. Only tests set it (to an httpx.MockTransport)
+HTTP_TRANSPORT = None
 
 
 def run(config: CharonConfig, input_path: str | pathlib.Path) -> CharonResult:
@@ -57,7 +63,28 @@ def run(config: CharonConfig, input_path: str | pathlib.Path) -> CharonResult:
                      f"{count(lambda c: c.target == EXISTS)} exist now, {count(lambda c: c.target == FAILED)} failed; "
                      f"{count(lambda c: c.own_zone)} in the target's own zone, {count(lambda c: c.domain_status == UNREGISTERED)} under a domain that seems unregistered")
 
-    # the HTTP checks and the verdicts come in checkpoints D and E; until then every finding is unjudged
+    # RDAP: does the registry confirm what DNS says, that a domain is unregistered? (decision N1)
+    rdap = RdapChecker(config.http_timeout, transport=HTTP_TRANSPORT)
+    rdap.run(findings)
+    confirmed = [f.dns.rdap for f in findings if f.dns is not None and f.dns.rdap is not None]
+    if confirmed:
+        console.info(f"RDAP ({rdap.requests} requests): of {len(confirmed)} domains DNS calls unregistered, {confirmed.count(RDAP_NOT_FOUND)} confirmed, "
+                     f"{confirmed.count(RDAP_FOUND)} registered after all, {confirmed.count(RDAP_NO_SERVER)} without RDAP, {confirmed.count(FAILED)} failed")
+
+    # the HTTP checks for the names that point at a known service (checkpoint D)
+    http = HttpChecker(config.http_timeout, config.http_concurrency, config.header_dict(), config.sources(), lists.get(COMMUNITY, []),
+                       transport=HTTP_TRANSPORT)
+    http.run(findings)
+    pages = [f for f in findings if f.http is not None]
+    if pages:
+        answered = sum(1 for f in pages if any(r.status is not None for r in f.http))
+        found = {source: sum(1 for f in pages if any(r.matched.get(source) for r in f.http)) for source in config.sources()}
+        by_page = sum(1 for f in pages if COMMUNITY in f.matches and f.matches[COMMUNITY].matched_by == "fingerprint")
+        found_text = ", ".join(f"{source} {count}" for source, count in found.items())
+        console.info(f"HTTP checks ({http.requests} requests): of {len(pages)} names, {answered} answered, {len(pages) - answered} never did; "
+                     f"a fingerprint found: {found_text} ({by_page} recognised by the page alone)")
+
+    # the verdicts come in checkpoint E; until then every finding is unjudged
     result = CharonResult(input=huginn_input, findings=findings, out_of_scope=out_of_scope, no_known_service=no_known_service,
                           providers={source: len(providers) for source, providers in lists.items()})
     write_result(result, config.output_path)

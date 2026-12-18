@@ -1,6 +1,6 @@
 # All of Charon's file access: reading the resolved.json Huginn or Proteus writes into candidates, and writing the findings.
 # Charon only knows that file's format (see Huginn's HuginnIO); it imports nothing from Huginn or Proteus.
-from Charon.CharonResults import Candidate, CharonResult, Finding, HuginnInput, Kind, ProviderMatch, Record, VERDICTS
+from Charon.CharonResults import Candidate, CharonResult, Finding, HttpResult, HuginnInput, Kind, ProviderMatch, Record, VERDICTS
 from datetime import datetime, timezone
 import dataclasses
 import json
@@ -77,7 +77,14 @@ def _match_to_json(match: ProviderMatch | None) -> dict | None:
     if match is None:
         return None
     provider = match.provider
-    return {"service": provider.name, "status": provider.status, "takeover": provider.takeover, "host": match.host, "pattern": match.pattern}
+    return {"service": provider.name, "status": provider.status, "takeover": provider.takeover, "host": match.host, "pattern": match.pattern,
+            "matched_by": match.matched_by}
+
+
+def _http_to_json(result: HttpResult) -> dict:
+    # every field but the page itself (decision H3)
+    return {"url": result.url, "status": result.status, "redirect": result.redirect, "tls_error": result.tls_error, "error": result.error,
+            "matched": dict(result.matched)}
 
 
 def _finding_to_json(finding: Finding, sources: list[str]) -> dict:
@@ -92,6 +99,8 @@ def _finding_to_json(finding: Finding, sources: list[str]) -> dict:
         "providers": {source: _match_to_json(finding.matches.get(source)) for source in sources},
         # dangling candidates only (decision N3): the target rechecked, its registrable domain, and whether that's registered
         "dns": dataclasses.asdict(finding.dns) if finding.dns is not None else None,
+        # resolves candidates only (decision H3): one entry per request, https then http
+        "http": [_http_to_json(r) for r in finding.http] if finding.http is not None else None,
         "verdict": finding.verdict,
         "score": finding.score,
         "evidence": list(finding.evidence),

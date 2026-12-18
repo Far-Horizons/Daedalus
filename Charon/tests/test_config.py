@@ -29,6 +29,9 @@ EXPECTED_DEFAULTS = {
     "resolvers": ["1.1.1.1", "8.8.8.8"],
     "dns_timeout": 2.0,
     "dns_concurrency": 10,
+    "http_timeout": 10.0,
+    "http_concurrency": 10,
+    "headers": [],
 }
 
 # scope has no usable default (it's required); the paths are checked separately below
@@ -191,3 +194,25 @@ def test_configs_do_not_share_their_resolver_list():
     first = CharonConfig(scope=SCOPE)
     first.resolvers.append("192.0.2.1")
     assert CharonConfig(scope=SCOPE).resolvers == ["1.1.1.1", "8.8.8.8"]
+
+
+# --- HTTP checks ---
+
+@pytest.mark.parametrize("settings, message", [
+    ({"http_timeout": 0}, "http_timeout"),
+    ({"http_concurrency": 0}, "http_concurrency"),
+    ({"http_concurrency": True}, "http_concurrency"),
+    ({"headers": "X-A: b"}, "must be a list"),
+    ({"headers": ["no colon"]}, "aren't \"Name: value\""),
+    ({"headers": ["Bad Name: x"]}, "aren't \"Name: value\""),
+    ({"headers": ["X-A: b\r\nX-Injected: c"]}, "aren't \"Name: value\""),
+    ({"headers": ["X-A: b\rX-Injected: c"]}, "aren't \"Name: value\""),
+])
+def test_bad_http_settings_are_rejected(settings, message):
+    with pytest.raises(ValueError, match=message):
+        CharonConfig(scope=SCOPE, **settings)
+
+
+def test_headers_become_a_dict_and_a_later_one_wins():
+    config = CharonConfig(scope=SCOPE, headers=["X-Bug-Bounty: me", "User-Agent: research", "X-Bug-Bounty:  again", "X-Empty:"])
+    assert config.header_dict() == {"X-Bug-Bounty": "again", "User-Agent": "research", "X-Empty": ""}
