@@ -26,6 +26,9 @@ EXPECTED_DEFAULTS = {
     "output": "rich",
     "verbose": 0,
     "fingerprint_sources": "both",
+    "resolvers": ["1.1.1.1", "8.8.8.8"],
+    "dns_timeout": 2.0,
+    "dns_concurrency": 10,
 }
 
 # scope has no usable default (it's required); the paths are checked separately below
@@ -162,3 +165,29 @@ def test_a_provider_list_in_use_must_be_a_file(tmp_path, setting):
 
 def test_a_provider_list_that_isnt_used_is_not_checked(tmp_path):
     CharonConfig(scope=SCOPE, fingerprint_sources="curated", community_path=tmp_path / "missing.json")
+
+
+# --- DNS checks ---
+
+@pytest.mark.parametrize("settings, message", [
+    ({"resolvers": []}, "at least one resolver"),
+    ({"resolvers": "1.1.1.1"}, "at least one resolver"),
+    ({"resolvers": ["1.1.1.1", "dns.google"]}, "aren't an IP address: \\['dns.google'\\]"),
+    ({"dns_timeout": 0}, "dns_timeout"),
+    ({"dns_concurrency": 0}, "dns_concurrency"),
+    ({"dns_concurrency": 2.5}, "dns_concurrency"),
+    ({"dns_concurrency": True}, "dns_concurrency"),
+])
+def test_bad_dns_settings_are_rejected(settings, message):
+    with pytest.raises(ValueError, match=message):
+        CharonConfig(scope=SCOPE, **settings)
+
+
+def test_dns_settings_at_their_edges_are_accepted():
+    CharonConfig(scope=SCOPE, resolvers=["2001:db8::53"], dns_timeout=0.1, dns_concurrency=1)
+
+
+def test_configs_do_not_share_their_resolver_list():
+    first = CharonConfig(scope=SCOPE)
+    first.resolvers.append("192.0.2.1")
+    assert CharonConfig(scope=SCOPE).resolvers == ["1.1.1.1", "8.8.8.8"]

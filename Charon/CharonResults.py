@@ -73,6 +73,22 @@ class ProviderMatch:
     pattern: str    # the pattern it matched
 
 
+# What the DNS checks (checkpoint C) can say about a lookup
+EXISTS = "exists"               # the name exists (with or without records of the type asked)
+FAILED = "failed"               # no resolver gave an answer: nothing is known
+REGISTERED = "registered"       # the registrable domain is delegated (it has NS records)
+UNREGISTERED = "unregistered"   # the registrable domain doesn't exist in DNS: probably free to register (RDAP confirms, checkpoint D)
+
+
+@dataclass
+class DnsCheck:
+    """What the DNS checks found for a dangling candidate. resolves candidates get none: their check is HTTP."""
+    target: str                 # NXDOMAIN (still doesn't exist), EXISTS (fixed, or claimed since Huginn's run) or FAILED
+    domain: str | None          # the target's registrable domain ("oldcdn-company.com"); None if it has none
+    domain_status: str | None   # REGISTERED, UNREGISTERED or FAILED; None when there was nothing to ask
+    own_zone: bool              # the target is the target's own (same registrable domain as the name, or inside the scope)
+
+
 @dataclass
 class Finding:
     """A candidate with what Charon concluded about it. The checks fill in the rest (checkpoints B to E)."""
@@ -81,6 +97,7 @@ class Finding:
     score: int | None = None        # 0-100, the evidence points added up; None until judged
     evidence: list[str] = field(default_factory=list)
     matches: dict[str, ProviderMatch] = field(default_factory=dict)   # per provider list (CURATED / COMMUNITY): the service it points at
+    dns: DnsCheck | None = None     # dangling candidates only (checkpoint C)
 
 
 @dataclass

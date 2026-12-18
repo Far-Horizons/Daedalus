@@ -4,6 +4,7 @@ import subprocess
 import sys
 import pytest
 from Charon import Charon
+from Charon import CharonDNS
 from Charon.CharonConfig import CharonConfig
 from Charon.CharonProviders import load_community, load_curated
 from Charon.tests.helpers import a, cname, dangling, entry, wildcard, write_huginn_json
@@ -12,6 +13,25 @@ REPO_ROOT = pathlib.Path(Charon.__file__).parent.parent
 # the shipped lists' sizes; the community list changes when it's updated, so it's read, not written down
 CURATED_SIZE = len(load_curated(CharonConfig(scope=["example.com"]).curated_path))
 COMMUNITY_SIZE = len(load_community(CharonConfig(scope=["example.com"]).community_path))
+
+
+@pytest.fixture(autouse=True)
+def fake_dns(monkeypatch):
+    # every run here gets a stand-in for CharonDNS.lookup: no test sends a real DNS query. Names in `answers` get that
+    # answer ("exists", "failed"); every other name is NXDOMAIN. `asked` records (name, type, resolver)
+    class FakeDns:
+        answers: dict = {}
+        asked: list = []
+
+    fake = FakeDns()
+    fake.answers, fake.asked = {}, []
+
+    async def fake_lookup(name, rtype, resolver_ip, timeout, port=53):
+        fake.asked.append((name, rtype, resolver_ip))
+        return fake.answers.get((name, rtype), "nxdomain")
+
+    monkeypatch.setattr(CharonDNS, "lookup", fake_lookup)
+    return fake
 
 
 def make_config(tmp_path, **settings):
@@ -83,12 +103,15 @@ def test_no_output_path_writes_no_file(tmp_path):
 
 
 def test_python_dash_m_charon_runs_from_the_command_line(tmp_path):
+    # a separate process has no test guard, so its input holds nothing that would be checked: every candidate is outside
+    # the scope. This tests the command line, not the checks
     input_path = worm_like_input(tmp_path)
     output = tmp_path / "out" / "takeover.json"
-    completed = subprocess.run([sys.executable, "-m", "Charon", str(input_path), "--scope", "example.com", "--output-path", str(output), "-s"],
+    completed = subprocess.run([sys.executable, "-m", "Charon", str(input_path), "--scope", "example.org", "--output-path", str(output), "-s"],
                                cwd=REPO_ROOT, capture_output=True, text=True)
     assert completed.returncode == 0, completed.stderr
-    assert json.loads(output.read_text())["summary"]["candidates"] == 4
+    written = json.loads(output.read_text())
+    assert (written["summary"]["candidates"], written["input"]["out_of_scope"]) == (0, 5)
 
 
 def test_a_name_that_resolves_is_only_kept_when_it_points_at_a_known_service(tmp_path):
@@ -118,3 +141,35 @@ def test_only_the_chosen_list_is_used(tmp_path):
     result = Charon.run(make_config(tmp_path, silent=True, fingerprint_sources="community"), worm_like_input(tmp_path))
     assert "docs.example.com" not in [f.candidate.name for f in result.findings]     # only the curated list knows github.io by name
     assert result.providers == {"community": COMMUNITY_SIZE}
+
+
+# --- the DNS checks in a run ---
+
+def test_only_dangling_candidates_get_dns_checks(tmp_path, fake_dns):
+    result = Charon.run(make_config(tmp_path, silent=True), worm_like_input(tmp_path))
+    checked = {f.candidate.name: f.dns for f in result.findings}
+    assert checked["docs.example.com"] is None
+    assert checked["dangling.example.com"].target == "nxdomain" and checked["dangling.example.com"].own_zone
+    assert checked["*.dwild.example.com"].own_zone
+    assert {name for name, rtype, _ in fake_dns.asked} == {"gone.example.com", "nothing.example.com"}     # own zone: no domain lookup
+
+
+def test_a_dangling_target_elsewhere_gets_its_domain_checked(tmp_path, fake_dns, capsys):
+    path = write_huginn_json(tmp_path / "resolved.json", dangling=[dangling("cdn.example.com", "x.oldcdn-company.net"),
+                                                                   dangling("app.example.com", "app.azurewebsites.net")])
+    fake_dns.answers[("azurewebsites.net", "NS")] = "exists"
+    result = Charon.run(make_config(tmp_path), path)
+    checks = {f.candidate.name: f.dns for f in result.findings}
+    assert (checks["cdn.example.com"].domain, checks["cdn.example.com"].domain_status) == ("oldcdn-company.net", "unregistered")
+    assert (checks["app.example.com"].domain, checks["app.example.com"].domain_status) == ("azurewebsites.net", "registered")
+    assert "DNS checks (4 lookups): of 2 dangling targets, 2 still don't exist, 0 exist now, 0 failed; 0 in the target's own zone, " \
+           "1 under a domain that seems unregistered" in capsys.readouterr().err
+    written = {f["name"]: f["dns"] for f in json.loads((tmp_path / "takeover.json").read_text())["findings"]}
+    assert written["cdn.example.com"] == {"target": "nxdomain", "domain": "oldcdn-company.net", "domain_status": "unregistered", "own_zone": False}
+
+
+def test_the_dns_settings_are_used(tmp_path, fake_dns):
+    path = write_huginn_json(tmp_path / "resolved.json", dangling=[dangling("cdn.example.com", "x.provider.net")])
+    fake_dns.answers[("x.provider.net", "A")] = "failed"
+    Charon.run(make_config(tmp_path, silent=True, resolvers=["192.0.2.1", "192.0.2.2"]), path)
+    assert fake_dns.asked == [("x.provider.net", "A", "192.0.2.1"), ("x.provider.net", "A", "192.0.2.2")]

@@ -2,6 +2,7 @@
 # Charon only knows that file's format (see Huginn's HuginnIO); it imports nothing from Huginn or Proteus.
 from Charon.CharonResults import Candidate, CharonResult, Finding, HuginnInput, Kind, ProviderMatch, Record, VERDICTS
 from datetime import datetime, timezone
+import dataclasses
 import json
 import pathlib
 
@@ -89,6 +90,8 @@ def _finding_to_json(finding: Finding, sources: list[str]) -> dict:
         "chain": [{"owner": r.owner, "rtype": r.rtype, "value": r.value} for r in candidate.records],
         # per provider list used: the service it points at (null: that list knows none), kept apart (decision T4b)
         "providers": {source: _match_to_json(finding.matches.get(source)) for source in sources},
+        # dangling candidates only (decision N3): the target rechecked, its registrable domain, and whether that's registered
+        "dns": dataclasses.asdict(finding.dns) if finding.dns is not None else None,
         "verdict": finding.verdict,
         "score": finding.score,
         "evidence": list(finding.evidence),

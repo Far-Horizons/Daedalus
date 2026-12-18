@@ -1,8 +1,9 @@
 # Running Charon: `charon RESOLVED_JSON --scope DOMAIN ...`.
 from Charon.CharonConfig import CharonConfig
+from Charon.CharonDNS import DnsChecker
 from Charon.CharonIO import read_huginn_result, write_result
 from Charon.CharonProviders import load_community, load_curated, match
-from Charon.CharonResults import CURATED, CharonResult, Finding, Kind
+from Charon.CharonResults import CURATED, EXISTS, FAILED, NXDOMAIN, UNREGISTERED, CharonResult, Finding, Kind
 from Charon import CharonCLI
 from common.console import Console
 from common.scope import in_scope
@@ -45,7 +46,18 @@ def run(config: CharonConfig, input_path: str | pathlib.Path) -> CharonResult:
     console.info(f"{len(findings)} candidates: {counts[Kind.DANGLING]} dangling, {counts[Kind.DANGLING_WILDCARD]} dangling wildcards, "
                  f"{counts[Kind.RESOLVES]} pointing at a known service; {known} matched a service (services listed: {list_sizes})")
 
-    # the checks and the verdicts come in checkpoints C to E; until then every finding is unjudged
+    # the DNS checks for the dangling candidates (checkpoint C)
+    checker = DnsChecker(config.resolvers, config.dns_timeout, config.dns_concurrency, config.scope)
+    checker.run(findings)
+    checked = [f.dns for f in findings if f.dns is not None]
+    if checked:
+        def count(test):
+            return sum(1 for check in checked if test(check))
+        console.info(f"DNS checks ({checker.lookups} lookups): of {len(checked)} dangling targets, {count(lambda c: c.target == NXDOMAIN)} still don't exist, "
+                     f"{count(lambda c: c.target == EXISTS)} exist now, {count(lambda c: c.target == FAILED)} failed; "
+                     f"{count(lambda c: c.own_zone)} in the target's own zone, {count(lambda c: c.domain_status == UNREGISTERED)} under a domain that seems unregistered")
+
+    # the HTTP checks and the verdicts come in checkpoints D and E; until then every finding is unjudged
     result = CharonResult(input=huginn_input, findings=findings, out_of_scope=out_of_scope, no_known_service=no_known_service,
                           providers={source: len(providers) for source, providers in lists.items()})
     write_result(result, config.output_path)

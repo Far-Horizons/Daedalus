@@ -123,6 +123,7 @@ def test_a_finding_is_written_with_its_candidate_and_verdict():
     assert written == {"name": "shop.example.com", "source": "input", "kind": "dangling", "target": "x.provider.net",
                        "chain": [{"owner": "shop.example.com", "rtype": "CNAME", "value": "x.provider.net"}],
                        "providers": {"curated": None, "community": None},
+                       "dns": None,
                        "verdict": "claimable", "score": 90, "evidence": ["something seen"]}
 
 

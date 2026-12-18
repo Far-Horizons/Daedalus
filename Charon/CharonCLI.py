@@ -28,6 +28,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     providers.add_argument("--community-path", metavar="PATH", help="the pinned copy of can-i-take-over-xyz's list (default Charon/providers/community.json)")
     providers.add_argument("--fingerprint-sources", choices=["curated", "community", "both"], help="which provider lists to use; each keeps its own opinion (default both)")
 
+    dns = parser.add_argument_group("DNS checks")
+    # nargs="+" takes every following argument that isn't a flag, so RESOLVED_JSON has to come before this flag
+    dns.add_argument("--resolvers", nargs="+", metavar="IP", help="DNS resolvers for the checks, tried in order until one answers (default 1.1.1.1 8.8.8.8)")
+    dns.add_argument("--dns-timeout", type=float, metavar="SECONDS", help="how long one lookup waits for one resolver's answer (default 2.0)")
+    dns.add_argument("--dns-concurrency", type=int, metavar="N", help="the most lookups waiting for an answer at the same time (default 10)")
+
     return parser.parse_args(argv)
 
 

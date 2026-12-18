@@ -76,3 +76,8 @@ def test_provider_list_flags_end_up_in_the_config(tmp_path):
 def test_an_unknown_fingerprint_source_flag_is_refused():
     with pytest.raises(SystemExit):
         parse_args(["resolved.json", "--fingerprint-sources", "ours"])
+
+
+def test_dns_flags_end_up_in_the_config():
+    config = config_from(["--dns-timeout", "1.5", "--dns-concurrency", "3", "--resolvers", "192.0.2.1", "192.0.2.2"])
+    assert (config.dns_timeout, config.dns_concurrency, config.resolvers) == (1.5, 3, ["192.0.2.1", "192.0.2.2"])

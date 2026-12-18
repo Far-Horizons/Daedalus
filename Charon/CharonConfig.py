@@ -1,7 +1,8 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from Charon.CharonResults import COMMUNITY, CURATED
 from common.display import check_output_settings
 from common.scope_settings import clean_scope_entries, check_exclusions
+import ipaddress
 import json
 import pathlib
 
@@ -27,6 +28,11 @@ class CharonConfig:
     curated_path        : str | pathlib.Path = PROVIDERS_FOLDER / "curated.json"     # our own list
     community_path      : str | pathlib.Path = PROVIDERS_FOLDER / "community.json"   # the pinned copy of can-i-take-over-xyz's list
     fingerprint_sources : str = BOTH     # which lists to use: "curated", "community" or "both" (kept apart either way)
+
+    # DNS checks (decision T6): rechecking dangling targets and asking whether their domain is registered
+    resolvers       : list[str] = field(default_factory=lambda: ["1.1.1.1", "8.8.8.8"])  # tried in order until one answers
+    dns_timeout     : float = 2.0   # how long one lookup waits for an answer from one resolver
+    dns_concurrency : int = 10      # the most lookups waiting for an answer at the same time
 
     def __post_init__(self):
         self.enforce_consistency()
@@ -60,6 +66,21 @@ class CharonConfig:
             raise ValueError(f"output_path ({self.output_path!r}) is a directory, this output should be a file")
 
         check_output_settings(self)
+
+        if not isinstance(self.resolvers, list) or not self.resolvers:
+            raise ValueError(f"resolvers ({self.resolvers!r}) needs to be a list of at least one resolver IP address")
+        not_addresses = []
+        for address in self.resolvers:
+            try:
+                ipaddress.ip_address(address)
+            except (ValueError, TypeError):
+                not_addresses.append(address)
+        if not_addresses:
+            raise ValueError(f"resolvers ({self.resolvers}) contains entries that aren't an IP address: {not_addresses}")
+        if self.dns_timeout <= 0:
+            raise ValueError(f"dns_timeout ({self.dns_timeout}) needs to be larger than 0 seconds")
+        if isinstance(self.dns_concurrency, bool) or not isinstance(self.dns_concurrency, int) or self.dns_concurrency < 1:
+            raise ValueError(f"dns_concurrency ({self.dns_concurrency!r}) needs to be a whole number of at least 1")
 
         if self.fingerprint_sources not in FINGERPRINT_SOURCES:
             raise ValueError(f"fingerprint_sources ({self.fingerprint_sources!r}) needs to be one of {list(FINGERPRINT_SOURCES)}")
