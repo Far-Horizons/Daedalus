@@ -25,10 +25,11 @@ EXPECTED_DEFAULTS = {
     "silent": False,
     "output": "rich",
     "verbose": 0,
+    "fingerprint_sources": "both",
 }
 
-# scope has no usable default (it's required), and output_path is checked separately below
-NO_PLAIN_DEFAULT = {"scope", "output_path"}
+# scope has no usable default (it's required); the paths are checked separately below
+NO_PLAIN_DEFAULT = {"scope", "output_path", "curated_path", "community_path"}
 
 
 @pytest.mark.parametrize("setting, expected", EXPECTED_DEFAULTS.items())
@@ -132,3 +133,32 @@ def test_missing_default_json_falls_back_to_defaults():
 def test_shipped_default_json_gives_a_valid_config(monkeypatch):
     monkeypatch.setattr(config_module, "CHARON_CONFIG", pathlib.Path(config_module.__file__).parent / "charon_config.json")
     assert CharonConfig.from_json(override={"scope": SCOPE}).scope == SCOPE
+
+
+# --- provider lists ---
+
+def test_the_default_provider_lists_are_the_shipped_files():
+    config = CharonConfig(scope=SCOPE)
+    for path, name in ((config.curated_path, "curated.json"), (config.community_path, "community.json")):
+        path = pathlib.Path(path)
+        assert path.is_absolute() and path.name == name and path.parent.name == "providers" and path.is_file()
+
+
+@pytest.mark.parametrize("value, expected", [("both", ["curated", "community"]), ("curated", ["curated"]), ("community", ["community"])])
+def test_fingerprint_sources_says_which_lists_are_used(value, expected):
+    assert CharonConfig(scope=SCOPE, fingerprint_sources=value).sources() == expected
+
+
+def test_an_unknown_fingerprint_source_is_rejected():
+    with pytest.raises(ValueError, match="fingerprint_sources"):
+        CharonConfig(scope=SCOPE, fingerprint_sources="ours")
+
+
+@pytest.mark.parametrize("setting", ["curated_path", "community_path"])
+def test_a_provider_list_in_use_must_be_a_file(tmp_path, setting):
+    with pytest.raises(ValueError, match=f"{setting}.*is not a file"):
+        CharonConfig(scope=SCOPE, **{setting: tmp_path / "missing.json"})
+
+
+def test_a_provider_list_that_isnt_used_is_not_checked(tmp_path):
+    CharonConfig(scope=SCOPE, fingerprint_sources="curated", community_path=tmp_path / "missing.json")

@@ -1,6 +1,6 @@
 # All of Charon's file access: reading the resolved.json Huginn or Proteus writes into candidates, and writing the findings.
 # Charon only knows that file's format (see Huginn's HuginnIO); it imports nothing from Huginn or Proteus.
-from Charon.CharonResults import Candidate, CharonResult, Finding, HuginnInput, Kind, Record, VERDICTS
+from Charon.CharonResults import Candidate, CharonResult, Finding, HuginnInput, Kind, ProviderMatch, Record, VERDICTS
 from datetime import datetime, timezone
 import json
 import pathlib
@@ -10,17 +10,23 @@ EXPECTED_LISTS = ("resolved", "exist_without_ip", "dangling", "wildcards")
 KIND_ORDER = [Kind.DANGLING, Kind.DANGLING_WILDCARD, Kind.RESOLVES]
 
 
-def chain_end(name: str, records: list[Record]) -> str | None:
-    # follows the CNAMEs from name (owner -> value) and returns the last value; None if name has no CNAME
+def chain_hops(name: str, records: list[Record]) -> list[str]:
+    # the names the CNAMEs lead through from name (owner -> value), in order; empty if name has no CNAME
     aliases = {record.owner: record.value for record in records if record.rtype == "CNAME"}
-    if name not in aliases:
-        return None
+    hops = []
     current = name
     seen = {name}
     while current in aliases and aliases[current] not in seen:     # seen: a CNAME loop can't make this run forever
         current = aliases[current]
         seen.add(current)
-    return current
+        hops.append(current)
+    return hops
+
+
+def chain_end(name: str, records: list[Record]) -> str | None:
+    # the last name the CNAMEs lead to; None if name has no CNAME
+    hops = chain_hops(name, records)
+    return hops[-1] if hops else None
 
 
 def _records(entry: dict) -> list[Record]:
@@ -66,7 +72,14 @@ def _sort_key(finding: Finding):
     return verdict_rank, -score, finding.candidate.name, finding.candidate.target
 
 
-def _finding_to_json(finding: Finding) -> dict:
+def _match_to_json(match: ProviderMatch | None) -> dict | None:
+    if match is None:
+        return None
+    provider = match.provider
+    return {"service": provider.name, "status": provider.status, "takeover": provider.takeover, "host": match.host, "pattern": match.pattern}
+
+
+def _finding_to_json(finding: Finding, sources: list[str]) -> dict:
     candidate = finding.candidate
     return {
         "name": candidate.name,
@@ -74,6 +87,8 @@ def _finding_to_json(finding: Finding) -> dict:
         "kind": candidate.kind.value,
         "target": candidate.target,
         "chain": [{"owner": r.owner, "rtype": r.rtype, "value": r.value} for r in candidate.records],
+        # per provider list used: the service it points at (null: that list knows none), kept apart (decision T4b)
+        "providers": {source: _match_to_json(finding.matches.get(source)) for source in sources},
         "verdict": finding.verdict,
         "score": finding.score,
         "evidence": list(finding.evidence),
@@ -92,10 +107,13 @@ def result_to_json(result: CharonResult) -> dict:
             "complete": result.input.complete,
             "stop_reason": result.input.stop_reason,
             "out_of_scope": result.out_of_scope,
+            "no_known_service": result.no_known_service,
             "unverified_not_checked": result.input.unverified,
         },
+        # the provider lists used, and how many services each has
+        "providers": dict(result.providers),
         "summary": summary,
-        "findings": [_finding_to_json(f) for f in sorted(result.findings, key=_sort_key)],
+        "findings": [_finding_to_json(f, list(result.providers)) for f in sorted(result.findings, key=_sort_key)],
     }
 
 

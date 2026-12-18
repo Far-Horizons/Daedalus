@@ -23,6 +23,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     output.add_argument("--output", choices=["rich", "plain"], help="rich: a live dashboard (default; plain lines anyway when stderr isn't a terminal); plain: lines of text")
     output.add_argument("-v", "--verbose", action="count", help="with the rich style: -v prints events above the dashboard, -vv even more")
 
+    providers = parser.add_argument_group("Provider lists")
+    providers.add_argument("--curated-path", metavar="PATH", help="our own provider list (default Charon/providers/curated.json)")
+    providers.add_argument("--community-path", metavar="PATH", help="the pinned copy of can-i-take-over-xyz's list (default Charon/providers/community.json)")
+    providers.add_argument("--fingerprint-sources", choices=["curated", "community", "both"], help="which provider lists to use; each keeps its own opinion (default both)")
+
     return parser.parse_args(argv)
 
 

@@ -2,6 +2,7 @@
 # Plain data, no logic, so every other part of Charon can use it.
 from dataclasses import dataclass, field
 from enum import Enum
+import re
 
 
 class Kind(Enum):
@@ -16,6 +17,18 @@ EDGE_CASE = "edge_case"
 NEEDS_REVIEW = "needs_review"
 NOT_CLAIMABLE = "not_claimable"
 VERDICTS = (CLAIMABLE, EDGE_CASE, NEEDS_REVIEW, NOT_CLAIMABLE)
+
+
+# The two provider lists (decision T4) and what they say about a service
+CURATED = "curated"         # our own list, Charon/providers/curated.json
+COMMUNITY = "community"     # can-i-take-over-xyz's list, Charon/providers/community.json
+SOURCES = (CURATED, COMMUNITY)
+VULNERABLE = "vulnerable"
+NOT_VULNERABLE = "not_vulnerable"
+STATUSES = (VULNERABLE, "edge_case", NOT_VULNERABLE)    # "edge_case": possible, but only in some setups
+HTTP = "http"           # the target still resolves; the service's page shows whether the name is unclaimed
+NXDOMAIN = "nxdomain"   # the name disappears with the resource; whoever creates one with that name gets it
+TAKEOVER_KINDS = (HTTP, NXDOMAIN)
 
 
 @dataclass(frozen=True)
@@ -39,6 +52,27 @@ class Candidate:
         return self.name.removeprefix("*.")
 
 
+@dataclass(frozen=True)
+class Provider:
+    """A service as one of the provider lists describes it."""
+    name: str
+    source: str                     # CURATED or COMMUNITY
+    cname_patterns: tuple[str, ...] # e.g. "s3.*.amazonaws.com": `*` stands for any part of one label (empty: never matched by name)
+    takeover: str                   # HTTP or NXDOMAIN
+    status: str                     # one of STATUSES
+    body_patterns: tuple[re.Pattern, ...]   # the fingerprint: any one found in the page body counts
+    http_status: int | None         # the fingerprint's status code, when it has one
+    how_to_claim: str | None        # becomes the finding's next step (the community list has none)
+    sources: tuple[str, ...]        # links that back the entry up
+
+
+@dataclass(frozen=True)
+class ProviderMatch:
+    provider: Provider
+    host: str       # the name in the CNAME chain that matched
+    pattern: str    # the pattern it matched
+
+
 @dataclass
 class Finding:
     """A candidate with what Charon concluded about it. The checks fill in the rest (checkpoints B to E)."""
@@ -46,6 +80,7 @@ class Finding:
     verdict: str | None = None      # one of VERDICTS; None until judged
     score: int | None = None        # 0-100, the evidence points added up; None until judged
     evidence: list[str] = field(default_factory=list)
+    matches: dict[str, ProviderMatch] = field(default_factory=dict)   # per provider list (CURATED / COMMUNITY): the service it points at
 
 
 @dataclass
@@ -64,3 +99,5 @@ class CharonResult:
     input: HuginnInput
     findings: list[Finding]
     out_of_scope: int = 0       # candidates dropped because their name is outside the scope
+    no_known_service: int = 0   # names with a CNAME chain that points at no service either list knows: not checked
+    providers: dict[str, int] = field(default_factory=dict)    # per provider list used: how many services it has

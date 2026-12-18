@@ -1,7 +1,8 @@
 # Running Charon: `charon RESOLVED_JSON --scope DOMAIN ...`.
 from Charon.CharonConfig import CharonConfig
 from Charon.CharonIO import read_huginn_result, write_result
-from Charon.CharonResults import CharonResult, Finding, Kind
+from Charon.CharonProviders import load_community, load_curated, match
+from Charon.CharonResults import CURATED, CharonResult, Finding, Kind
 from Charon import CharonCLI
 from common.console import Console
 from common.scope import in_scope
@@ -22,13 +23,31 @@ def run(config: CharonConfig, input_path: str | pathlib.Path) -> CharonResult:
     if huginn_input.unverified:
         console.info(f"Not checked: {huginn_input.unverified} unverified names (their parent's wildcard check never got an answer)")
 
-    counts = {kind: sum(c.kind == kind for c in in_reach) for kind in Kind}
-    console.info(f"{len(in_reach)} candidates: {counts[Kind.DANGLING]} dangling, {counts[Kind.DANGLING_WILDCARD]} dangling wildcards, "
-                 f"{counts[Kind.RESOLVES]} with a CNAME chain")
+    # which service each candidate points at, per provider list (decision T4: the lists are kept apart)
+    lists = {source: load_curated(config.curated_path) if source == CURATED else load_community(config.community_path)
+             for source in config.sources()}
+    findings = []
+    no_known_service = 0
+    for candidate in in_reach:
+        matches = {source: m for source, providers in lists.items() if (m := match(candidate, providers)) is not None}
+        # a name that resolves is only worth checking when it points at a known service (decision T3); a dangling name
+        # always is, known service or not: an unknown target can still be an unregistered domain (checkpoint C)
+        if candidate.kind == Kind.RESOLVES and not matches:
+            no_known_service += 1
+            continue
+        findings.append(Finding(candidate=candidate, matches=matches))
+    if no_known_service:
+        console.info(f"Skipped {no_known_service} names whose CNAME chain points at no service the provider lists know")
 
-    # the checks and the verdicts come in checkpoints B to E; until then every finding is unjudged
-    findings = [Finding(candidate=c) for c in in_reach]
-    result = CharonResult(input=huginn_input, findings=findings, out_of_scope=out_of_scope)
+    counts = {kind: sum(f.candidate.kind == kind for f in findings) for kind in Kind}
+    known = sum(bool(f.matches) for f in findings)
+    list_sizes = ", ".join(f"{source} {len(providers)}" for source, providers in lists.items())
+    console.info(f"{len(findings)} candidates: {counts[Kind.DANGLING]} dangling, {counts[Kind.DANGLING_WILDCARD]} dangling wildcards, "
+                 f"{counts[Kind.RESOLVES]} pointing at a known service; {known} matched a service (services listed: {list_sizes})")
+
+    # the checks and the verdicts come in checkpoints C to E; until then every finding is unjudged
+    result = CharonResult(input=huginn_input, findings=findings, out_of_scope=out_of_scope, no_known_service=no_known_service,
+                          providers={source: len(providers) for source, providers in lists.items()})
     write_result(result, config.output_path)
     return result
 

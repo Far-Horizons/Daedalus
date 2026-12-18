@@ -64,3 +64,15 @@ def test_the_input_and_config_path_are_not_passed_on_as_settings(tmp_path):
 def test_a_bad_flag_value_is_refused():
     with pytest.raises(SystemExit):
         parse_args(["resolved.json", "--output", "fancy"])
+
+
+def test_provider_list_flags_end_up_in_the_config(tmp_path):
+    curated = tmp_path / "mine.json"
+    curated.write_text("{}")
+    config = config_from(["--curated-path", str(curated), "--fingerprint-sources", "curated"])
+    assert (config.curated_path, config.fingerprint_sources) == (str(curated), "curated")
+
+
+def test_an_unknown_fingerprint_source_flag_is_refused():
+    with pytest.raises(SystemExit):
+        parse_args(["resolved.json", "--fingerprint-sources", "ours"])

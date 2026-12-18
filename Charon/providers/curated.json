@@ -1,0 +1,144 @@
+{
+  "providers": [
+    {
+      "name": "AWS S3",
+      "cname_patterns": ["s3.amazonaws.com", "s3.*.amazonaws.com", "s3-*.amazonaws.com", "s3-website.*.amazonaws.com", "s3.dualstack.*.amazonaws.com"],
+      "takeover": "http",
+      "status": "vulnerable",
+      "fingerprint": {"body": ["NoSuchBucket", "The specified bucket does not exist"], "status": 404},
+      "how_to_claim": "S3 finds the bucket by the Host header, so the bucket to create is named after the full host (the BucketName in the error page, usually the subdomain itself), in the region the CNAME target names. For a website endpoint (s3-website), turn on static website hosting. Put one harmless proof file in it, within the program's rules, and delete the bucket after reporting.",
+      "sources": ["https://github.com/EdOverflow/can-i-take-over-xyz/issues/36", "https://aws.amazon.com/blogs/security/threat-tactic-spotlight-subdomain-takeover/", "https://cheatsheetseries.owasp.org/cheatsheets/Subdomain_Takeover_Prevention_Cheat_Sheet.html"],
+      "checked": "2026-12-18"
+    },
+    {
+      "name": "AWS Elastic Beanstalk",
+      "cname_patterns": ["elasticbeanstalk.com"],
+      "takeover": "nxdomain",
+      "status": "vulnerable",
+      "fingerprint": null,
+      "how_to_claim": "Environment names are global: create an environment with the same CNAME prefix in the region the target names. Only targets of the form name.region.elasticbeanstalk.com (one label before the region) can be claimed; check the form first.",
+      "sources": ["https://github.com/EdOverflow/can-i-take-over-xyz/issues/194", "https://csirt.divd.nl/cases/DIVD-2022-00007", "https://docs.aws.amazon.com/elasticbeanstalk/latest/dg/customdomains.html"],
+      "checked": "2026-12-18"
+    },
+    {
+      "name": "Azure App Service",
+      "cname_patterns": ["azurewebsites.net"],
+      "takeover": "nxdomain",
+      "status": "edge_case",
+      "fingerprint": null,
+      "how_to_claim": "Create a web app with the same name. Azure reserves a deleted app's name by default: only the same subscription or tenant can reuse it straight away, others after a cool-down (about 30 days, per Microsoft Q&A). An asuid TXT record with the owner's verification ID also blocks binding the custom domain.",
+      "sources": ["https://learn.microsoft.com/azure/app-service/reference-dangling-subdomain-prevention", "https://learn.microsoft.com/azure/security/fundamentals/subdomain-takeover", "https://docs.microsoft.com/en-us/answers/questions/1215438/reserved-dns-time-(grace-period)-for-different-azu"],
+      "checked": "2026-12-18"
+    },
+    {
+      "name": "Azure Cloud Services",
+      "cname_patterns": ["cloudapp.net"],
+      "takeover": "nxdomain",
+      "status": "edge_case",
+      "fingerprint": null,
+      "how_to_claim": "Classic Cloud Services were retired on 2024-08-31, and DNS reservations against takeover have existed since 2022. Whether an old name can still be claimed is unconfirmed: check by hand whether a cloud service with that name can be created.",
+      "sources": ["https://azure.microsoft.com/en-au/updates/dns-reservations-to-prevent-subdomain-takeover-in-cloud-services", "https://learn.microsoft.com/en-us/lifecycle/products/azure-cloud-services-classic", "https://github.com/EdOverflow/can-i-take-over-xyz/issues/35"],
+      "checked": "2026-12-18"
+    },
+    {
+      "name": "Azure Traffic Manager",
+      "cname_patterns": ["trafficmanager.net"],
+      "takeover": "nxdomain",
+      "status": "vulnerable",
+      "fingerprint": null,
+      "how_to_claim": "Create a Traffic Manager profile with the same name (the label before trafficmanager.net) and point it at a harmless endpoint, within the program's rules.",
+      "sources": ["https://learn.microsoft.com/azure/security/fundamentals/subdomain-takeover", "https://github.com/EdOverflow/can-i-take-over-xyz/issues/35"],
+      "checked": "2026-12-18"
+    },
+    {
+      "name": "GitHub Pages",
+      "cname_patterns": ["github.io"],
+      "takeover": "http",
+      "status": "edge_case",
+      "fingerprint": {"body": ["There isn't a GitHub Pages site here."], "status": 404},
+      "how_to_claim": "Create a repository with GitHub Pages turned on and set the subdomain as its custom domain. Fails if the owner verified the domain: a verified domain and its immediate subdomains can only be used by the owner's account.",
+      "sources": ["https://github.com/EdOverflow/can-i-take-over-xyz/issues/37", "https://github.com/EdOverflow/can-i-take-over-xyz/issues/68", "https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/verifying-your-custom-domain-for-github-pages"],
+      "checked": "2026-12-18"
+    },
+    {
+      "name": "Heroku",
+      "cname_patterns": ["herokuapp.com", "herokudns.com", "herokussl.com"],
+      "takeover": "http",
+      "status": "edge_case",
+      "fingerprint": {"body": ["No such app"], "status": null},
+      "how_to_claim": "Only old-style targets can be claimed: app-name.herokuapp.com, where the app name is free to create again. Apps made since 2023-06-14 have a random part in their hostname, and custom domains point at random herokudns.com targets, which can't be chosen.",
+      "sources": ["https://github.com/EdOverflow/can-i-take-over-xyz/issues/38", "https://devcenter.heroku.com/changelog-items/1488", "https://devcenter.heroku.com/articles/app-names-and-subdomains"],
+      "checked": "2026-12-18"
+    },
+    {
+      "name": "Netlify",
+      "cname_patterns": ["netlify.app", "netlify.com"],
+      "takeover": "http",
+      "status": "edge_case",
+      "fingerprint": {"body": ["Not Found - Request ID:"], "status": 404},
+      "how_to_claim": "Create a Netlify site and add the subdomain as its custom domain. Works only when no other Netlify account still holds the domain; site names are reclaimable after deletion.",
+      "sources": ["https://github.com/EdOverflow/can-i-take-over-xyz/issues/40", "https://cheatsheetseries.owasp.org/cheatsheets/Subdomain_Takeover_Prevention_Cheat_Sheet.html"],
+      "checked": "2026-12-18"
+    },
+    {
+      "name": "Shopify",
+      "cname_patterns": ["myshopify.com"],
+      "takeover": "http",
+      "status": "edge_case",
+      "fingerprint": {"body": ["Sorry, this shop is currently unavailable."], "status": null},
+      "how_to_claim": "Create a shop and connect the subdomain as its domain. Shopify checks the DNS setup when connecting, so it only works in some configurations.",
+      "sources": ["https://github.com/EdOverflow/can-i-take-over-xyz/issues/32", "https://github.com/EdOverflow/can-i-take-over-xyz/issues/46"],
+      "checked": "2026-12-18"
+    },
+    {
+      "name": "Fastly",
+      "cname_patterns": ["fastly.net", "fastlylb.net"],
+      "takeover": "http",
+      "status": "edge_case",
+      "fingerprint": {"body": ["Fastly error: unknown domain"], "status": null},
+      "how_to_claim": "Create a Fastly service and add the subdomain as a domain on it. Fastly refuses when another account already holds the domain or its parent. The community list says not vulnerable; its own issue #22 and paid reports show successful takeovers, so this list says edge case.",
+      "sources": ["https://github.com/EdOverflow/can-i-take-over-xyz/issues/22", "https://the-valluvarsploit.github.io/posts/Fastly-Subdomain-Takeover-$2000"],
+      "checked": "2026-12-18"
+    },
+    {
+      "name": "Bitbucket",
+      "cname_patterns": ["bitbucket.io"],
+      "takeover": "http",
+      "status": "vulnerable",
+      "fingerprint": {"body": ["Repository not found"], "status": null},
+      "how_to_claim": "Create a workspace with the name before bitbucket.io and a repository named workspace.bitbucket.io holding a harmless proof page.",
+      "sources": ["https://github.com/EdOverflow/can-i-take-over-xyz/issues/97"],
+      "checked": "2026-12-18"
+    },
+    {
+      "name": "Ghost",
+      "cname_patterns": ["ghost.io"],
+      "takeover": "http",
+      "status": "vulnerable",
+      "fingerprint": {"body": ["Site unavailable.", "Failed to resolve DNS path for this host"], "status": null},
+      "how_to_claim": "Create a Ghost(Pro) site and add the subdomain as its custom domain.",
+      "sources": ["https://github.com/EdOverflow/can-i-take-over-xyz/issues/89"],
+      "checked": "2026-12-18"
+    },
+    {
+      "name": "Surge.sh",
+      "cname_patterns": ["surge.sh"],
+      "takeover": "http",
+      "status": "vulnerable",
+      "fingerprint": {"body": ["project not found"], "status": null},
+      "how_to_claim": "Publish a harmless page with the surge command line tool, using the subdomain as the domain.",
+      "sources": ["https://github.com/EdOverflow/can-i-take-over-xyz/issues/198", "https://surge.sh/help/adding-a-custom-domain"],
+      "checked": "2026-12-18"
+    },
+    {
+      "name": "AWS CloudFront",
+      "cname_patterns": ["cloudfront.net"],
+      "takeover": "http",
+      "status": "not_vulnerable",
+      "fingerprint": {"body": ["ViewerCertificateException"], "status": null},
+      "how_to_claim": "Not claimable: CloudFront requires a valid certificate for the domain before it can be added to a distribution. A dangling CloudFront CNAME is still worth reporting as a broken record if the program accepts that.",
+      "sources": ["https://github.com/EdOverflow/can-i-take-over-xyz/issues/29", "https://aws.amazon.com/blogs/networking-and-content-delivery/continually-enhancing-domain-security-on-amazon-cloudfront/"],
+      "checked": "2026-12-18"
+    }
+  ]
+}

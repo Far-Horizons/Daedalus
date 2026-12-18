@@ -112,15 +112,17 @@ def finding(name, verdict=None, score=None, kind=Kind.DANGLING):
     return Finding(candidate=candidate, verdict=verdict, score=score, evidence=["something seen"] if verdict else [])
 
 
-def charon_result(findings, out_of_scope=0):
+def charon_result(findings, out_of_scope=0, no_known_service=0, providers=None):
     huginn_input = HuginnInput(path="in/resolved.json", candidates=[], generated_at="2026-12-18T10:00:00Z", complete=True, stop_reason=None, unverified=2)
-    return CharonResult(input=huginn_input, findings=findings, out_of_scope=out_of_scope)
+    return CharonResult(input=huginn_input, findings=findings, out_of_scope=out_of_scope, no_known_service=no_known_service,
+                        providers=providers if providers is not None else {"curated": 14, "community": 76})
 
 
 def test_a_finding_is_written_with_its_candidate_and_verdict():
     [written] = result_to_json(charon_result([finding("shop.example.com", CLAIMABLE, 90)]))["findings"]
     assert written == {"name": "shop.example.com", "source": "input", "kind": "dangling", "target": "x.provider.net",
                        "chain": [{"owner": "shop.example.com", "rtype": "CNAME", "value": "x.provider.net"}],
+                       "providers": {"curated": None, "community": None},
                        "verdict": "claimable", "score": 90, "evidence": ["something seen"]}
 
 
@@ -135,12 +137,13 @@ def test_findings_are_sorted_most_serious_first_then_by_score_then_name():
 
 def test_the_summary_counts_every_verdict_and_the_input_is_described():
     data = result_to_json(charon_result([finding("a.example.com", CLAIMABLE, 90), finding("b.example.com"), finding("c.example.com", CLAIMABLE, 85)],
-                                        out_of_scope=3))
+                                        out_of_scope=3, no_known_service=4))
     assert data["summary"] == {"candidates": 3, "claimable": 2, "edge_case": 0, "needs_review": 0, "not_claimable": 0}
     assert data["input"] == {"path": "in/resolved.json", "generated_at": "2026-12-18T10:00:00Z", "complete": True, "stop_reason": None,
-                             "out_of_scope": 3, "unverified_not_checked": 2}
+                             "out_of_scope": 3, "no_known_service": 4, "unverified_not_checked": 2}
+    assert data["providers"] == {"curated": 14, "community": 76}
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", data["generated_at"])
-    assert list(data) == ["generated_at", "input", "summary", "findings"]
+    assert list(data) == ["generated_at", "input", "providers", "summary", "findings"]
 
 
 def test_write_result_creates_the_folder_and_ends_with_a_newline(tmp_path):
@@ -153,3 +156,21 @@ def test_write_result_creates_the_folder_and_ends_with_a_newline(tmp_path):
 def test_write_result_with_no_path_writes_nothing(tmp_path):
     write_result(charon_result([]), None)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_each_list_used_gets_its_own_opinion_and_an_unused_list_none():
+    from Charon.CharonResults import Provider, ProviderMatch
+    provider = Provider(name="AWS S3", source="curated", cname_patterns=("s3.amazonaws.com",), takeover="http", status="vulnerable",
+                        body_patterns=(), http_status=404, how_to_claim="...", sources=("https://example.com/s3",))
+    found = finding("shop.example.com")
+    found.matches["curated"] = ProviderMatch(provider=provider, host="shop.s3.amazonaws.com", pattern="s3.amazonaws.com")
+    [written] = result_to_json(charon_result([found], providers={"curated": 14}))["findings"]
+    assert written["providers"] == {"curated": {"service": "AWS S3", "status": "vulnerable", "takeover": "http",
+                                                "host": "shop.s3.amazonaws.com", "pattern": "s3.amazonaws.com"}}
+
+
+def test_chain_hops_lists_every_name_the_chain_leads_through():
+    from Charon.CharonIO import chain_hops
+    chain = records(("a.example.com", "b.example.com"), ("b.example.com", "c.provider.net"))
+    assert chain_hops("a.example.com", chain) == ["b.example.com", "c.provider.net"]
+    assert chain_hops("a.example.com", []) == []

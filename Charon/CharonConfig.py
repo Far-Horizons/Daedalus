@@ -1,10 +1,14 @@
 from dataclasses import dataclass
+from Charon.CharonResults import COMMUNITY, CURATED
 from common.display import check_output_settings
 from common.scope_settings import clean_scope_entries, check_exclusions
 import json
 import pathlib
 
 CHARON_CONFIG = pathlib.Path(__file__).parent / "charon_config.json"
+PROVIDERS_FOLDER = pathlib.Path(__file__).parent / "providers"
+BOTH = "both"
+FINGERPRINT_SOURCES = (CURATED, COMMUNITY, BOTH)
 
 
 @dataclass # defaults are determined here
@@ -18,6 +22,11 @@ class CharonConfig:
     silent          : bool = False   # no progress, summary or other information on stderr; errors still show
     output          : str = "rich"   # "rich": a live dashboard in a terminal; "plain": lines of text (used anyway when stderr isn't a terminal)
     verbose         : int = 0        # with the rich style: 1 prints events above the dashboard, 2 even more
+
+    # Provider lists (decision T4): which services can be taken over, and how to recognise them
+    curated_path        : str | pathlib.Path = PROVIDERS_FOLDER / "curated.json"     # our own list
+    community_path      : str | pathlib.Path = PROVIDERS_FOLDER / "community.json"   # the pinned copy of can-i-take-over-xyz's list
+    fingerprint_sources : str = BOTH     # which lists to use: "curated", "community" or "both" (kept apart either way)
 
     def __post_init__(self):
         self.enforce_consistency()
@@ -51,3 +60,14 @@ class CharonConfig:
             raise ValueError(f"output_path ({self.output_path!r}) is a directory, this output should be a file")
 
         check_output_settings(self)
+
+        if self.fingerprint_sources not in FINGERPRINT_SOURCES:
+            raise ValueError(f"fingerprint_sources ({self.fingerprint_sources!r}) needs to be one of {list(FINGERPRINT_SOURCES)}")
+        for source in self.sources():
+            path = self.curated_path if source == CURATED else self.community_path
+            if not pathlib.Path(path).is_file():
+                raise ValueError(f"{source}_path ({str(path)!r}) is not a file; it should be the {source} provider list")
+
+    def sources(self) -> list[str]:
+        # the provider lists this run uses, in the order their opinions are shown
+        return [CURATED, COMMUNITY] if self.fingerprint_sources == BOTH else [self.fingerprint_sources]
